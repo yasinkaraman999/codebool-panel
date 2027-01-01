@@ -37,3 +37,8 @@ Konu konu belgeler [docs/](docs/README.md) klasöründedir.
 ## Güvenlik açığı bildirimi
 
 Açık bulursan herkese açık bir "issue" yazma; GitHub'da **Security > Report a vulnerability** bölümünü kullan.
+
+## Lisans
+
+[GNU AGPL-3.0](LICENSE). Kullanabilir, değiştirebilir ve dağıtabilirsin; değiştirdiğin sürümü dağıtır ya da
+ağ üzerinden başkalarına kullandırırsan onun kaynak kodunu da aynı lisansla açman gerekir.
