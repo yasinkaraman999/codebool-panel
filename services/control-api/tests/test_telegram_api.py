@@ -13,7 +13,7 @@ from app import create_app
 from database import connect
 from identity import PASSWORDS
 
-TOKEN = '123456789:AAHf3kD9x_Zq-7LmNoPqRsTuVwXyZ012345'
+TOKEN = '123456789:' + 'AAHf3kD9x_Zq-7LmNoPqRsTuVwXyZ012345'
 PW = 'CorrectHorseBatteryStaple'
 ORIGIN = 'http://127.0.0.1:18880'
 

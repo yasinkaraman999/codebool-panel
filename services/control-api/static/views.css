@@ -1372,3 +1372,58 @@ html .fw-page .fw-span button[aria-pressed=true]{border-color:var(--p-primary)!i
 .dbr-form{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 16px}
 .dbr-form .wr-actions{grid-column:1/-1}
 @media (max-width:560px){.dbr-head{flex-direction:column;align-items:stretch}.dbr-form{grid-template-columns:minmax(0,1fr)}}
+
+/* ---- Sürüm numarası ve sürüm notları (views/panel-version.js) -------------- */
+.version-wrap{flex-shrink:0}
+.version-wrap:empty{display:none}
+.pv-btn{min-height:28px;height:28px;padding:0 9px;border:1px solid var(--p-border);border-radius:8px;background:transparent;color:var(--p-text-2);font-size:12.5px;font-weight:600;font-variant-numeric:tabular-nums}
+.pv-btn:hover{background:var(--p-surface-2);color:var(--p-text)}
+.pv:focus{outline:0}
+.pv-tools{display:flex;gap:8px}
+.pv-tools input{flex:1;min-width:0}
+.pv-tools select{flex:0 0 auto;width:auto}
+.pv-list{list-style:none;margin:0;padding:0 0 0 5px}
+.pv-release{position:relative;margin:0;padding:0 0 22px 20px;border-left:2px solid var(--p-border)}
+.pv-release:last-child{padding-bottom:0}
+.pv-release::before{content:"";position:absolute;left:-6px;top:6px;width:10px;height:10px;border-radius:50%;background:var(--p-primary)}
+.pv-head{display:flex;flex-wrap:wrap;align-items:center;gap:4px 10px}
+.pv-head strong{font-size:16px}
+.pv-head time{margin-left:auto;font-size:12.5px;color:var(--p-text-3)}
+.pv-tag{padding:2px 8px;border-radius:6px;background:var(--p-primary-soft);color:var(--sk-accent-soft-text);font-size:11.5px;font-weight:600}
+.pv-title{margin:4px 0 0;color:var(--p-text-2)}
+.pv-group{margin-top:14px}
+.pv-group h3{margin:0 0 4px;font-size:13px;font-weight:600}
+.pv-ok h3{color:var(--p-ok)}
+.pv-info h3{color:var(--p-text-2)}
+.pv-warn h3{color:var(--sk-amber)}
+.pv-group ul{margin:0;padding-left:18px}
+.pv-group li{margin:3px 0;font-size:13.5px;line-height:1.5;overflow-wrap:anywhere}
+.pv-tag-new{background:var(--p-primary);color:#fff}
+.pv-btn.pv-new{display:inline-flex;align-items:center;gap:7px;border-color:var(--p-primary);color:var(--p-primary);animation:pv-hop 4s ease-in-out infinite}
+.pv-dot{width:8px;height:8px;border-radius:50%;background:var(--p-primary)}
+@keyframes pv-hop{0%,24%,100%{transform:translateY(0)}6%{transform:translateY(-6px)}12%{transform:translateY(0)}17%{transform:translateY(-3px)}}
+@media (prefers-reduced-motion:reduce){.pv-btn.pv-new,.pv-running .pv-mark{animation:none}}
+.pv-update{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:12px 14px;border:1px solid var(--p-border);border-radius:var(--p-radius)}
+.pv-update.pv-has-new{border-color:var(--p-primary);background:var(--p-primary-soft)}
+.pv-update p,.pv-note p{margin:3px 0 0;font-size:13px;line-height:1.5;color:var(--p-text-2)}
+.pv-update .pv-reboot{color:var(--sk-amber);font-weight:600}
+.pv-update button{flex-shrink:0}
+.pv-note{padding:12px 14px;border:1px solid var(--p-border);border-radius:var(--p-radius);background:var(--p-surface-2)}
+.pv-note-ok{border-color:var(--p-ok)}
+.pv-note-bad{border-color:var(--p-bad)}
+.pv-note-wait{border-color:var(--sk-amber)}
+.pv-steps{list-style:none;margin:0;padding:0}
+.pv-step{display:flex;gap:10px;align-items:flex-start;padding:6px 0}
+.pv-step>div{min-width:0}
+.pv-step strong{display:block;font-size:13.5px;font-weight:600}
+.pv-step small{display:block;font-size:12.5px;color:var(--p-text-2);overflow-wrap:anywhere}
+.pv-mark{position:relative;flex:0 0 18px;width:18px;height:18px;margin-top:1px;box-sizing:border-box;border:2px solid var(--p-border-strong);border-radius:50%}
+.pv-pending strong,.pv-skipped strong{color:var(--p-text-3);font-weight:500}
+.pv-running .pv-mark{border-top-color:var(--p-primary);animation:su-spin 1s linear infinite}
+.pv-step.pv-ok .pv-mark{border-color:var(--p-ok);background:var(--p-ok)}
+.pv-step.pv-ok .pv-mark::after{content:"";position:absolute;left:4px;top:1px;width:4px;height:8px;border:solid #fff;border-width:0 2px 2px 0;transform:rotate(45deg)}
+.pv-failed .pv-mark{border-color:var(--p-bad);background:var(--p-bad)}
+.pv-failed .pv-mark::after{content:"";position:absolute;left:3px;top:6px;width:8px;height:2px;background:#fff}
+.pv-failed small{color:var(--p-bad)}
+.pv-log{height:200px;margin:0;padding:12px 14px;overflow:auto;border-radius:8px;background:#0f172a;color:#e2e8f0;font-size:12px;line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere}
+@media (max-width:720px){.version-wrap{display:none}.pv-update{flex-direction:column;align-items:stretch}}

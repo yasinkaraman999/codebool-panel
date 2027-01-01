@@ -1,0 +1,19 @@
+[Unit]
+Description=Look for a new signed release of the panel (docs/panel-update.md)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/cloudpanel-updates-helper panel-check
+StandardInput=null
+TimeoutStartSec=180
+Nice=10
+MemoryMax=128M
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+StateDirectory=katman-panel
+StateDirectoryMode=0755
+CapabilityBoundingSet=

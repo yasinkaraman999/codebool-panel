@@ -62,6 +62,7 @@ from customer_api import install_customers
 from reseller_api import install_resellers
 from billing_api import install_billing
 from updates_api import install_updates
+from panel_release_api import install_panel_release
 from site_preview import install_preview
 from impersonation import impersonation_denied, install_impersonation
 from cron_api import install_cron
@@ -828,6 +829,7 @@ def create_app(token_file=None, state_dir=None, runner=invoke_helper, dsn=None, 
     # Billing: invoices, manual payments and the suspend/resume loop.
     install_billing(app, connect, authenticate, superadmin)
     install_updates(app, connect, authenticate, superadmin)
+    install_panel_release(app, authenticate, superadmin)
     install_preview(app, connect, authenticate)
     install_impersonation(app, connect, authenticate)
     install_cron(app, connect, authenticate)

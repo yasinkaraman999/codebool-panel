@@ -217,6 +217,7 @@ controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-updates-helper ^apply
 controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-updates-helper ^job$
 controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-updates-helper ^jobs$
 controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-updates-helper ^reboot$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-updates-helper ^panel-check$
 
 # Log reader: every verb reads JSON on stdin, so no hostname, site id, source
 # name or path ever appears on argv. The root helper locates the vhost by exact

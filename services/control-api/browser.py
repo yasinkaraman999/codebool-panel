@@ -133,7 +133,7 @@ def install_browser(app, connect, login, logout, authenticate, Login, twofa=None
                         'web-rules.js', 'redirects.js', 'sftp.js', 'dbremote.js', 'services.js', 'firewall.js', 'world.js', 'security-overview.js', 'commands.js', 'site-alerts.js', 'menu.js', 'resellers.js', 'updates.js',
                         'billing.js', 'billing-extra.js', 'notifications.js', 'uptime.js', 'addons.js', 'docker-plan.js', 'docker-board.js', 'docker-apps.js',
                         'docker-admin.js', 'docker-ui.js', 'help.js', 'file-browser.js', 'disk-usage.js', 'node-app.js', 'node-page.js',
-                        'palette.js', 'tasks.js', 'table.js'):
+                        'palette.js', 'tasks.js', 'table.js', 'panel-version.js'):
             return JSONResponse({'detail': 'Not found'}, status_code=404)
         target = ASSETS / 'views' / name
         if not target.is_file():

@@ -1,0 +1,11 @@
+[Unit]
+Description=Look for a new panel release four times a day
+
+[Timer]
+OnBootSec=5min
+OnCalendar=*-*-* 00/6:20
+RandomizedDelaySec=45min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -26,6 +26,7 @@
 - [Node.js uygulamaları (NVM + PM2)](node-apps.md)
 - [Panele giriş adresleri ve giriş bildirimleri](panel-access.md)
 - [Panel TLS certificate (clp-nginx, `:8443`)](panel-tls.md)
+- [Panelin kendini güncellemesi](panel-update.md)
 - [PHP sitesinin içine WordPress ya da Laravel](php-apps.md)
 - [PHP sertleştirme ve kaynak zarfı (M1)](php-hardening.md)
 - [PHP sürümleri (site başına)](php-versions.md)

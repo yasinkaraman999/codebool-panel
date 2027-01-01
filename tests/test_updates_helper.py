@@ -354,7 +354,7 @@ def test_main_rejects_unknown_verbs_and_extra_args(capsys, monkeypatch):
     for argv in (['h'], ['h', 'upgrade'], ['h', 'status', 'extra'], ['h', 'status; id']):
         assert H.main(argv) == 2
     assert 'unsupported verb' in capsys.readouterr().out
-    assert H.VERBS == ('status', 'refresh', 'apply', 'job', 'jobs', 'reboot')
+    assert H.VERBS == ('status', 'refresh', 'apply', 'job', 'jobs', 'reboot', 'panel-check')
     assert H.handle('install', FakeRunner()) == {'ok': False, 'error': 'unsupported verb'}
 
 

@@ -21,9 +21,12 @@ All routes are superadmin only and protected by the browser CSRF middleware:
   runner's state file and the sanitised log tail (the page polls these).
 * ``POST /system/updates/reboot`` ``{confirm, cancel?}`` schedules ``shutdown
   -r +1`` or cancels it; refused (409) while an update job runs.
+* ``POST /system/panel/update`` installs the newest signed release of this panel
+  (same job machinery, steps in ops/panel_update.py); ``POST /system/panel/check``
+  looks for one now.
 
 The API never installs, upgrades or removes a package itself, and never passes
-a package name or path to root: the helper receives one of three fixed action
+a package name or path to root: the helper receives one of four fixed action
 names, a strictly validated job id or a boolean.
 
 Integration: ``install_updates(app, connect, authenticate, superadmin)``.
@@ -52,10 +55,12 @@ REFRESH_TIMEOUT = 330
 APPLY_MIN_INTERVAL = 60
 JOB_TIMEOUT = 30
 APPLY_TIMEOUT = 45
+PANEL_CHECK_TIMEOUT = 150
 MAX_OUTPUT = 4 << 20
 ACTIONS = ('os', 'security', 'cloudpanel')
 JOB_ID_RE = re.compile(r'^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{6}\Z')
-HELPER_VERBS = ('status', 'refresh', 'apply', 'job', 'jobs', 'reboot')
+PANEL_CHECK_INTERVAL = 10
+HELPER_VERBS = ('status', 'refresh', 'apply', 'job', 'jobs', 'reboot', 'panel-check')
 
 
 class ApplyBody(BaseModel):
@@ -93,7 +98,7 @@ def install_updates(app, connect, authenticate, superadmin, helper=None, audit=N
                     clock=time.time, hostname=None):
     call = helper or invoke_helper
     cache = {'data': None, 'at': 0.0}
-    state = {'last_refresh': 0.0, 'last_fresh': 0.0, 'last_apply': 0.0}
+    state = {'last_refresh': 0.0, 'last_fresh': 0.0, 'last_apply': 0.0, 'last_check': 0.0}
     status_lock = threading.Lock()
     refresh_lock = threading.Lock()
     apply_lock = threading.Lock()
@@ -243,6 +248,9 @@ def install_updates(app, connect, authenticate, superadmin, helper=None, audit=N
         if body.action not in ACTIONS:
             raise HTTPException(400, 'Geçersiz güncelleme türü')
         check_confirm(body.confirm)
+        return start_job(body.action, request, user)
+
+    def start_job(action, request, user):
         with apply_lock:
             now = clock()
             wait = int(APPLY_MIN_INTERVAL - (now - state['last_apply']))
@@ -250,19 +258,36 @@ def install_updates(app, connect, authenticate, superadmin, helper=None, audit=N
                 raise HTTPException(429, 'Güncelleme az önce başlatıldı; ' + str(wait) +
                                     ' saniye sonra tekrar deneyin',
                                     headers={'Retry-After': str(wait)})
-            result = run_helper('apply', APPLY_TIMEOUT, {'action': body.action})
+            result = run_helper('apply', APPLY_TIMEOUT, {'action': action})
             if result.get('error') == 'busy':
                 record(request, user, 'system_updates_apply',
-                       {'action': body.action, 'result': 'busy', 'job_id': result.get('job_id')})
+                       {'action': action, 'result': 'busy', 'job_id': result.get('job_id')})
                 raise busy(result)
             if not result.get('ok') or not JOB_ID_RE.match(str(result.get('job_id') or '')):
                 record(request, user, 'system_updates_apply',
-                       {'action': body.action, 'result': 'error', 'error': str(result.get('error'))[:60]})
+                       {'action': action, 'result': 'error', 'error': str(result.get('error'))[:60]})
                 raise HTTPException(503, 'Güncelleme başlatılamadı; sunucuyu kontrol edin')
             state['last_apply'] = now
             record(request, user, 'system_updates_apply',
-                   {'action': body.action, 'result': 'started', 'job_id': result['job_id']})
-        return {'ok': True, 'job_id': result['job_id'], 'action': body.action}
+                   {'action': action, 'result': 'started', 'job_id': result['job_id']})
+        return {'ok': True, 'job_id': result['job_id'], 'action': action}
+
+    @app.post('/system/panel/update')
+    def update_panel(request: Request, user=Depends(authenticate)):
+        superadmin(user)
+        return start_job('panel', request, user)
+
+    @app.post('/system/panel/check')
+    def check_panel(user=Depends(authenticate)):
+        superadmin(user)
+        now = clock()
+        if state['last_check'] and now - state['last_check'] < PANEL_CHECK_INTERVAL:
+            raise HTTPException(429, 'Az önce denetlendi; birkaç saniye sonra tekrar deneyin')
+        state['last_check'] = now
+        result = run_helper('panel-check', PANEL_CHECK_TIMEOUT)
+        if not result.get('ok'):
+            raise HTTPException(503, 'Yeni sürüm denetlenemedi: ' + str(result.get('detail') or '')[:200])
+        return {'ok': True, 'version': result.get('version'), 'new': bool(result.get('new'))}
 
     def job_payload(result, user_request=None, user=None):
         job = result.get('job')

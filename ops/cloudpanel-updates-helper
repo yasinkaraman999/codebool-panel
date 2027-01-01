@@ -5,10 +5,11 @@ Invocation (root only; one fixed verb in argv[1], JSON on stdin, JSON on stdout)
 
     cloudpanel-updates-helper status  <<< '{}'
     cloudpanel-updates-helper refresh <<< '{}'
-    cloudpanel-updates-helper apply   <<< '{"action": "os|security|cloudpanel"}'
+    cloudpanel-updates-helper apply   <<< '{"action": "os|security|cloudpanel|panel"}'
     cloudpanel-updates-helper job     <<< '{"id": "<job id>"}'   (id optional: latest)
     cloudpanel-updates-helper jobs    <<< '{}'
     cloudpanel-updates-helper reboot  <<< '{"cancel": false}'
+    cloudpanel-updates-helper panel-check <<< '{}'   (looks for a new signed panel release)
 
 ``status`` is read-only: it simulates ``apt-get dist-upgrade`` (no lock, no
 change), reads dpkg/apt state, the reboot marker, the apt history, the
@@ -26,7 +27,7 @@ state files and the sanitised log tail the runner writes. ``reboot`` schedules
 Safety properties (exercised by ``tests/test_updates_helper.py``):
 
 * The verb is matched against a fixed set. Of the stdin JSON only ``action``
-  (one of three fixed names), ``id`` (strict regex) and ``cancel`` (boolean) are
+  (one of four fixed names), ``id`` (strict regex) and ``cancel`` (boolean) are
   ever used. A package name, path or argument never comes from the caller.
 * Every subprocess is a list argv with an absolute binary path, no shell, a
   timeout, a sanitised environment (``LC_ALL=C``) and closed stdin.
@@ -47,8 +48,8 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERBS = ('status', 'refresh', 'apply', 'job', 'jobs', 'reboot')
-ACTIONS = ('os', 'security', 'cloudpanel')
+VERBS = ('status', 'refresh', 'apply', 'job', 'jobs', 'reboot', 'panel-check')
+ACTIONS = ('os', 'security', 'cloudpanel', 'panel')
 JOB_ID_RE = re.compile(r'^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{6}\Z')
 ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LC_ALL': 'C', 'LANG': 'C',
        'DEBIAN_FRONTEND': 'noninteractive', 'HOME': '/root'}
@@ -958,7 +959,18 @@ def handle(verb, runner=run, payload=None):
         return jobs_verb()
     if verb == 'reboot':
         return reboot(payload.get('cancel') is True, runner)
+    if verb == 'panel-check':
+        return panel_check()
     return {'ok': False, 'error': 'unsupported verb'}
+
+
+def panel_check():
+    sys.path.insert(0, '/usr/local/lib/cloudpanel')
+    try:
+        import panel_update
+        return panel_update.check()
+    except Exception as error:  # noqa: BLE001 - the page shows it, the timer tries again
+        return {'ok': False, 'error': 'check_failed', 'detail': type(error).__name__}
 
 
 def read_payload():

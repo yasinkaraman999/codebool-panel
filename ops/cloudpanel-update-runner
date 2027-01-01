@@ -4,7 +4,9 @@
 Usage (root only, normally started by ``cloudpanel-updates-helper apply`` as a
 transient systemd unit ``katman-update-<id>``, never as a child of the API):
 
-    cloudpanel-update-runner <os|security|cloudpanel> <job-id>
+    cloudpanel-update-runner <os|security|cloudpanel|panel> <job-id>
+
+``panel`` installs a signed release of this panel; its steps live in panel_update.py.
 
 Why a separate unit: a PostgreSQL package upgrade stops ``cloudpanel-control``
 (the API) and can leave it stopped. A runner that lived inside the API process
@@ -54,7 +56,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
-ACTIONS = ('os', 'security', 'cloudpanel')
+ACTIONS = ('os', 'security', 'cloudpanel', 'panel')
 JOB_ID_RE = re.compile(r'^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{6}\Z')
 ACTION_LABELS = {'os': 'İşletim sistemi güncellemesi', 'security': 'Güvenlik güncellemeleri',
                  'cloudpanel': 'CloudPanel güncellemesi'}
@@ -205,7 +207,7 @@ class Shell:
 
 
 class Job:
-    def __init__(self, job_id, action, jobs_dir=None, log_dir=None, clock=time.time):
+    def __init__(self, job_id, action, jobs_dir=None, log_dir=None, clock=time.time, steps=None):
         self.clock = clock
         jobs_dir = Path(jobs_dir or JOBS_DIR)
         log_dir = Path(log_dir or LOG_DIR)
@@ -218,10 +220,11 @@ class Job:
             pass
         self.data = {'id': job_id, 'action': action, 'state': 'running',
                      'steps': [{'id': sid, 'name': label, 'state': 'pending', 'started': None,
-                                'finished': None, 'detail': ''} for sid, label in STEP_DEFS],
+                                'finished': None, 'detail': ''} for sid, label in steps or STEP_DEFS],
                      'started': started or iso(clock()), 'finished': None, 'exit_code': None,
                      'summary': {}}
-        self.data['steps'][3]['name'] = ACTION_LABELS.get(action, 'Güncelleme')
+        if steps is None:
+            self.data['steps'][3]['name'] = ACTION_LABELS.get(action, 'Güncelleme')
         self.shell = Shell(self.log_path)
 
     def save(self):
@@ -711,7 +714,7 @@ def acquire_lock(path=None):
 
 def main(argv):
     if len(argv) != 3 or argv[1] not in ACTIONS or not JOB_ID_RE.match(argv[2]):
-        sys.stderr.write('usage: cloudpanel-update-runner <os|security|cloudpanel> <job-id>\n')
+        sys.stderr.write('usage: cloudpanel-update-runner <os|security|cloudpanel|panel> <job-id>\n')
         return 2
     if os.geteuid() != 0:
         sys.stderr.write('run as root\n')
@@ -721,7 +724,11 @@ def main(argv):
         directory.mkdir(parents=True, exist_ok=True)
         os.chmod(directory, 0o750)
     lock = acquire_lock()
-    job = Job(job_id, action)
+    panel = None
+    if action == 'panel':
+        sys.path.insert(0, '/usr/local/lib/cloudpanel')
+        import panel_update as panel
+    job = Job(job_id, action, steps=panel.PANEL_STEPS if panel else None)
     if lock is None:
         job.data['steps'] = []
         job.shell.write_log('another update is running\n')
@@ -735,6 +742,8 @@ def main(argv):
         job.finish('failed', 128 + signum)
         os._exit(128 + signum)
     signal.signal(signal.SIGTERM, terminated)
+    if panel:
+        return panel.PanelUpdater(job, sys.modules[__name__]).run()
     return Updater(job).run()
 
 

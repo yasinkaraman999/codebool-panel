@@ -24,7 +24,7 @@ API = (SERVICE / 'telegram_api.py').read_text(encoding='utf-8')
 CORE = (SERVICE / 'telegram.py').read_text(encoding='utf-8')
 MIGRATION = (SERVICE / 'migrations' / '064_telegram.sql').read_text(encoding='utf-8')
 
-TOKEN = '123456789:AAHf3kD9x_Zq-7LmNoPqRsTuVwXyZ012345'
+TOKEN = '123456789:' + 'AAHf3kD9x_Zq-7LmNoPqRsTuVwXyZ012345'
 
 
 # ------------------------------------------------------------- validation

@@ -190,7 +190,7 @@ def test_wiring_in_app_sudoers_and_deploy():
     for verb in ('apply', 'job', 'jobs', 'reboot'):
         assert '/usr/local/sbin/cloudpanel-updates-helper ^' + verb + '$' in sudoers
     lines = [line for line in sudoers.splitlines() if 'cloudpanel-updates-helper' in line and not line.startswith('#')]
-    assert len(lines) == 6 and all(line.rstrip().endswith('$') and '*' not in line for line in lines)
+    assert len(lines) == 7 and all(line.rstrip().endswith('$') and '*' not in line for line in lines)
     deploy = (root / 'ops/deploy-control-api.sh').read_text()
     assert 'ops/cloudpanel-updates-helper|/usr/local/sbin/cloudpanel-updates-helper' in deploy
     assert 'services/control-api/updates_api.py|/opt/cloudpanel-control/api/updates_api.py' in deploy

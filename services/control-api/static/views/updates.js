@@ -44,6 +44,7 @@
       impact: N_('Siteler ve panel birkaç saniye kesintiye uğrayabilir.'),
       detail: N_('Yedek alındıktan sonra CloudPanel güncellemesi çalıştırılır; arayüz kapatma, WAF modülü ve PHP sertleştirmesi yeniden uygulanır, siteler denetlenir.')
     },
+    panel: { title: N_('Panel güncellemesi') },
     reboot: {
       title: N_('Sunucuyu yeniden başlat'), button: N_('Sunucuyu yeniden başlat'),
       desc: N_('Sunucu bir dakika sonra yeniden başlatılır; bu süre içinde iptal edebilirsiniz.'),
@@ -318,6 +319,7 @@
     }
     function resultHtml(job) {
       var sum = job.summary || {}, ok = job.state === 'ok';
+      if (job.action === 'panel') return '<p class="muted">' + esc((sum.from || '—') + ' → ' + (sum.to || '—')) + (sum.rolled_back ? ' · ' + esc(t('eski sürüme dönüldü')) : '') + '</p>';
       var attention = (sum.attention || []).map(function (a) { return '<li>' + esc(a) + '</li>'; }).join('');
       var head = ok
         ? '<div class="notice"><strong>' + esc(t('Güncelleme tamamlandı')) + '</strong><p>' + esc(t('{n} paket güncellendi.', { n: count(sum.upgraded_count) })) + '</p></div>'

@@ -1,0 +1,24 @@
+[
+  {
+    "version": "1.0.0",
+    "date": "2027-01-02",
+    "title": "İlk numaralı sürüm",
+    "added": [
+      "Siteler: PHP, Node.js, Python, .NET ve Docker; tür alan adı başına seçilir, sonradan değişebilir",
+      "PHP sitesinin içine tek tıkla WordPress ya da Laravel",
+      "Abonelik, müşteri, bayi, hizmet planı, kota ve ödeme bildirimleri",
+      "Veritabanı yönetimi: phpMyAdmin ve izinli IP'den uzaktan bağlantı",
+      "E-posta: kutular, webmail, spam öğrenme, kendi alan adı sertifikaları",
+      "Alan adı başına DNS seçimi: panel, Cloudflare ya da harici; otomatik SSL",
+      "Güvenlik duvarı: port ve adres kuralları, otomatik koruma, saldırı haritası",
+      "Docker yönetimi, SFTP hesapları, dosya yöneticisi ve site komutları",
+      "Yedek ve geri yükleme, izleme, uyarılar, e-posta ve Telegram bildirimleri",
+      "Üst çubukta sürüm numarası ve bu sürüm notları ekranı"
+    ],
+    "improved": [
+      "Koyu tema, telefon görünümü, İngilizce arayüz ve Ctrl+K ile hızlı arama",
+      "Node.js, Python ve .NET siteleri konteyner yerine sitenin kendi kullanıcısıyla çalışır"
+    ],
+    "fixed": []
+  }
+]
