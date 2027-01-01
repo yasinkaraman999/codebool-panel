@@ -1,0 +1,17 @@
+[Unit]
+Description=Per-site-user network egress policy (nftables)
+Documentation=file:/opt/cloudpanel-control/docs/security-hardening.md
+After=network-pre.target docker.service
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/cloudpanel-egress sync
+ExecReload=/usr/local/sbin/cloudpanel-egress sync
+StandardInput=null
+TimeoutStartSec=60
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

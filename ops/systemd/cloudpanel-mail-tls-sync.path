@@ -1,0 +1,9 @@
+[Unit]
+Description=Re-sync the mail TLS pair when the panel host certificate is renewed
+
+[Path]
+PathChanged=/etc/nginx/ssl-certificates
+Unit=cloudpanel-mail-tls-sync.service
+
+[Install]
+WantedBy=multi-user.target

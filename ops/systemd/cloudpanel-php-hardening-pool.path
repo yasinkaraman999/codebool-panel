@@ -1,0 +1,9 @@
+[Unit]
+Description=React to CloudPanel PHP pool deletion
+
+[Path]
+PathChanged=/etc/php/8.3/fpm/pool.d
+Unit=cloudpanel-php-hardening-reconcile.service
+
+[Install]
+WantedBy=multi-user.target

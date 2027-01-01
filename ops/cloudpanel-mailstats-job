@@ -1,0 +1,229 @@
+#!/usr/bin/python3 -I
+"""Incremental per-domain mail traffic from the mail logs (root, timer).
+
+Counts per domain and UTC hour:
+* smtp_in   bytes Postfix delivered to a local mailbox (relay = dovecot lmtp)
+* smtp_out  bytes Postfix relayed out (postfix/smtp, status=sent), charged to
+            the sender's domain, once per recipient
+* imap      IMAP/POP3 session bytes: imap "... in=N out=M", pop3
+            "... top=n/BYTES, retr=n/BYTES, ..."
+
+Postfix logs to mail.log; Dovecot logs to its own info_log_path
+(dovecot-info.log, templates/dovecot.conf). Each file has its own stored
+(inode, offset); on rotation the renamed ``.1`` file is finished first.
+Bounded per run. Values travel to psql on stdin, never argv. Retention 90 days.
+Only domain names are stored, never addresses.
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+
+LOG = '/var/log/mail.log'
+DOVECOT_LOG = '/var/log/dovecot-info.log'
+RUNUSER = '/usr/sbin/runuser'
+PSQL = '/usr/bin/psql'
+PG_DATABASE = 'cloudpanel_control'
+MAX_BYTES = 64 * 1024 * 1024
+DOVECOT_MAX_BYTES = 16 * 1024 * 1024  # both files share the unit's MemoryMax
+RETENTION_DAYS = 90
+ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C.UTF-8'}
+DOMAIN_RE = re.compile(r'\A(?=.{3,253}\Z)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+\Z')
+TS_RE = re.compile(r'^(\d{4}-\d{2}-\d{2}T\d{2}):\d{2}:\d{2}(?:\.\d+)?([+-]\d{2}:\d{2}|Z)')
+QMGR_RE = re.compile(r'postfix/qmgr\[\d+\]: ([0-9A-F]{6,20}): from=<[^@>]*@([^>]+)>, size=(\d+)')
+QMGR_NULL_RE = re.compile(r'postfix/qmgr\[\d+\]: ([0-9A-F]{6,20}): from=<>, size=(\d+)')
+SENT_RE = re.compile(r'postfix/(lmtp|smtp|virtual|local)\[\d+\]: ([0-9A-F]{6,20}): to=<[^@>]*@([^>]+)>,'
+                     r' relay=([^,]+),.*status=sent')
+# syslog: "<iso> host dovecot: imap(u@d)<pid><id>: Logged out in=1 out=2"
+# file:   "Dec 17 10:00:00 imap(u@d)<pid><id>: Info: Disconnected: ... in=1 out=2"
+SESSION_RE = re.compile(r'^(?:\S+ \S+ dovecot: |[A-Z][a-z]{2} [ \d]\d \d{2}:\d{2}:\d{2} )'
+                        r'(imap|pop3)\([^@()]*@([^()]+)\)(?:<[^<>]*>)*: (?:Info: )?'
+                        r'(?:Disconnected|Connection closed|Logged out)(.*)$')
+IMAP_BYTES_RE = re.compile(r'\bin=(\d+) out=(\d+)')
+POP3_BYTES_RE = re.compile(r'\btop=\d+/(\d+), retr=\d+/(\d+)')
+DOVECOT_TS_RE = re.compile(r'^([A-Z][a-z]{2}) ([ \d]\d) (\d{2}):\d{2}:\d{2} ')
+MONTHS = ('Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+          'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec')
+
+
+def psql(script):
+    out = subprocess.run([RUNUSER, '-u', 'postgres', '--', PSQL, '--no-psqlrc', '--quiet',
+                          '--no-align', '--tuples-only', '--set=ON_ERROR_STOP=1',
+                          '--dbname=' + PG_DATABASE, '--file=-'],
+                         input=script.encode(), capture_output=True, timeout=60,
+                         check=False, cwd='/', env=ENV)
+    if out.returncode != 0:
+        raise RuntimeError('database failed')
+    return out.stdout.decode()
+
+
+def dovecot_hour(line, now=None):
+    """Dovecot's own files carry local time without a year: the newest year
+    that does not put the line in the future."""
+    match = DOVECOT_TS_RE.match(line)
+    if not match or match.group(1) not in MONTHS:
+        return None
+    now = time.time() if now is None else now
+    year = datetime.fromtimestamp(now).year
+    for candidate in (year, year - 1):
+        try:
+            stamp = datetime(candidate, MONTHS.index(match.group(1)) + 1,
+                             int(match.group(2)), int(match.group(3))).astimezone(timezone.utc)
+        except ValueError:  # Feb 29 of the other year
+            continue
+        if stamp.timestamp() <= now + 3600:
+            return stamp.strftime('%Y-%m-%dT%H:00:00+00:00')
+    return None
+
+
+def hour_of(line):
+    match = TS_RE.match(line)
+    if not match:
+        return dovecot_hour(line)
+    try:
+        stamp = datetime.fromisoformat(match.group(1) + ':00:00' + match.group(2).replace('Z', '+00:00'))
+    except ValueError:
+        return None
+    return stamp.astimezone(timezone.utc).strftime('%Y-%m-%dT%H:00:00+00:00')
+
+
+class Counter:
+    def __init__(self):
+        self.queue = {}       # qid -> (sender domain or None, size)
+        self.buckets = {}     # (domain, hour) -> [smtp_in, smtp_out, imap, msg_in, msg_out]
+
+    def add(self, domain, hour, index, amount, message=None):
+        domain = (domain or '').lower().rstrip('.')
+        if not hour or not DOMAIN_RE.match(domain):
+            return
+        bucket = self.buckets.setdefault((domain, hour), [0, 0, 0, 0, 0])
+        bucket[index] += amount
+        if message is not None:
+            bucket[message] += 1
+
+    def feed(self, line):
+        if 'postfix/qmgr' in line:
+            m = QMGR_RE.search(line)
+            if m:
+                self.queue[m.group(1)] = (m.group(2).lower(), int(m.group(3)))
+            else:
+                n = QMGR_NULL_RE.search(line)
+                if n:
+                    self.queue[n.group(1)] = (None, int(n.group(2)))
+            if len(self.queue) > 50000:
+                self.queue.clear()
+            return
+        if 'status=sent' in line:
+            m = SENT_RE.search(line)
+            if not m:
+                return
+            agent, qid, rcpt_domain, relay = m.groups()
+            sender, size = self.queue.get(qid, (None, 0))
+            if not size:
+                return
+            hour = hour_of(line)
+            if 'dovecot' in relay or agent in ('lmtp', 'virtual', 'local'):
+                self.add(rcpt_domain, hour, 0, size, 3)
+            elif agent == 'smtp' and sender:
+                self.add(sender, hour, 1, size, 4)
+            return
+        if 'imap(' in line or 'pop3(' in line:
+            m = SESSION_RE.match(line)
+            if not m:
+                return
+            found = (IMAP_BYTES_RE if m.group(1) == 'imap' else POP3_BYTES_RE).findall(m.group(3))
+            if found:
+                # The byte counters close the line; client text comes before.
+                self.add(m.group(2), hour_of(line), 2, int(found[-1][0]) + int(found[-1][1]))
+
+
+def read_from(path, offset, limit):
+    with open(path, 'rb') as handle:
+        size = os.fstat(handle.fileno()).st_size
+        if offset > size:
+            offset = 0
+        handle.seek(offset)
+        data = handle.read(limit)
+    end = data.rfind(b'\n')
+    if end < 0:
+        return [], offset
+    return data[:end + 1].decode('utf-8', 'replace').splitlines(), offset + end + 1
+
+
+def follow(path, inode, offset, budget, feed):
+    """Feed the unread lines of a log. Returns (line count, (inode, offset)),
+    or (0, None) when the file does not exist."""
+    try:
+        info = os.stat(path)
+    except FileNotFoundError:
+        return 0, None
+    lines = 0
+    rotated = path + '.1'
+    if inode != info.st_ino:
+        try:
+            old_inode = os.stat(rotated).st_ino
+        except FileNotFoundError:
+            old_inode = None
+        # First run on a host: include the previous rotation so history starts
+        # with what the log still holds. Later: finish the file just rotated.
+        if old_inode is not None and inode in (None, old_inode):
+            chunk, _ = read_from(rotated, 0 if inode is None else int(offset or 0), budget)
+            for line in chunk:
+                feed(line)
+            lines += len(chunk)
+        offset = 0
+    chunk, new_offset = read_from(path, int(offset or 0), budget)
+    for line in chunk:
+        feed(line)
+    return lines + len(chunk), (info.st_ino, new_offset)
+
+
+def main():
+    if os.geteuid() != 0:
+        print(json.dumps({'status': 'error', 'error': 'root required'}))
+        return 2
+    state = json.loads(psql("SELECT coalesce((SELECT json_build_object('inode',inode,'offset',offset_bytes,"
+                            "'dovecot_inode',dovecot_inode,'dovecot_offset',dovecot_offset)"
+                            " FROM mail_stats_state),'null');\n").strip() or 'null') or {}
+    counter = Counter()
+    lines, position = follow(LOG, state.get('inode'), state.get('offset'), MAX_BYTES, counter.feed)
+    count, dovecot = follow(DOVECOT_LOG, state.get('dovecot_inode'), state.get('dovecot_offset'),
+                            DOVECOT_MAX_BYTES, counter.feed)
+    lines += count
+    if position is None and dovecot is None:
+        print(json.dumps({'status': 'ok', 'lines': 0, 'note': 'no mail log'}))
+        return 0
+    # A file that is missing right now keeps its stored position.
+    inode, new_offset = position or (state.get('inode') or 0, state.get('offset') or 0)
+    dovecot_sql = '%d,%d' % dovecot if dovecot else 'NULL,NULL'
+    statements = ['BEGIN;']
+    for (domain, hour), values in counter.buckets.items():
+        statements.append(
+            "INSERT INTO mail_stats_hourly(domain,hour,smtp_in,smtp_out,imap,messages_in,messages_out)"
+            " VALUES ('%s','%s',%d,%d,%d,%d,%d) ON CONFLICT (domain,hour) DO UPDATE SET"
+            " smtp_in=mail_stats_hourly.smtp_in+EXCLUDED.smtp_in,"
+            " smtp_out=mail_stats_hourly.smtp_out+EXCLUDED.smtp_out,"
+            " imap=mail_stats_hourly.imap+EXCLUDED.imap,"
+            " messages_in=mail_stats_hourly.messages_in+EXCLUDED.messages_in,"
+            " messages_out=mail_stats_hourly.messages_out+EXCLUDED.messages_out;"
+            % (domain, hour, *values))
+    statements.append(
+        "INSERT INTO mail_stats_state(id,inode,offset_bytes,dovecot_inode,dovecot_offset,updated_at)"
+        " VALUES (true,%d,%d,%s,now())"
+        " ON CONFLICT (id) DO UPDATE SET inode=EXCLUDED.inode,offset_bytes=EXCLUDED.offset_bytes,"
+        "dovecot_inode=coalesce(EXCLUDED.dovecot_inode,mail_stats_state.dovecot_inode),"
+        "dovecot_offset=coalesce(EXCLUDED.dovecot_offset,mail_stats_state.dovecot_offset),"
+        "updated_at=now();" % (inode, new_offset, dovecot_sql))
+    statements.append("DELETE FROM mail_stats_hourly WHERE hour < now() - interval '%d days';"
+                      % RETENTION_DAYS)
+    statements.append('COMMIT;')
+    psql('\n'.join(statements) + '\n')
+    print(json.dumps({'status': 'ok', 'lines': lines, 'buckets': len(counter.buckets)}))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

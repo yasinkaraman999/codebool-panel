@@ -1,0 +1,47 @@
+#!/bin/sh
+# initramfs local-premount: enable the ext4 project quota feature on the root FS
+# once, before it is mounted. Fail-safe: never stops the boot, no-op when the
+# feature is already on. Runs after local-top, so LVM roots are active.
+PREREQ=""
+prereqs() { echo "$PREREQ"; }
+case "$1" in
+    prereqs) prereqs; exit 0 ;;
+esac
+
+. /scripts/functions
+
+log() {
+    echo "katman-prjquota: $*" >> /run/katman-prjquota.log
+    echo "katman-prjquota: $*" > /dev/kmsg 2>/dev/null || true
+}
+
+dev=$(resolve_device "$ROOT" 2>/dev/null)
+if [ -z "$dev" ] || [ ! -b "$dev" ]; then
+    log "root device not found (ROOT=$ROOT), skipping"
+    exit 0
+fi
+
+features=$(tune2fs -l "$dev" 2>/dev/null | grep '^Filesystem features:')
+case "$features" in
+    *ext_attr*) ;;
+    *) log "$dev is not an ext4 filesystem with ext_attr, skipping"; exit 0 ;;
+esac
+case "$features" in
+    *project*) log "$dev already has project quota, nothing to do"; exit 0 ;;
+esac
+
+log "enabling project quota on $dev"
+e2fsck -p -f "$dev" >> /run/katman-prjquota.log 2>&1
+rc=$?
+if [ "$rc" -ge 4 ]; then
+    log "e2fsck returned $rc, not touching the filesystem"
+    exit 0
+fi
+if tune2fs -O project -Q prjquota "$dev" >> /run/katman-prjquota.log 2>&1; then
+    log "tune2fs ok"
+else
+    log "tune2fs failed, filesystem left as it was"
+fi
+e2fsck -p "$dev" >> /run/katman-prjquota.log 2>&1 || true
+log "done"
+exit 0

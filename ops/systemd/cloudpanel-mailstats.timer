@@ -1,0 +1,15 @@
+[Unit]
+Description=Aggregate per-domain mail traffic every five minutes
+
+[Timer]
+OnBootSec=3min
+# A clock time, not "so long after the last run": that lost its next run when
+# systemd reloaded during a deploy, and the job silently stopped.
+OnCalendar=*:0/5
+AccuracySec=30s
+RandomizedDelaySec=20s
+Persistent=true
+Unit=cloudpanel-mailstats.service
+
+[Install]
+WantedBy=timers.target

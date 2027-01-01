@@ -1,0 +1,1002 @@
+#!/usr/bin/env python3
+"""Privileged metrics snapshot collector (root oneshot, once per minute).
+
+Docker inspection, MariaDB credentials and the PowerDNS API key need root. The
+long-running exporter does not: this script projects every privileged fact into
+a small redacted JSON file under /run/cloudpanel-metrics and exits. Secrets are
+never serialised, printed or passed on any command line.
+
+The collector is best-effort by design: a failing source writes
+`{"collected_at": ..., "ok": false}` so the exporter can raise an alert, while
+the other snapshots are still refreshed. Exit status is non-zero only when no
+snapshot could be written at all.
+"""
+from __future__ import annotations
+
+import datetime as dt
+import http.client
+import json
+import os
+import random
+import re
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+SNAPSHOT_DIR = Path(os.getenv('METRICS_SNAPSHOT_DIR', '/run/cloudpanel-metrics'))
+DOCKER = os.getenv('METRICS_DOCKER', '/usr/bin/docker')
+MARIADB = os.getenv('METRICS_MARIADB', '/usr/bin/mariadb')
+MYSQL = os.getenv('METRICS_MYSQL', '/usr/bin/mysql')
+MARIADB_ADMIN = os.getenv('METRICS_MARIADB_ADMIN', '/usr/bin/mariadb-admin')
+MYSQLADMIN = os.getenv('METRICS_MYSQLADMIN', '/usr/bin/mysqladmin')
+MARIADB_CNF = '/etc/cloudpanel-control/mariadb-admin.cnf'
+# A single status query can time out while both vCPUs are saturated; that is
+# not an outage. Each probe gets one retry with a jittered 3 s timeout plus a
+# process-level ping, so only a server that is really gone is reported down.
+PROBE_ATTEMPTS = 2
+PROBE_TIMEOUT = 3.0
+# Roots that back this platform's own backup contract. Their mtime feeds the
+# hourly `backup_stale` freshness alert and must stay fresh.
+BACKUP_ROOTS = Path('/var/backups/cloudpanel'), Path('/var/lib/cloudpanel-db-dumps')
+BACKUP_SOURCES = 'pg_dump', 'mariadb'
+# CloudPanel's own legacy snapshot tree. It is already excluded from our
+# encrypted backup payload (see ops/backup.example.json), runs on CloudPanel's
+# ~daily cron and holds ~350 MB per snapshot; adding it to the hourly walk
+# would page on a cadence we do not control and walking 1 GB every minute is
+# wasted I/O. It is tracked separately with a relaxed, low-severity threshold.
+LEGACY_BACKUP_ROOTS = (Path('/home/clp/backups'),)
+LEGACY_BACKUP_SOURCES = ('clp_backups',)
+LEGACY_DIR_RE = re.compile(r'^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}$')
+POWERDNS_API = os.getenv('METRICS_POWERDNS_API', 'http://127.0.0.1:8081')
+POWERDNS_KEY = Path('/etc/cloudpanel-local-network/api.key')
+ZONE_LIMIT = 10000
+
+MARIADB_GAUGES = ('threads_connected', 'questions', 'slow_queries', 'aborted_connects',
+                  'uptime', 'max_connections', 'processlist_count')
+
+
+def now_iso():
+    return dt.datetime.now(dt.timezone.utc).isoformat().replace('+00:00', 'Z')
+
+
+def atomic_json(path, payload, mode=0o644):
+    """Write via a sibling temporary file + rename; never a partial snapshot."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name('.' + path.name + '.tmp')
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+            json.dump(payload, handle, sort_keys=True, separators=(',', ':'))
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+        os.chmod(path, mode)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def container_kind(image, name):
+    text = ('%s %s' % (image or '', name or '')).lower()
+    for kind in ('dotnet', 'python', 'node'):
+        if kind in text:
+            return kind
+    return 'container'
+
+
+def project_container(item):
+    """Project only the reviewed, non-secret fields from `docker inspect`."""
+    if not isinstance(item, dict):
+        return None
+    name = str(item.get('Name') or '').lstrip('/')[:120]
+    state = item.get('State') if isinstance(item.get('State'), dict) else {}
+    config = item.get('Config') if isinstance(item.get('Config'), dict) else {}
+    labels = config.get('Labels') if isinstance(config.get('Labels'), dict) else {}
+    site = labels.get('katman.site')
+    if isinstance(site, str) and not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}', site):
+        site = None
+    status = state.get('Status') if isinstance(state.get('Status'), str) else 'unknown'
+    health = 'none'
+    health_state = state.get('Health')
+    if isinstance(health_state, dict) and isinstance(health_state.get('Status'), str):
+        health = health_state['Status']
+    try:
+        restarts = int(item.get('RestartCount') or 0)
+    except (TypeError, ValueError):
+        restarts = 0
+    return {
+        'name': name,
+        'site': site,
+        'kind': container_kind(config.get('Image'), name),
+        'state': status if status in ('running', 'exited', 'created', 'paused', 'dead', 'restarting') else 'unknown',
+        'health': health if health in ('none', 'starting', 'healthy', 'unhealthy') else 'none',
+        'restarts': max(0, restarts),
+        'oom_killed': bool(state.get('OOMKilled')),
+        'started_at': str(state.get('StartedAt') or '')[:40],
+    }
+
+
+def collect_docker():
+    """List container ids first, then inspect them.
+
+    Docker 29 removed the implicit "inspect all" behaviour: an argument-less
+    `docker inspect --type container` exits 1, which silently zeroed every
+    container metric. `docker ps -aq` is explicit and an empty host is a valid
+    state, so no ids means `ok: true` with an empty list.
+    """
+    try:
+        listing = subprocess.run([DOCKER, 'ps', '-aq'],
+                                 capture_output=True, text=True, timeout=20, check=False,
+                                 env={'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C.UTF-8'})
+        if listing.returncode:
+            raise RuntimeError('docker ps failed')
+        ids = [line.strip() for line in (listing.stdout or '').splitlines() if line.strip()]
+        containers = []
+        if ids:
+            result = subprocess.run([DOCKER, 'inspect', '--type', 'container'] + ids[:1000],
+                                    capture_output=True, text=True, timeout=30, check=False,
+                                    env={'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C.UTF-8'})
+            if result.returncode:
+                raise RuntimeError('docker inspect failed')
+            raw = json.loads(result.stdout or '[]')
+            if not isinstance(raw, list):
+                raise RuntimeError('docker inspect returned a non-list')
+            containers = [entry for entry in (project_container(item) for item in raw) if entry]
+        return {'collected_at': now_iso(), 'ok': True, 'container_count': len(containers),
+                'containers': containers[:500]}
+    except Exception:
+        return {'collected_at': now_iso(), 'ok': False, 'container_count': 0, 'containers': []}
+
+
+def parse_mariadb_status(text):
+    status = {}
+    for line in text.splitlines():
+        parts = line.split('\t')
+        if len(parts) < 2:
+            continue
+        key = parts[0].strip().lower().replace(' ', '_')
+        if key not in MARIADB_GAUGES:
+            continue
+        try:
+            status[key] = int(parts[1])
+        except ValueError:
+            continue
+    return status
+
+
+def probe_timeout():
+    """3 s base timeout with jitter so retries do not synchronise across hosts."""
+    return PROBE_TIMEOUT + random.uniform(0, 1.0)
+
+
+def mariadb_client():
+    return MARIADB if Path(MARIADB).exists() else MYSQL
+
+
+def mariadb_query(client, timeout):
+    sql = ("SELECT 'threads_connected',variable_value FROM information_schema.global_status "
+           "WHERE variable_name='THREADS_CONNECTED' UNION ALL "
+           "SELECT 'questions',variable_value FROM information_schema.global_status "
+           "WHERE variable_name='QUESTIONS' UNION ALL "
+           "SELECT 'slow_queries',variable_value FROM information_schema.global_status "
+           "WHERE variable_name='SLOW_QUERIES' UNION ALL "
+           "SELECT 'aborted_connects',variable_value FROM information_schema.global_status "
+           "WHERE variable_name='ABORTED_CONNECTS' UNION ALL "
+           "SELECT 'uptime',variable_value FROM information_schema.global_status "
+           "WHERE variable_name='UPTIME'; "
+           "SELECT 'max_connections',@@max_connections; "
+           "SELECT 'processlist_count',count(*) FROM information_schema.processlist;")
+    result = subprocess.run([client, '--defaults-file=' + MARIADB_CNF, '-N', '-B', '-e', sql],
+                            capture_output=True, text=True, timeout=timeout, check=False,
+                            env={'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C.UTF-8'})
+    if result.returncode:
+        raise RuntimeError('mariadb query failed')
+    return parse_mariadb_status(result.stdout)
+
+
+def mariadb_ping(timeout):
+    """Process-level liveness: proves mysqld answers even if the SQL view stalls."""
+    admin = MARIADB_ADMIN if Path(MARIADB_ADMIN).exists() else MYSQLADMIN
+    if not Path(admin).exists():
+        return False
+    result = subprocess.run([admin, '--defaults-file=' + MARIADB_CNF, 'ping'],
+                            capture_output=True, text=True, timeout=timeout, check=False,
+                            env={'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C.UTF-8'})
+    return result.returncode == 0 and 'alive' in (result.stdout or '').lower()
+
+
+def collect_mariadb():
+    """Reachability with a retry and a ping fallback; only a dead server is down."""
+    if not Path(MARIADB_CNF).exists():
+        return {'collected_at': now_iso(), 'ok': False, 'status': {}}
+    client = mariadb_client()
+    for attempt in range(PROBE_ATTEMPTS):
+        try:
+            status = mariadb_query(client, probe_timeout())
+            return {'collected_at': now_iso(), 'ok': True, 'status': status}
+        except Exception:
+            pass
+        # A saturated CPU can delay the information_schema query past its
+        # timeout while the server still serves. Ping is cheap and proves it.
+        try:
+            if mariadb_ping(probe_timeout()):
+                return {'collected_at': now_iso(), 'ok': True, 'status': {}}
+        except Exception:
+            pass
+        if attempt + 1 < PROBE_ATTEMPTS:
+            # Ride out a scheduling delay before the single retry.
+            time.sleep(random.uniform(0.5, 1.5))
+    return {'collected_at': now_iso(), 'ok': False, 'status': {}}
+
+
+def newest_mtime(root):
+    newest = None
+    try:
+        for directory, _dirs, files in os.walk(root, followlinks=False):
+            for name in files:
+                try:
+                    mtime = os.stat(os.path.join(directory, name), follow_symlinks=False).st_mtime
+                except OSError:
+                    continue
+                newest = mtime if newest is None else max(newest, mtime)
+    except OSError:
+        return None
+    return newest
+
+
+def legacy_backup_age(root, now):
+    """Age of the newest CloudPanel snapshot without walking the whole tree.
+
+    CloudPanel names each snapshot directory `YYYY-MM-DD_HH-MM-SS`, so a plain
+    readdir gives the run time; the tree itself (hundreds of MB) is never
+    descended. Unparsable entries fall back to their own mtime.
+    """
+    newest = None
+    try:
+        with os.scandir(root) as entries:
+            for entry in entries:
+                if not entry.is_dir(follow_symlinks=False):
+                    continue
+                stamp = None
+                if LEGACY_DIR_RE.match(entry.name):
+                    try:
+                        stamp = dt.datetime.strptime(
+                            entry.name, '%Y-%m-%d_%H-%M-%S').replace(
+                                tzinfo=dt.timezone.utc).timestamp()
+                    except ValueError:
+                        stamp = None
+                if stamp is None:
+                    try:
+                        stamp = entry.stat(follow_symlinks=False).st_mtime
+                    except OSError:
+                        continue
+                newest = stamp if newest is None else max(newest, stamp)
+    except OSError:
+        return None
+    return None if newest is None else max(0, int(now - newest))
+
+
+def collect_backup(now=None):
+    now = (now or dt.datetime.now(dt.timezone.utc)).timestamp()
+    sources = {}
+    for root, source in zip(BACKUP_ROOTS, BACKUP_SOURCES):
+        mtime = newest_mtime(root)
+        if mtime is not None:
+            sources[source] = max(0, int(now - mtime))
+    optional = {}
+    for root, source in zip(LEGACY_BACKUP_ROOTS, LEGACY_BACKUP_SOURCES):
+        age = legacy_backup_age(root, now)
+        if age is not None:
+            optional[source] = age
+    return {'collected_at': now_iso(), 'ok': True, 'sources': sources,
+            'optional': optional}
+
+
+POWERDNS_MARKERS = (Path('/etc/powerdns'), Path('/lib/systemd/system/pdns.service'),
+                    Path('/usr/lib/systemd/system/pdns.service'))
+
+
+def collect_dns():
+    # A host whose zones live elsewhere (e.g. Cloudflare) never installed
+    # PowerDNS: report "not configured" instead of a permanent outage.
+    if not POWERDNS_KEY.exists() and not any(path.exists() for path in POWERDNS_MARKERS):
+        return {'collected_at': now_iso(), 'configured': False, 'up': None, 'zones_actual': None}
+    try:
+        stat = POWERDNS_KEY.stat()
+        if stat.st_mode & 0o077:
+            raise RuntimeError('api key permissions are too broad')
+        key = POWERDNS_KEY.read_text(encoding='utf-8').strip()
+        if not key:
+            raise RuntimeError('api key is empty')
+        request = urllib.request.Request(POWERDNS_API + '/api/v1/servers/localhost/zones',
+                                         headers={'X-API-Key': key})
+        opener = urllib.request.build_opener(NoRedirect)
+        with opener.open(request, timeout=5) as response:
+            zones = json.loads(response.read(1024 * 1024))
+        actual = len(zones) if isinstance(zones, list) else 0
+        return {'collected_at': now_iso(), 'up': True, 'zones_actual': min(actual, ZONE_LIMIT)}
+    except Exception:
+        return {'collected_at': now_iso(), 'up': False, 'zones_actual': None}
+
+
+# ------------------------------------------------------------ resource usage
+# Who uses the host's RAM and CPU: one group per service (systemd cgroup v2:
+# exact memory, swap and CPU time), one per container, and one per site. PHP
+# sites share the php-fpm services, so their pools are split out per site user
+# (ks<18 hex of the site id>) by process: PSS (shared pages such as opcache
+# divided among sharers, so groups add up) and utime+stime of live processes.
+CGROUP_ROOT = Path(os.getenv('METRICS_CGROUP_ROOT', '/sys/fs/cgroup'))
+PROC_ROOT = Path(os.getenv('METRICS_PROC_ROOT', '/proc'))
+RESOURCE_STATE = SNAPSHOT_DIR / '.resources-state.json'
+SITE_USER_RE = re.compile(r'^ks([0-9a-f]{18})$')
+CONTAINER_SITE_RE = re.compile(r'^katman-([0-9a-f]{32})$')
+RESOURCE_GROUP_LIMIT = 200
+# (unit pattern, category, label). First match wins; unmatched units fall into
+# "system" under their own unit name.
+UNIT_GROUPS = (
+    (r'mariadb\.service|mysql\.service', 'database', 'MariaDB'),
+    (r'postgresql@.*\.service|postgresql\.service', 'database', 'PostgreSQL (panel)'),
+    (r'memcached\.service', 'database', 'Memcached'),
+    (r'redis-server\.service', 'mail', 'Redis (spam filtresi)'),
+    (r'postfix@.*\.service|postfix\.service', 'mail', 'Postfix'),
+    (r'dovecot\.service', 'mail', 'Dovecot'),
+    (r'opendkim\.service', 'mail', 'OpenDKIM'),
+    (r'rspamd\.service', 'mail', 'Rspamd'),
+    (r'unbound\.service', 'mail', 'Unbound (spam DNS)'),
+    (r'clamav-.*\.service', 'mail', 'ClamAV'),
+    (r'nginx\.service', 'web', 'Nginx'),
+    (r'(php[0-9.]+-fpm)\.service', 'web', None),
+    (r'varnish.*\.service', 'web', 'Varnish'),
+    (r'pdns.*\.service', 'dns', 'PowerDNS'),
+    (r'cloudpanel-control\.service', 'panel', 'Katman API'),
+    (r'(cloudpanel|katman)-.*\.(service|slice|socket)', 'panel', 'Katman servisleri'),
+    (r'system-cloudpanel.*\.slice', 'panel', 'Katman servisleri'),
+    (r'clp-agent\.service', 'panel', 'CloudPanel'),
+    (r'docker\.service|containerd\.service|docker\.socket', 'system', 'Docker motoru'),
+    (r'fail2ban\.service', 'system', 'fail2ban'),
+    (r'systemd-journald\.service', 'system', 'journald'),
+    (r'snap[.-].*|snapd\..*', 'system', 'Snap (Chromium, CUPS)'),
+)
+
+
+def _read_int(path):
+    try:
+        return int(path.read_text().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def cgroup_usage(path):
+    """Resident memory (page cache excluded), swap and CPU time of a cgroup.
+
+    memory.current also counts reclaimable file cache charged to the group;
+    the host-level bar shows cache separately, so it is subtracted here
+    (shmem stays: it is not reclaimable without swap), as is reclaimable slab
+    (dentry/inode cache: a `du` in an SSH session charged 430 MB to it).
+    """
+    usec = None
+    try:
+        for line in (path / 'cpu.stat').read_text().splitlines():
+            key, _, value = line.partition(' ')
+            if key == 'usage_usec':
+                usec = int(value)
+                break
+    except (OSError, ValueError):
+        pass
+    current = _read_int(path / 'memory.current')
+    if current is not None:
+        stat = {}
+        try:
+            for line in (path / 'memory.stat').read_text().splitlines():
+                key, _, value = line.partition(' ')
+                if key in ('file', 'shmem', 'slab_reclaimable'):
+                    stat[key] = int(value)
+        except (OSError, ValueError):
+            pass
+        current = max(0, current - stat.get('file', 0) + stat.get('shmem', 0)
+                      - stat.get('slab_reclaimable', 0))
+    return {'memory': current,
+            'swap': _read_int(path / 'memory.swap.current') or 0,
+            'cpu_usec': usec}
+
+
+def unit_group(unit):
+    """Map a systemd unit (or docker scope) to (key, category, label)."""
+    match = re.fullmatch(r'docker-([0-9a-f]{64})\.scope', unit)
+    if match:
+        return 'container:' + match.group(1)[:12], 'container', None
+    for pattern, category, label in UNIT_GROUPS:
+        found = re.fullmatch(pattern, unit)
+        if found:
+            if label is None:
+                label = found.group(1).replace('php', 'PHP ').replace('-fpm', '-FPM')
+                return 'unit:' + found.group(1), category, label
+            return 'unit:' + label, category, label
+    name = re.sub(r'\.(service|scope|slice|socket|mount)$', '', unit)
+    return 'unit:' + name, 'system', name[:60]
+
+
+def cgroup_units(root=None):
+    """Service/scope cgroups under system.slice; a nested slice
+    (system-postgresql.slice/postgresql@16-main.service) yields its children."""
+    base = (root or CGROUP_ROOT) / 'system.slice'
+    found = []
+    try:
+        entries = sorted(base.iterdir())
+    except OSError:
+        return found
+    for entry in entries:
+        if not entry.is_dir() or not (entry / 'memory.current').exists():
+            continue
+        if entry.name.endswith('.slice'):
+            try:
+                children = [child for child in sorted(entry.iterdir()) if child.is_dir()
+                            and (child / 'memory.current').exists()]
+            except OSError:
+                children = []
+            if children:
+                found.extend((child.name, child) for child in children)
+                continue
+        found.append((entry.name, entry))
+    return found
+
+
+def _proc_ticks(pid):
+    try:
+        text = (PROC_ROOT / str(pid) / 'stat').read_text()
+        fields = text[text.rindex(')') + 2:].split()
+        return int(fields[11]) + int(fields[12]), int(fields[19])
+    except (OSError, ValueError, IndexError):
+        return None, None
+
+
+def _proc_pss(pid):
+    pss = swap = 0
+    try:
+        for line in (PROC_ROOT / str(pid) / 'smaps_rollup').read_text().splitlines():
+            if line.startswith('Pss:'):
+                pss = int(line.split()[1]) * 1024
+            elif line.startswith('SwapPss:'):
+                swap = int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        return None, None
+    return pss, swap
+
+
+def _user_names():
+    names = {}
+    try:
+        for line in Path('/etc/passwd').read_text().splitlines():
+            parts = line.split(':')
+            if len(parts) > 2 and parts[2].isdigit():
+                # SFTP accounts share the site's uid and come later in the file
+                names.setdefault(int(parts[2]), parts[0])
+    except OSError:
+        pass
+    return names
+
+
+def php_site_processes(cgroup_dirs, users):
+    """{group key: [(pid, pss, swap, ticks, start)]} for site and clp pools."""
+    groups = {}
+    for directory in cgroup_dirs:
+        try:
+            pids = [int(item) for item in (directory / 'cgroup.procs').read_text().split()]
+        except (OSError, ValueError):
+            continue
+        for pid in pids:
+            try:
+                uid = (PROC_ROOT / str(pid)).stat().st_uid
+            except OSError:
+                continue
+            name = users.get(uid, '')
+            match = SITE_USER_RE.match(name)
+            if match:
+                key = 'site:' + match.group(1)
+            elif name == 'clp':
+                key = 'unit:CloudPanel'
+            else:
+                continue
+            pss, swap = _proc_pss(pid)
+            ticks, start = _proc_ticks(pid)
+            if pss is None or ticks is None:
+                continue
+            groups.setdefault(key, []).append((pid, pss, swap, ticks, start))
+    return groups
+
+
+def _load_state():
+    try:
+        data = json.loads(RESOURCE_STATE.read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def container_names():
+    """{12-char id: name} for running containers (names only, no inspect)."""
+    try:
+        result = subprocess.run([DOCKER, 'ps', '--no-trunc', '--format', '{{.ID}} {{.Names}}'],
+                                capture_output=True, text=True, timeout=20, check=False,
+                                env={'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C.UTF-8'})
+    except Exception:
+        return {}
+    names = {}
+    for line in (result.stdout or '').splitlines():
+        ident, _, name = line.strip().partition(' ')
+        if re.fullmatch(r'[0-9a-f]{64}', ident) and name:
+            names[ident[:12]] = name[:120]
+    return names
+
+
+def collect_resources(now=None, names=None, users=None):
+    now = time.time() if now is None else now
+    hz = os.sysconf('SC_CLK_TCK') if hasattr(os, 'sysconf') else 100
+    cpus = os.cpu_count() or 1
+    users = _user_names() if users is None else users
+    names = container_names() if names is None else names
+    groups = {}
+
+    def add(key, category, label, memory, swap, usec, **extra):
+        entry = groups.get(key)
+        if entry is None:
+            entry = groups[key] = dict({'key': key, 'category': category, 'label': label,
+                                        'memory': 0, 'swap': 0, 'cpu_usec': 0}, **extra)
+        entry['memory'] += max(0, memory or 0)
+        entry['swap'] += max(0, swap or 0)
+        entry['cpu_usec'] += max(0, usec or 0)
+        return entry
+
+    php_dirs = []
+    for unit, path in cgroup_units():
+        usage = cgroup_usage(path)
+        if usage['memory'] is None:
+            continue
+        key, category, label = unit_group(unit)
+        if category == 'container':
+            ident = key.split(':', 1)[1]
+            name = names.get(ident, ident)
+            site = CONTAINER_SITE_RE.match(name)
+            if site:
+                key, category, label = 'site:' + site.group(1)[:18], 'site', name
+            elif 'webmail' in name:
+                key, category, label = 'unit:Roundcube webmail', 'mail', 'Roundcube webmail'
+            else:
+                category, label = 'system', name
+        if re.fullmatch(r'php[0-9.]+-fpm\.service', unit):
+            php_dirs.append((key, path))
+        add(key, category, label, usage['memory'], usage['swap'], usage['cpu_usec'],
+            **({'runtime': 'container'} if key.startswith('site:') else {}))
+    # Per-site PHP-FPM services: cloudpanel.slice/cloudpanel-ks<hex>.slice.
+    try:
+        site_slices = sorted((CGROUP_ROOT / 'cloudpanel.slice').iterdir())
+    except OSError:
+        site_slices = []
+    for path in site_slices:
+        match = re.fullmatch(r'cloudpanel-ks([0-9a-f]{18})\.slice', path.name)
+        if not match or not path.is_dir():
+            continue
+        usage = cgroup_usage(path)
+        if usage['memory'] is None:
+            continue
+        add('site:' + match.group(1), 'site', 'ks' + match.group(1), usage['memory'],
+            usage['swap'], usage['cpu_usec'], runtime='php-fpm')
+    user_slice = cgroup_usage(CGROUP_ROOT / 'user.slice')
+    if user_slice['memory'] is not None:
+        add('unit:SSH oturumları', 'system', 'SSH oturumları', user_slice['memory'],
+            user_slice['swap'], user_slice['cpu_usec'])
+
+    # Split site pools out of the php-fpm services (memory and CPU move from
+    # the service group to the site group, so nothing is counted twice).
+    previous = _load_state()
+    prev_procs = previous.get('procs') or {}
+    procs_state = {}
+    boot = None
+    for parent_key, directory in php_dirs:
+        for key, procs in php_site_processes([directory], users).items():
+            label = 'CloudPanel' if key == 'unit:CloudPanel' else None
+            category = 'panel' if key == 'unit:CloudPanel' else 'site'
+            memory = sum(item[1] for item in procs)
+            swap = sum(item[2] for item in procs)
+            ticks = 0
+            for pid, _pss, _swap, total, start in procs:
+                procs_state['%d:%d' % (pid, start)] = total
+                ticks += total
+            usec = int(ticks * 1000000 / hz)
+            entry = add(key, category, label, memory, swap, 0,
+                        **({'runtime': 'php-fpm'} if category == 'site' else {}))
+            entry['proc_usec'] = entry.get('proc_usec', 0) + usec
+            # Delta of processes seen last time + full time of new ones.
+            delta = 0
+            for pid, _pss, _swap, total, start in procs:
+                before = prev_procs.get('%d:%d' % (pid, start))
+                delta += total - before if before is not None and total >= before else total
+            entry['proc_delta_usec'] = entry.get('proc_delta_usec', 0) + int(delta * 1000000 / hz)
+            parent = groups.get(parent_key)
+            if parent:
+                parent['memory'] = max(0, parent['memory'] - memory)
+                parent['swap'] = max(0, parent['swap'] - swap)
+                parent.setdefault('moved_delta_usec', 0)
+                parent['moved_delta_usec'] += int(delta * 1000000 / hz)
+
+    prev_groups = previous.get('groups') or {}
+    elapsed = now - float(previous.get('at') or 0)
+    rows = []
+    for key, entry in groups.items():
+        cpu = None
+        if 0 < elapsed < 600:
+            if 'proc_delta_usec' in entry:
+                delta = entry['proc_delta_usec'] + (
+                    entry['cpu_usec'] - prev_groups[key] if key in prev_groups
+                    and entry['cpu_usec'] >= prev_groups[key] else 0)
+            elif key in prev_groups and entry['cpu_usec'] >= prev_groups[key]:
+                delta = entry['cpu_usec'] - prev_groups[key] - entry.get('moved_delta_usec', 0)
+            else:
+                delta = None
+            if delta is not None:
+                cpu = round(max(0.0, delta / (elapsed * 1e6) * 100 / cpus), 2)
+        row = {'key': key, 'category': entry['category'], 'label': entry['label'],
+               'memory_bytes': entry['memory'], 'swap_bytes': entry['swap'],
+               'cpu_percent': cpu}
+        if 'runtime' in entry:
+            row['runtime'] = entry['runtime']
+        rows.append(row)
+    rows.sort(key=lambda item: -item['memory_bytes'])
+    state = {'at': now, 'groups': {key: entry['cpu_usec'] for key, entry in groups.items()},
+             'procs': procs_state}
+    try:
+        atomic_json(RESOURCE_STATE, state, mode=0o600)
+    except OSError:
+        pass
+    mem = {}
+    try:
+        for line in (PROC_ROOT / 'meminfo').read_text().splitlines():
+            key, _, value = line.partition(':')
+            if key in ('MemTotal', 'MemAvailable', 'MemFree', 'Cached', 'Buffers',
+                       'SwapTotal', 'SwapFree', 'Shmem', 'SReclaimable'):
+                mem[key] = int(value.split()[0]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return {'collected_at': now_iso(), 'ok': bool(rows), 'cpus': cpus,
+            'interval_seconds': round(elapsed, 1) if 0 < elapsed < 600 else None,
+            'host': {'memory_total': mem.get('MemTotal'), 'memory_available': mem.get('MemAvailable'),
+                     'memory_free': mem.get('MemFree'),
+                     'cache': (mem.get('Cached', 0) + mem.get('Buffers', 0)
+                               + mem.get('SReclaimable', 0) - mem.get('Shmem', 0)) if mem else None,
+                     'swap_total': mem.get('SwapTotal'),
+                     'swap_used': (mem['SwapTotal'] - mem['SwapFree'])
+                     if 'SwapTotal' in mem and 'SwapFree' in mem else None},
+            'groups': rows[:RESOURCE_GROUP_LIMIT]}
+
+
+# ------------------------------------------------------- site availability
+# Every ready, unsuspended site gets one local HTTP request per cycle.
+#
+# Site list source: the collector asks PostgreSQL itself, as the unprivileged
+# `cloudpanel-metrics` role over the Unix socket (peer auth; the process drops
+# to that uid only for the psql child). That role already reads `sites` and
+# `domains` for the exporter, so no new grant is needed, and the list comes
+# straight from the source of truth. The alternative, a target list written by
+# the exporter, would make this root process act on a file an unprivileged
+# service can rewrite; even with strict validation that is a needless trust
+# edge.
+#
+# Requests never leave the host: the TCP connection is pinned to 127.0.0.1
+# whatever the domain resolves to (SNI and Host still carry the domain, like
+# `curl --resolve`). Redirects are not followed and bodies are never read.
+UPTIME_FILE = 'uptime.json'
+UPTIME_MAX_SITES = 300
+UPTIME_WORKERS = 8
+UPTIME_TIMEOUT = 8.0
+# Probes run beside the other collectors; whatever is not done by then keeps
+# its previous result (marked `budget`) so the 60 s timer is never overrun.
+UPTIME_BUDGET = 40.0
+UPTIME_STREAK_CAP = 1000
+METRICS_DB_USER = os.getenv('METRICS_DB_USER', 'cloudpanel-metrics')
+METRICS_DB = os.getenv('METRICS_DB', 'cloudpanel_control')
+PSQL = os.getenv('METRICS_PSQL', '/usr/bin/psql')
+NGINX_SITES = Path(os.getenv('METRICS_NGINX_SITES', '/etc/nginx/sites-enabled'))
+UPTIME_SITE_ID_RE = re.compile(r'\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z')
+UPTIME_DOMAIN_RE = re.compile(r'\A(?=.{4,253}\Z)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?'
+                              r'(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+\Z')
+SSL_LISTEN_RE = re.compile(r'(?m)^[ \t]*listen[ \t][^;]*\bssl\b')
+UPTIME_SITES_SQL = """
+SELECT coalesce(json_agg(row_to_json(t)), '[]'::json) FROM (
+  SELECT s.id, s.domain, s.kind,
+         EXISTS (SELECT 1 FROM domains d
+                  WHERE d.site_id = s.id AND d.hostname = s.domain
+                    AND d.status = 'suspended') AS suspended,
+         CASE WHEN w.docker_mode IS TRUE           -- answers only while an application is bound
+              THEN NOT EXISTS (SELECT 1 FROM docker_apps a WHERE a.domain_id = w.id)
+              ELSE NOT coalesce(n.enabled, p.enabled, d.enabled, true) END AS stopped
+    FROM sites s
+    LEFT JOIN site_node_apps n ON n.site_id = s.id AND s.kind = 'node'
+    LEFT JOIN site_python_apps p ON p.site_id = s.id AND s.kind = 'python'
+    LEFT JOIN site_dotnet_apps d ON d.site_id = s.id AND s.kind = 'dotnet'
+    LEFT JOIN domains w ON w.site_id = s.id AND w.hostname = s.domain AND w.status <> 'deleted'
+   WHERE s.state = 'ready' AND s.kind IS NOT NULL
+   ORDER BY s.created_at, s.id
+   LIMIT 300) t;
+"""
+
+
+def valid_domain(value):
+    """Lower-case A-label host name with a non-numeric TLD; nothing else."""
+    if not isinstance(value, str) or not UPTIME_DOMAIN_RE.match(value):
+        return False
+    return not value.rsplit('.', 1)[-1].isdigit()
+
+
+def fetch_uptime_sites(timeout=10):
+    """Static SQL as the exporter's read-only role (peer auth). Raises on error."""
+    result = subprocess.run(
+        [PSQL, '-X', '-A', '-t', '-v', 'ON_ERROR_STOP=1', '-d', METRICS_DB, '-c', UPTIME_SITES_SQL],
+        capture_output=True, text=True, timeout=timeout, check=False, cwd='/',
+        user=METRICS_DB_USER, group=METRICS_DB_USER, extra_groups=[],
+        env={'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C.UTF-8',
+             'PGAPPNAME': 'cloudpanel-metrics-collect', 'PGCONNECT_TIMEOUT': '3'})
+    if result.returncode:
+        raise RuntimeError('psql exited %d' % result.returncode)
+    rows = json.loads(result.stdout or '[]')
+    if not isinstance(rows, list):
+        raise RuntimeError('unexpected site list')
+    return rows
+
+
+def vhost_has_tls(domain, root=None):
+    """True when the CloudPanel vhost listens with `ssl`; missing vhost -> https."""
+    path = Path(root or NGINX_SITES) / (domain + '.conf')
+    try:
+        with open(path, 'rb') as handle:
+            text = handle.read(256 * 1024).decode('utf-8', 'replace')
+    except OSError:
+        return True
+    return SSL_LISTEN_RE.search(text) is not None
+
+
+def plan_probes(rows, has_tls=vhost_has_tls):
+    """Split DB rows into probe targets and skipped entries (no I/O but has_tls)."""
+    targets, skipped = [], []
+    seen = set()
+    for row in rows[:UPTIME_MAX_SITES] if isinstance(rows, list) else []:
+        if not isinstance(row, dict):
+            continue
+        site_id, domain = row.get('id'), row.get('domain')
+        if not isinstance(site_id, str) or not UPTIME_SITE_ID_RE.match(site_id) or site_id in seen:
+            continue
+        if not valid_domain(domain):
+            continue
+        seen.add(site_id)
+        base = {'site_id': site_id, 'domain': domain, 'kind': str(row.get('kind') or '')[:16]}
+        if row.get('suspended'):
+            skipped.append(dict(base, skipped='suspended'))
+            continue
+        if row.get('stopped'):              # a Node.js or Python application its owner stopped
+            skipped.append(dict(base, skipped='stopped'))
+            continue
+        tls = has_tls(domain)
+        targets.append(dict(base, mode='https' if tls else 'http', port=443 if tls else 80))
+    return targets, skipped
+
+
+def classify_probe(status=None, error=None):
+    """(up, error_class). Any HTTP answer below 500 means the server answered."""
+    if error is not None:
+        return False, error
+    if isinstance(status, int) and 100 <= status < 500:
+        return True, None
+    if isinstance(status, int) and status >= 500:
+        return False, 'http_5xx'
+    return False, 'protocol'
+
+
+def classify_exception(exc, connected):
+    """Map an exception to a short, fixed error class (never the message)."""
+    import ssl
+    if isinstance(exc, (TimeoutError, socket.timeout)):
+        return 'timeout'
+    if isinstance(exc, ConnectionRefusedError):
+        return 'refused'
+    if isinstance(exc, ssl.SSLError) or isinstance(exc, ssl.CertificateError):
+        return 'tls'
+    if isinstance(exc, http.client.HTTPException):
+        return 'protocol'
+    if isinstance(exc, OSError):
+        return 'protocol' if connected else 'connect'
+    return 'error'
+
+
+class PinnedHTTPConnection(http.client.HTTPConnection):
+    """Dial a fixed loopback address whatever the Host header says."""
+
+    def __init__(self, host, address, timeout):
+        super().__init__(host, address[1], timeout=timeout)
+        self._address = address
+
+    def connect(self):
+        self.sock = socket.create_connection(self._address, self.timeout)
+
+
+class PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """Loopback TCP, SNI = the site's domain (curl --resolve equivalent)."""
+
+    def __init__(self, host, address, timeout, context):
+        super().__init__(host, address[1], timeout=timeout, context=context)
+        self._address = address
+
+    def connect(self):
+        sock = socket.create_connection(self._address, self.timeout)
+        try:
+            self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+        except BaseException:
+            sock.close()
+            raise
+
+
+def _tls_context():
+    import ssl
+    # Availability, not certificate validity: an expired or self-signed cert
+    # still means the server answers (tls_expiry alerts cover certificates).
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    return context
+
+
+def probe_site(target, timeout=UPTIME_TIMEOUT, connection=None, clock=time.monotonic):
+    """One GET / without redirects or body; returns {up,status,error,ms}."""
+    started = clock()
+    status = error = None
+    connected = False
+    conn = None
+    try:
+        address = ('127.0.0.1', int(target['port']))
+        if connection is not None:
+            conn = connection(target, address, timeout)
+        elif target['mode'] == 'https':
+            conn = PinnedHTTPSConnection(target['domain'], address, timeout, _tls_context())
+        else:
+            conn = PinnedHTTPConnection(target['domain'], address, timeout)
+        conn.connect()
+        connected = True
+        conn.putrequest('GET', '/', skip_host=True, skip_accept_encoding=True)
+        conn.putheader('Host', target['domain'])
+        conn.putheader('User-Agent', 'Katman-Uptime/1')
+        conn.putheader('Accept', '*/*')
+        conn.putheader('Connection', 'close')
+        conn.endheaders()
+        response = conn.getresponse()
+        status = int(response.status)
+    except Exception as exc:  # noqa: BLE001 - every failure is a classified result
+        error = classify_exception(exc, connected)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    up, error = classify_probe(status, error)
+    return {'up': up, 'status': status, 'error': error,
+            'ms': max(0, int((clock() - started) * 1000))}
+
+
+def _previous_uptime(path):
+    try:
+        data = json.loads(Path(path).read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return {}
+    sites = data.get('sites') if isinstance(data, dict) else None
+    previous = {}
+    for item in sites if isinstance(sites, list) else []:
+        if isinstance(item, dict) and isinstance(item.get('site_id'), str):
+            previous[item['site_id']] = item
+    return previous
+
+
+def _streak(value):
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
+
+
+def collect_uptime(fetch=None, has_tls=vhost_has_tls, probe=probe_site,
+                   previous=None, budget=UPTIME_BUDGET, workers=UPTIME_WORKERS):
+    """Probe every eligible site concurrently and carry consecutive streaks."""
+    import concurrent.futures
+    collected = now_iso()
+    try:
+        rows = (fetch or fetch_uptime_sites)()
+    except Exception:
+        return {'collected_at': collected, 'ok': False, 'sites': []}
+    previous = _previous_uptime(SNAPSHOT_DIR / UPTIME_FILE) if previous is None else previous
+    targets, skipped = plan_probes(rows, has_tls)
+    # Oldest result first, so a cycle cut short by the budget rotates fairly.
+    targets.sort(key=lambda item: str((previous.get(item['site_id']) or {}).get('checked_at') or ''))
+    results = {}
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, workers))
+    try:
+        futures = {pool.submit(probe, target): target for target in targets}
+        done, _pending = concurrent.futures.wait(futures, timeout=budget)
+        for future in done:
+            try:
+                results[futures[future]['site_id']] = future.result()
+            except Exception:
+                results[futures[future]['site_id']] = {'up': False, 'status': None,
+                                                       'error': 'error', 'ms': None}
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+    sites, budget_skipped = [], 0
+    for target in targets:
+        before = previous.get(target['site_id']) or {}
+        entry = {'site_id': target['site_id'], 'domain': target['domain'],
+                 'kind': target['kind'], 'mode': target['mode'], 'skipped': None}
+        result = results.get(target['site_id'])
+        if result is None:
+            budget_skipped += 1
+            # Not probed this cycle: keep the last verdict and streaks as-is,
+            # so the exporter neither opens nor resolves on a missing sample.
+            entry.update(up=before.get('up') if isinstance(before.get('up'), bool) else None,
+                         status=before.get('status'), error=before.get('error'),
+                         ms=before.get('ms'), checked_at=before.get('checked_at'),
+                         fail_streak=_streak(before.get('fail_streak')),
+                         ok_streak=_streak(before.get('ok_streak')), skipped='budget')
+        else:
+            up = bool(result.get('up'))
+            entry.update(up=up, status=result.get('status'), error=result.get('error'),
+                         ms=result.get('ms'), checked_at=now_iso(),
+                         fail_streak=0 if up else min(_streak(before.get('fail_streak')) + 1,
+                                                      UPTIME_STREAK_CAP),
+                         ok_streak=min(_streak(before.get('ok_streak')) + 1, UPTIME_STREAK_CAP)
+                         if up else 0)
+        sites.append(entry)
+    for item in skipped:
+        sites.append(dict(item, mode=None, up=None, status=None, error=None, ms=None,
+                          checked_at=None, fail_streak=0, ok_streak=0))
+    sites.sort(key=lambda item: item['domain'])
+    return {'collected_at': collected, 'ok': True, 'interval_seconds': 60,
+            'probed': len(targets) - budget_skipped, 'budget_skipped': budget_skipped,
+            'sites': sites}
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def main():
+    if os.geteuid() != 0:
+        print('cloudpanel-metrics-collect must run as root', file=sys.stderr)
+        return 2
+    SNAPSHOT_DIR.mkdir(parents=True, exist_ok=True)
+    ok = 0
+    # Site probes are network-bound: run them beside the local collectors.
+    uptime = {}
+    prober = threading.Thread(target=lambda: uptime.update(payload=collect_uptime()),
+                              name='uptime', daemon=True)
+    prober.start()
+    for name, payload in (('docker.json', collect_docker()),
+                          ('mariadb.json', collect_mariadb()),
+                          ('backup.json', collect_backup()),
+                          ('dns.json', collect_dns()),
+                          ('resources.json', collect_resources())):
+        try:
+            atomic_json(SNAPSHOT_DIR / name, payload)
+            ok += 1
+        except OSError as error:
+            print('failed to write %s: %s' % (name, error.strerror or 'unavailable'), file=sys.stderr)
+    prober.join(UPTIME_BUDGET + UPTIME_TIMEOUT + 15)
+    if 'payload' in uptime:
+        try:
+            atomic_json(SNAPSHOT_DIR / UPTIME_FILE, uptime['payload'])
+            ok += 1
+        except OSError as error:
+            print('failed to write %s: %s' % (UPTIME_FILE, error.strerror or 'unavailable'),
+                  file=sys.stderr)
+    return 0 if ok else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

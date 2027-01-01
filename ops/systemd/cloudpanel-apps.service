@@ -1,0 +1,9 @@
+[Unit]
+Description=Subscription Docker applications: suspension, disk guards, nginx blocks
+After=docker.service nginx.service postgresql.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/cloudpanel-apps reconcile
+Nice=10
+TimeoutStartSec=300

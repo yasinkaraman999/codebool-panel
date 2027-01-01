@@ -1,0 +1,14 @@
+[Unit]
+Description=Renew the CloudPanel mail TLS certificate daily
+
+[Timer]
+OnBootSec=15min
+# A clock time, not "so long after the last run": that lost its next run when
+# systemd reloaded during a deploy, and the job silently stopped.
+OnCalendar=*-*-* 03:50:00
+RandomizedDelaySec=1h
+AccuracySec=5min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

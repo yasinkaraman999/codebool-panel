@@ -1,0 +1,13 @@
+[Unit]
+Description=Copy current metrics into the 30-day history every 5 minutes
+
+[Timer]
+OnBootSec=3min
+# 30 s into each 5-minute bucket, so the sample lands safely inside it.
+OnCalendar=*:0/5:30
+AccuracySec=30s
+Persistent=false
+Unit=cloudpanel-metrics-history.service
+
+[Install]
+WantedBy=timers.target

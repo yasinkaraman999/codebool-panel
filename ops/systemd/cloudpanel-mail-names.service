@@ -1,0 +1,14 @@
+[Unit]
+Description=Certificates and setup pages for mail/imap/smtp/pop.<domain>
+After=network-online.target postgresql@16-main.service nginx.service
+Wants=network-online.target
+ConditionPathExists=/usr/local/sbin/cloudpanel-mail-helper
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/cloudpanel-mail-helper names-apply
+StandardInput=null
+Nice=10
+MemoryMax=256M
+TimeoutStartSec=1800
+UMask=0077

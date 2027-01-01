@@ -1,0 +1,379 @@
+#!/usr/bin/env python3
+"""Where do the sites and the Docker applications connect to?
+
+Runs every minute as root (cloudpanel-outbound.timer, docs/firewall.md). The
+kernel does the counting: the nftables table ``katman_outbound`` notes every new
+outgoing connection of a site account or a container together with its
+destination, before any rule has been applied (``tried``) and again after all
+of them (``sent``). What was tried and never sent was refused. This job empties
+the counters, finds out who the owner is and adds the numbers to
+``outbound_daily``; ``firewall_rules.outbound_findings`` looks for trouble.
+
+The same table refuses the destinations the operator closed (``outbound_closed``).
+Otherwise it changes nothing: the walls are katman_egress and katman_apps.
+
+  cloudpanel-outbound          count, store, look for trouble
+  cloudpanel-outbound apply    only load the closed destinations (panel)
+"""
+from __future__ import annotations
+
+import fcntl
+import importlib.machinery
+import importlib.util
+import ipaddress
+import json
+import os
+import pwd
+import re
+import socket
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+sys.dont_write_bytecode = True
+
+
+def load_firewall(path='/usr/local/sbin/cloudpanel-firewall'):
+    loader = importlib.machinery.SourceFileLoader('katman_firewall', path)
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+HERE = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'cloudpanel-firewall')
+fw = load_firewall(HERE)
+rules_of = fw.firewall_rules
+
+NFT = '/usr/sbin/nft'
+DOCKER = '/usr/bin/docker'
+TABLE = 'katman_outbound'
+STATE_DIR = '/var/lib/cloudpanel-outbound'
+STATE = STATE_DIR + '/state.json'
+LOCK = '/run/lock/cloudpanel-outbound.lock'
+SNAPSHOT = '/run/cloudpanel-metrics/outbound.json'
+BRIDGES = ('kap*', 'cpsites0', 'docker0', 'br-*')
+SITE_USER = re.compile(r'\Aks[0-9a-f]{18}\Z')
+NAME_RE = re.compile(r'\A[A-Za-z0-9_][A-Za-z0-9_.-]{0,250}\Z')
+BOX_RE = re.compile(r'[^A-Za-z0-9_.-]')
+PER_RUN = 500                   # destinations of one owner in one minute
+PER_DAY = 1000
+MAX_WINDOW = 20000
+NAMES_PER_RUN = 20
+REST = {'address': '0.0.0.0', 'port': 0, 'proto': 'any', 'country': ''}  # noqa: S104 - a label, not a socket
+# Destination lists that say "attacker"; a Tor exit or a crawler is not one.
+BAD_LISTS = ('spamhaus', 'cins', 'blocklist_de')
+SETS = ('site_tried4', 'site_sent4', 'site_tried6', 'site_sent6', 'box_tried4', 'box_sent4')
+
+CONTEXT = """
+SELECT json_build_object(
+ 'sites', (SELECT coalesce(json_agg(id),'[]') FROM sites),
+ 'apps', (SELECT coalesce(json_agg(id::text),'[]') FROM docker_apps),
+ 'closed', (SELECT coalesce(json_agg(json_build_object('owner',owner,'address',address::text) ORDER BY owner,address),'[]') FROM outbound_closed),
+ 'blocked', (SELECT coalesce(json_agg(address::text),'[]') FROM ip_blocks));
+"""
+
+STORE = """
+BEGIN;
+WITH given AS (SELECT * FROM jsonb_to_recordset('%(rows)s'::jsonb) AS x(owner text, address inet, port int, proto text, country text,
+    tries bigint, refused bigint, bytes bigint)),
+full_owners AS (SELECT owner FROM outbound_daily WHERE day=current_date GROUP BY owner HAVING count(*) >= %(limit)d),
+placed AS (SELECT g.*, g.owner IN (SELECT owner FROM full_owners) AND NOT EXISTS (SELECT 1 FROM outbound_daily d WHERE d.day=current_date
+    AND d.owner=g.owner AND d.address=g.address AND d.port=g.port AND d.proto=g.proto) AS rest FROM given g),
+final AS (SELECT owner, CASE WHEN rest THEN '0.0.0.0'::inet ELSE address END AS address, CASE WHEN rest THEN 0 ELSE port END AS port,
+    CASE WHEN rest THEN 'any' ELSE proto END AS proto, CASE WHEN rest THEN '' ELSE country END AS country,
+    sum(tries) AS tries, sum(refused) AS refused, sum(bytes) AS bytes FROM placed GROUP BY 1,2,3,4,5)
+INSERT INTO outbound_daily AS o(owner,address,port,proto,country,tries,refused,bytes)
+  SELECT owner,address,port,proto,country,tries,refused,bytes FROM final
+  ON CONFLICT (day,owner,address,port,proto) DO UPDATE SET tries=o.tries+excluded.tries, refused=o.refused+excluded.refused,
+    bytes=o.bytes+excluded.bytes, last_at=now();
+INSERT INTO outbound_findings AS f(owner,rule,target,detail)
+  SELECT owner,rule,target,detail FROM jsonb_to_recordset('%(found)s'::jsonb) AS x(owner text, rule text, target text, detail jsonb)
+  ON CONFLICT (owner,rule,target) DO UPDATE SET detail=excluded.detail, last_at=now(),
+    created_at=CASE WHEN f.last_at < now()-interval '1 day' THEN now() ELSE f.created_at END;
+DELETE FROM outbound_daily WHERE day < current_date-30;
+DELETE FROM outbound_findings WHERE last_at < now()-interval '30 days' AND accepted_at IS NULL;
+-- A deleted site or application takes its records along.
+DELETE FROM outbound_daily o WHERE NOT %(alive)s;
+DELETE FROM outbound_findings o WHERE NOT %(alive)s;
+DELETE FROM outbound_closed o WHERE owner IS NOT NULL AND NOT %(alive)s;
+UPDATE firewall_settings SET outbound_run=now();
+COMMIT;
+"""
+ALIVE = ("(owner LIKE 'box:%' OR owner IN (SELECT 'site:'||id FROM sites) OR owner IN (SELECT 'app:'||id FROM docker_apps))")
+UNNAMED = ("SELECT coalesce(json_agg(host(address)),'[]') FROM (SELECT address FROM outbound_daily WHERE name='' AND port<>0"
+           " AND last_at > now()-interval '10 minutes' GROUP BY address ORDER BY sum(tries) DESC LIMIT %d) x;" % NAMES_PER_RUN)
+SHOWN = ("SELECT coalesce(json_agg(json_build_object('owner',f.owner,'rule',f.rule,'detail',f.detail,'name',"
+         "coalesce((SELECT domain FROM sites WHERE 'site:'||id=f.owner),(SELECT name FROM docker_apps WHERE 'app:'||id=f.owner),substr(f.owner,5)))),'[]')"
+         " FROM outbound_findings f WHERE accepted_at IS NULL AND last_at > now()-interval '1 hour';")
+
+
+def literal(value):
+    # ASCII JSON inside a quoted SQL string: only the quote itself is special.
+    return json.dumps(value, ensure_ascii=True).replace("'", "''")
+
+
+# -- who --------------------------------------------------------------------
+
+def site_accounts(sites, entries=None):
+    """{uid: owner} of the site accounts."""
+    owners = {'ks' + site.replace('-', '')[:18]: 'site:' + site for site in sites}
+    return {entry.pw_uid: owners[entry.pw_name] for entry in (pwd.getpwall() if entries is None else entries)
+            if SITE_USER.match(entry.pw_name) and entry.pw_name in owners}
+
+
+def container_owner(info, sites, apps):
+    labels = (info.get('Config') or {}).get('Labels') or {}
+    if labels.get('katman.app') in apps:
+        return 'app:' + labels['katman.app']
+    if labels.get('katman.site') in sites:
+        return 'site:' + labels['katman.site']
+    return 'box:' + (BOX_RE.sub('', str(info.get('Name') or ''))[:80] or '?')
+
+
+def containers(sites, apps):
+    """{IPv4 address: owner} of the running containers."""
+    ids = fw.run([DOCKER, 'ps', '-q', '--no-trunc'], timeout=30).stdout.decode().split() if os.path.exists(DOCKER) else []
+    if not ids:
+        return {}
+    out = {}
+    for info in json.loads(fw.run([DOCKER, 'inspect', '--type', 'container', *ids], timeout=60).stdout or b'[]'):
+        for net in ((info.get('NetworkSettings') or {}).get('Networks') or {}).values():
+            if net and net.get('IPAddress'):
+                out[net['IPAddress']] = container_owner(info, sites, apps)
+    return out
+
+
+# -- kernel table -----------------------------------------------------------
+
+def render(uids, boxes, closed):
+    """nftables text. ``closed``: [(owner or None, network)]."""
+    lines = ['table inet %s {}' % TABLE, 'delete table inet %s' % TABLE, 'table inet %s {' % TABLE]
+    lines.append('  set uids { typeof meta skuid;%s }' % (' elements = { %s };' % ', '.join(map(str, sorted(uids))) if uids else ''))
+    for name in SETS:
+        who = 'meta skuid' if name.startswith('site') else 'ip saddr'
+        where = 'ip6 daddr' if name.endswith('6') else 'ip daddr'
+        # 65535 destinations at most; a flood cannot use up the memory.
+        lines.append('  set %s { typeof %s . %s . meta l4proto . th dport; flags dynamic,timeout; timeout 10m; size 65535; counter; }' % (name, who, where))
+
+    def note(name):
+        family = 'ip6' if name.endswith('6') else 'ip'
+        who = 'meta skuid' if name.startswith('site') else 'ip saddr'
+        return 'update @%s { %s . %s daddr . meta l4proto . th dport }' % (name, who, family)
+
+    refuse, boxes_of = {'output': [], 'forward': []}, {}
+    for ip, owner in sorted(boxes.items()):
+        boxes_of.setdefault(owner, []).append(ip)
+    uid_of = {}
+    for uid, owner in uids.items():
+        uid_of.setdefault(owner, []).append(uid)
+    for owner, net in closed:
+        family = 'ip6' if net.version == 6 else 'ip'
+        if owner is None or uid_of.get(owner):
+            who = '@uids' if owner is None else '{ %s }' % ', '.join(map(str, sorted(uid_of[owner])))
+            refuse['output'].append('meta skuid %s %s daddr %s reject' % (who, family, net))
+        if net.version == 4 and (owner is None or boxes_of.get(owner)):
+            refuse['forward'].append('%sip daddr %s reject' % ('' if owner is None else 'ip saddr { %s } ' % ', '.join(boxes_of[owner]), net))
+
+    def chain(name, hook, priority, body):
+        return ['  chain %s {' % name, '    type filter hook %s priority %d; policy accept;' % (hook, priority), *('    ' + line for line in body), '  }']
+
+    site = ['meta skuid != @uids accept', 'meta l4proto != { tcp, udp } accept']
+    lines += chain('site_tried', 'output', -10, site + ['ct state new meta nfproto ipv4 ' + note('site_tried4'), 'ct state new meta nfproto ipv6 ' + note('site_tried6')])
+    lines += chain('site_sent', 'output', 10, site + [
+        # Inside the server only the connection is of interest, not every packet.
+        'oifname "lo" ct state != new accept', 'ct direction original meta nfproto ipv4 ' + note('site_sent4'),
+        'ct direction original meta nfproto ipv6 ' + note('site_sent6')])
+    if refuse['output']:
+        lines += chain('site_closed', 'output', -5, refuse['output'])
+    body = ['meta l4proto != { tcp, udp } accept', 'meta nfproto != ipv4 accept']
+    lines += ['  chain box_tried {', '    ' + note('box_tried4'), '  }', '  chain box_sent {', '    ' + note('box_sent4'), '  }']
+    if refuse['forward']:
+        lines += ['  chain box_closed {', *('    ' + line for line in refuse['forward']), '  }']
+    for hook in ('forward', 'input'):
+        lines += chain('%s_tried' % hook, hook, -10, body + ['iifname "%s" ct state new jump box_tried' % name for name in BRIDGES])
+        lines += chain('%s_sent' % hook, hook, 10, body + ['iifname "%s" %s jump box_sent' % (
+            name, 'ct direction original' if hook == 'forward' else 'ct state new') for name in BRIDGES])
+    if refuse['forward']:
+        lines += chain('forward_closed', 'forward', -5, ['iifname "%s" jump box_closed' % name for name in BRIDGES])
+    return '\n'.join(lines + ['}']) + '\n'
+
+
+def parse_set(text):
+    """{(who, address, proto, port): (packets, bytes)} of what counted since the last reading."""
+    out = {}
+    for item in json.loads(text or '{}').get('nftables', []):
+        for entry in (item.get('set') or {}).get('elem') or []:
+            entry = entry.get('elem') or {}
+            count = entry.get('counter') or {}
+            key = (entry.get('val') or {}).get('concat')
+            if key and len(key) == 4 and count.get('packets'):
+                out[key[0], key[1], str(key[2]), int(key[3])] = (count['packets'], count['bytes'])
+    return out
+
+
+def read_sets():
+    """Read and empty. ``tried`` goes first: what it holds had already been sent."""
+    out = {}
+    for name in sorted(SETS, key=lambda name: 'sent' in name):
+        answer = fw.run([NFT, '-j', 'reset', 'set', 'inet', TABLE, name])
+        out[name] = parse_set(answer.stdout.decode()) if answer.returncode == 0 else {}
+    return out
+
+
+# -- numbers ----------------------------------------------------------------
+
+def merge(sets, uids, boxes, own):
+    """Rows per owner and destination; what stayed inside and was allowed is left out."""
+    rows = {}
+    for kind, names, owners in (('site', ('4', '6'), uids), ('box', ('4',), boxes)):
+        for version in names:
+            tried, sent = sets['%s_tried%s' % (kind, version)], sets['%s_sent%s' % (kind, version)]
+            for key in {*tried, *sent}:
+                who, address, proto, port = key
+                owner = owners.get(who) or ('box:?' if kind == 'box' else None)
+                if not owner:
+                    continue
+                ip = ipaddress.ip_address(address)
+                if ip.is_multicast or (ip.version == 4 and address.endswith('.255') and ip.is_private):
+                    continue                # looking for printers and the like
+                inner = ip.is_loopback or any(ip in net for net in own)
+                tries = tried.get(key, (0, 0))[0]
+                refused = tries if key not in sent else 0
+                if inner and not refused:
+                    continue
+                row = rows.setdefault((owner, address, proto, port), {
+                    'owner': owner, 'address': address, 'proto': proto, 'port': port, 'inner': inner, 'tries': 0, 'refused': 0, 'bytes': 0,
+                    # The egress wall reports these itself (alert egress_blocked).
+                    'known': kind == 'site'})
+                row['tries'] += tries
+                row['refused'] += refused
+                row['bytes'] += 0 if inner else sent.get(key, (0, 0))[1]
+    return list(rows.values())
+
+
+def limit(rows, most=PER_RUN):
+    """The busiest destinations of every owner; the others become one row."""
+    owners = {}
+    for row in rows:
+        owners.setdefault(row['owner'], []).append(row)
+    out = []
+    for owner, mine in owners.items():
+        mine.sort(key=lambda row: (-row['refused'], -row['tries'], -row['bytes'], row['address']))
+        out += mine[:most]
+        if len(mine) > most:
+            out.append({**REST, 'owner': owner, **{key: sum(row[key] for row in mine[most:]) for key in ('tries', 'refused', 'bytes')}})
+    return out
+
+
+def on_lists(rows, blocked):
+    """Mark destinations that a downloaded attacker list or our own block list names."""
+    nets = {'own': [net for net in map(fw.network, blocked) if net]}
+    for key in BAD_LISTS:
+        nets[key] = fw.read_nets([key])
+    index = {}
+    for name, items in nets.items():
+        for net in items:
+            index.setdefault((net.version, net.prefixlen), {}).setdefault(int(net.network_address), name)
+    for row in rows:
+        ip = ipaddress.ip_address(row['address'])
+        bits = ip.max_prefixlen
+        row['listed'] = '' if row['inner'] else next(
+            (found for (version, length), known in index.items() if version == ip.version
+             for found in [known.get(int(ip) >> (bits - length) << (bits - length))] if found), '')
+
+
+def reverse_name(address):
+    try:
+        name = socket.gethostbyaddr(address)[0]
+    except OSError:
+        return address, '-'
+    return address, name if NAME_RE.match(name) else '-'
+
+
+# -- runs -------------------------------------------------------------------
+
+def read_state():
+    try:
+        return json.loads(fw.read_file(STATE) or '{}')
+    except ValueError:
+        return {}
+
+
+def load_table(uids, boxes, closed, state):
+    text = render(uids, boxes, closed)
+    loaded = fw.run([NFT, '-t', 'list', 'table', 'inet', TABLE]).returncode == 0
+    if loaded and state.get('table') == text:
+        return False
+    fw.run([NFT, '-f', '-'], text.encode(), check=True)
+    state['table'] = text
+    return True
+
+
+def closed_nets(context):
+    return [(item['owner'], net) for item in context['closed'] for net in [fw.network(item['address'])] if net]
+
+
+def work(only_apply=False):
+    state, now = read_state(), int(time.time())
+    context = json.loads(fw.psql(CONTEXT))
+    uids = site_accounts(context['sites'])
+    boxes = containers(set(context['sites']), set(context['apps']))
+    # A container that was replaced within this minute still has its old address.
+    known = {**state.get('boxes', {}), **boxes}
+    # Counted so far, before a new table starts from zero.
+    sets = read_sets() if state.get('table') else {name: {} for name in SETS}
+    load_table(uids, boxes, closed_nets(context), state)
+    own = fw.PROTECTED + fw.own_networks()
+    rows = merge(sets, uids, known, own)
+    window = [row for row in state.get('window', []) if row['at'] > now - rules_of.OUT_WINDOW] + [{**row, 'at': now} for row in rows]
+    window = window[-MAX_WINDOW:]
+    state.update(boxes=boxes, window=window)
+    if rows or not only_apply:
+        store(rows, window, context)
+    fw.write_file(STATE, json.dumps(state), 0o600)
+
+
+def store(rows, window, context):
+    on_lists(window, context['blocked'])
+    logged = {row['owner'] for row in window if row['known']}
+    found = [{'owner': owner, 'rule': rule, 'target': target, 'detail': {**detail, **({'logged': True} if rule in ('mail', 'inner') and owner in logged else {})}}
+             for owner, rule, target, detail in rules_of.outbound_findings(window)]
+    where = fw.logstats().countries()
+    # Attempts inside the server are findings, not destinations.
+    kept = limit([row for row in rows if not row['inner'] or row['refused']])
+    fields = ('owner', 'address', 'port', 'proto', 'tries', 'refused', 'bytes')
+    given = [{**{key: row[key] for key in fields}, 'country': '' if row.get('inner') or not row['port'] else where(row['address']) or ''} for row in kept]
+    fw.psql(STORE % {'rows': literal(given), 'found': literal(found), 'limit': PER_DAY, 'alive': ALIVE})
+    shown = [item for item in json.loads(fw.psql(SHOWN) or '[]') if not item['detail'].get('logged')]
+    os.makedirs(os.path.dirname(SNAPSHOT), mode=0o755, exist_ok=True)
+    fw.write_file(SNAPSHOT, json.dumps({'collected_at': int(time.time()), 'ok': True, 'findings': shown[:50]}), 0o644)
+
+
+def name_new():
+    waiting = json.loads(fw.psql(UNNAMED) or '[]')
+    if not waiting:
+        return
+    with ThreadPoolExecutor(10) as pool:
+        names = [{'address': address, 'name': name} for address, name in pool.map(reverse_name, waiting)]
+    fw.psql("UPDATE outbound_daily o SET name=x.name FROM jsonb_to_recordset('%s'::jsonb) AS x(address inet, name text)"
+            " WHERE o.address=x.address AND o.name='';" % literal(names))
+
+
+def main(argv):
+    if argv not in ([], ['apply']):
+        print(__doc__.strip(), file=sys.stderr)
+        return 2
+    os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+    fd = os.open(LOCK, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        work(only_apply=bool(argv))
+    finally:
+        os.close(fd)
+    if not argv:
+        name_new()                          # slow DNS must not hold up the panel
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main(sys.argv[1:]))

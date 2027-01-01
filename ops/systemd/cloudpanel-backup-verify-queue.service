@@ -1,0 +1,23 @@
+[Unit]
+Description=CloudPanel queued backup-verify sweep (drains verify-backup jobs)
+After=postgresql@16-main.service
+Wants=postgresql@16-main.service
+ConditionPathExists=/etc/cloudpanel-control/backup.json
+
+[Service]
+Type=oneshot
+User=root
+# Queue-only: verify failures are recorded on the run/job and alerted by
+# monitoring, so a corrupt backup cannot fail this unit every sweep.
+ExecStart=/usr/local/sbin/cloudpanel-backup drain
+StandardInput=null
+Nice=10
+IOSchedulingClass=idle
+MemoryMax=256M
+TasksMax=32
+TimeoutStartSec=1800
+UMask=0077
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=read-only
+ReadWritePaths=/run/lock

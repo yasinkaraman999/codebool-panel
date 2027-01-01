@@ -1,0 +1,32 @@
+[Unit]
+Description=CloudPanel mail blocklist (RBL) check of the server's public addresses
+Documentation=file:/opt/cloudpanel-control/api/mail_rbl.py
+After=postgresql@16-main.service unbound.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=controlapi
+Group=controlapi
+Environment="CONTROL_DATABASE_URL=dbname=cloudpanel_control user=controlapi host=/var/run/postgresql"
+Environment=PYTHONDONTWRITEBYTECODE=1
+WorkingDirectory=/opt/cloudpanel-control/api
+ExecStart=/opt/cloudpanel-control/venv/bin/python /opt/cloudpanel-control/api/mail_rbl.py --once
+Nice=10
+MemoryMax=96M
+TasksMax=16
+TimeoutStartSec=120
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+# DNS goes only to the local Unbound resolver (127.0.0.1:5335); netlink is
+# needed by `hostname -I` to list the public addresses.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+IPAddressAllow=localhost
+IPAddressDeny=any
+LockPersonality=yes

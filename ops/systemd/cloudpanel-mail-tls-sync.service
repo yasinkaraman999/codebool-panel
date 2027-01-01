@@ -1,0 +1,7 @@
+[Unit]
+Description=Copy the panel host Let's Encrypt certificate to /etc/ssl/mail
+ConditionPathExists=/etc/cloudpanel-mail/tls-source.conf
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/cloudpanel-mail-tls-from-panel

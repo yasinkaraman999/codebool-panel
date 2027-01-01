@@ -1,0 +1,17 @@
+@{
+    ViewData["Title"] = "Katman .NET MVC";
+    var env = System.Runtime.InteropServices.RuntimeInformation.FrameworkDescription;
+    var os = System.Runtime.InteropServices.RuntimeInformation.OSDescription;
+}
+<div class="text-center">
+    <h1 class="display-5">Katman · .NET MVC çalışıyor</h1>
+    <p>Bu sayfa <strong>net.acmehost.example</strong> konteynerinde ASP.NET Core MVC ile üretildi.</p>
+    <table class="table table-sm mx-auto" style="max-width:560px">
+        <tr><th>Çalışma zamanı</th><td>@env</td></tr>
+        <tr><th>İşletim sistemi</th><td>@os</td></tr>
+        <tr><th>Sunucu saati (UTC)</th><td>@DateTime.UtcNow.ToString("yyyy-MM-dd HH:mm:ss")</td></tr>
+        <tr><th>İstek şeması</th><td>@Context.Request.Scheme</td></tr>
+        <tr><th>İstemci IP</th><td>@Context.Connection.RemoteIpAddress</td></tr>
+    </table>
+    <p class="text-muted">Türkçe karakter testi: ğüşıöç ĞÜŞİÖÇ</p>
+</div>

@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Installed as /usr/local/sbin/clp-update, which root's PATH finds before
+# CloudPanel's /usr/bin/clp-update: a routine `clp-update` goes through the
+# backup + re-hardening + verification wrapper. The raw upstream updater stays
+# available as /usr/bin/clp-update for emergencies.
+exec /usr/local/sbin/cloudpanel-safe-update "$@"

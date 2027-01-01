@@ -1,0 +1,42 @@
+[Unit]
+Description=Cloudflare Tunnel (cloudpanel-acmehost, remote-managed)
+Documentation=file:/opt/cloudpanel-control/api/../../docs/cloudflare.md
+After=network-online.target nginx.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+# TUNNEL_TOKEN is read from the root-owned 0600 EnvironmentFile. The token is
+# never placed in argv, so it does not appear in `ps` or in the journal.
+DynamicUser=yes
+EnvironmentFile=/etc/cloudpanel-control/cloudflared.env
+ExecStart=/usr/local/bin/cloudflared --no-autoupdate tunnel run
+Restart=always
+RestartSec=5
+TimeoutStartSec=0
+TimeoutStopSec=30
+KillMode=mixed
+
+# Hardening: the connector only needs UDP/TCP sockets and reads system CAs.
+# It writes no local files, so ProtectSystem=strict needs no ReadWritePaths.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

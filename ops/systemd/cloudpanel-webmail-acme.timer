@@ -1,0 +1,13 @@
+[Unit]
+Description=Daily renewal pass for webmail Let's Encrypt certificates
+
+[Timer]
+OnBootSec=20min
+# A clock time, not "so long after the last run": that lost its next run when
+# systemd reloaded during a deploy, and the job silently stopped.
+OnCalendar=*-*-* 03:20:00
+RandomizedDelaySec=1h
+Persistent=true
+
+[Install]
+WantedBy=timers.target

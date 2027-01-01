@@ -1,0 +1,14 @@
+[Unit]
+Description=Bridge MariaDB listens on for remote access (cpsites0)
+Documentation=file:/opt/cloudpanel-control/api/../../docs/database-remote.md
+After=docker.service
+Requires=docker.service
+Before=mariadb.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/cloudpanel-net-helper ensure-network
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,29 @@
+[Unit]
+Description=Webshell scan of PHP sites and egress drop snapshot
+Documentation=file:/opt/cloudpanel-control/docs/security-hardening.md
+
+[Service]
+Type=oneshot
+# No explicit User=: with User= set, NoNewPrivileges + RestrictAddressFamilies
+# makes systemd forbid setuid, and the posture check needs `runuser -u
+# postgres` (bisected on the production host). The unit runs as root anyway.
+ExecStart=/usr/local/sbin/cloudpanel-malware-scan scan --snapshot
+ExecStartPost=-/usr/local/sbin/cloudpanel-egress snapshot
+ExecStartPost=-/usr/local/sbin/cloudpanel-security-posture --snapshot
+StandardInput=null
+# Bounded so a large tree never competes with the sites on a 4 GB host.
+Nice=19
+IOSchedulingClass=idle
+CPUQuota=30%
+MemoryMax=256M
+TasksMax=16
+TimeoutStartSec=600
+UMask=0077
+# No PrivateTmp: the scan must see the real /tmp, /var/tmp and /dev/shm where
+# a shell drops payloads (scan_shared_tmp).
+ProtectSystem=strict
+# /run/lock: the hardening dry-run takes the same flock as the reconcile timer.
+ReadWritePaths=/var/lib/cloudpanel-malware /run/cloudpanel-metrics /var/lib/cloudpanel-egress /run/lock
+StateDirectory=cloudpanel-malware cloudpanel-egress
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK

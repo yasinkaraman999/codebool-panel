@@ -1,0 +1,13 @@
+ALTER TABLE sites DROP CONSTRAINT sites_id_check;
+ALTER TABLE sites ADD COLUMN kind text CHECK(kind IN ('php','node'));
+ALTER TABLE sites ADD COLUMN profile text CHECK(profile IN ('micro','small'));
+ALTER TABLE sites ADD COLUMN state text NOT NULL DEFAULT 'ready' CHECK(state IN ('pending','provisioning','ready','failed'));
+ALTER TABLE sites ADD COLUMN detail text;
+ALTER TABLE sites ADD COLUMN created_at timestamptz NOT NULL DEFAULT now();
+ALTER TABLE sites ADD COLUMN request_id text;
+ALTER TABLE sites ADD COLUMN actor_id text REFERENCES users(id);
+ALTER TABLE sites ADD CONSTRAINT sites_actor_request UNIQUE(actor_id,request_id);
+ALTER TABLE jobs DROP CONSTRAINT jobs_status_check;
+ALTER TABLE jobs ADD CONSTRAINT jobs_status_check CHECK(status IN ('queued','running','succeeded','failed','pending','provisioning','ready'));
+CREATE UNIQUE INDEX sites_one_provision_job ON jobs(site_id) WHERE operation='provision-site';
+INSERT INTO schema_migrations(version) VALUES(2);

@@ -1,0 +1,986 @@
+#!/usr/bin/python3 -I
+"""Root-side OS / component update status and actions for the superadmin "Güvenlik ve Güncellemeler" page.
+
+Invocation (root only; one fixed verb in argv[1], JSON on stdin, JSON on stdout):
+
+    cloudpanel-updates-helper status  <<< '{}'
+    cloudpanel-updates-helper refresh <<< '{}'
+    cloudpanel-updates-helper apply   <<< '{"action": "os|security|cloudpanel"}'
+    cloudpanel-updates-helper job     <<< '{"id": "<job id>"}'   (id optional: latest)
+    cloudpanel-updates-helper jobs    <<< '{}'
+    cloudpanel-updates-helper reboot  <<< '{"cancel": false}'
+
+``status`` is read-only: it simulates ``apt-get dist-upgrade`` (no lock, no
+change), reads dpkg/apt state, the reboot marker, the apt history, the
+effective sshd configuration, the firewall and fail2ban, and the local Docker
+images. ``refresh`` runs ``apt-get update`` only (package lists).
+
+``apply`` never installs anything itself. It creates a job record and starts
+``/usr/local/sbin/cloudpanel-update-runner <action> <id>`` as a detached
+transient systemd unit (``katman-update-<id>``): a PostgreSQL package upgrade
+stops the API, so the work must not be a child of the API process. One job at
+a time (the runner holds /run/cloudpanel-update.lock). ``job``/``jobs`` read the
+state files and the sanitised log tail the runner writes. ``reboot`` schedules
+``shutdown -r +1`` (cancellable) and refuses while an update job runs.
+
+Safety properties (exercised by ``tests/test_updates_helper.py``):
+
+* The verb is matched against a fixed set. Of the stdin JSON only ``action``
+  (one of three fixed names), ``id`` (strict regex) and ``cancel`` (boolean) are
+  ever used. A package name, path or argument never comes from the caller.
+* Every subprocess is a list argv with an absolute binary path, no shell, a
+  timeout, a sanitised environment (``LC_ALL=C``) and closed stdin.
+* Every section is best effort: a missing tool or a failing command turns that
+  section into ``null``/``unknown`` and never aborts the whole status.
+* Command output that is returned to the caller (``refresh``) is stripped of
+  control characters, credentials in URLs are masked and it is capped at 2 KiB.
+"""
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+VERBS = ('status', 'refresh', 'apply', 'job', 'jobs', 'reboot')
+ACTIONS = ('os', 'security', 'cloudpanel')
+JOB_ID_RE = re.compile(r'^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{6}\Z')
+ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LC_ALL': 'C', 'LANG': 'C',
+       'DEBIAN_FRONTEND': 'noninteractive', 'HOME': '/root'}
+APT_GET = '/usr/bin/apt-get'
+APT_MARK = '/usr/bin/apt-mark'
+APT_CONFIG = '/usr/bin/apt-config'
+DPKG_QUERY = '/usr/bin/dpkg-query'
+SYSTEMCTL = '/usr/bin/systemctl'
+SSHD = '/usr/sbin/sshd'
+NFT = '/usr/sbin/nft'
+UFW = '/usr/sbin/ufw'
+F2B = '/usr/bin/fail2ban-client'
+DOCKER = '/usr/bin/docker'
+CLPCTL = '/usr/bin/clpctl'
+NGINX = '/usr/sbin/nginx'
+SYSTEMD_RUN = '/usr/bin/systemd-run'
+SHUTDOWN = '/usr/sbin/shutdown'
+RUNNER = '/usr/local/sbin/cloudpanel-update-runner'
+
+OS_RELEASE = Path('/etc/os-release')
+REBOOT_FLAG = Path('/var/run/reboot-required')
+REBOOT_PKGS = Path('/var/run/reboot-required.pkgs')
+UPDATE_STAMP = Path('/var/lib/apt/periodic/update-success-stamp')
+LISTS_DIR = Path('/var/lib/apt/lists')
+HISTORY = Path('/var/log/apt/history.log')
+AUTO_UPGRADES = Path('/etc/apt/apt.conf.d/20auto-upgrades')
+PROC_UPTIME = Path('/proc/uptime')
+LOCK = Path('/run/cloudpanel-updates-helper.lock')
+STATE_DIR = Path('/var/lib/cloudpanel-updates')
+JOBS_DIR = STATE_DIR / 'jobs'
+LOG_DIR = Path('/var/log/cloudpanel-updates')
+RUN_LOCK = Path('/run/cloudpanel-update.lock')        # held by the runner while it works
+APPLY_LOCK = Path('/run/cloudpanel-update-apply.lock')  # serialises concurrent `apply` calls
+SHUTDOWN_SCHEDULED = Path('/run/systemd/shutdown/scheduled')
+
+MAX_UPGRADABLE = 2000
+MAX_IMAGES = 100
+HISTORY_TAIL = 512 * 1024
+REFRESH_TIMEOUT = 300
+STDERR_CAP = 2048
+START_GRACE = 45          # seconds a freshly queued job may wait for its runner
+LOG_LINES = 200
+LOG_CAP = 64 * 1024
+LOG_READ = 256 * 1024
+JOBS_LISTED = 10
+REBOOT_DELAY = 60
+RUNNER_TIMEOUT_START = '3h'
+
+GROUP_LABELS = {
+    'os': 'İşletim sistemi', 'cloudpanel': 'CloudPanel', 'web': 'Web sunucusu',
+    'php': 'PHP', 'database': 'Veritabanları', 'mail': 'E-posta', 'dns': 'DNS',
+    'container': 'Konteyner', 'security': 'Güvenlik', 'other': 'Diğer'}
+
+# (id, label, group, (candidate package names, first installed wins))
+COMPONENTS = (
+    ('cloudpanel', 'CloudPanel', 'cloudpanel', ('cloudpanel',)),
+    ('nginx', 'Nginx', 'web', ('nginx',)),
+    ('mariadb', 'MariaDB', 'database', ('mariadb-server', 'mariadb-server-core')),
+    ('postgresql', 'PostgreSQL', 'database', ('postgresql-16', 'postgresql')),
+    ('redis', 'Redis', 'database', ('redis-server',)),
+    ('docker', 'Docker', 'container', ('docker-ce', 'docker.io')),
+    ('postfix', 'Postfix', 'mail', ('postfix',)),
+    ('dovecot', 'Dovecot', 'mail', ('dovecot-core',)),
+    ('pdns', 'PowerDNS', 'dns', ('pdns-server',)),
+    ('fail2ban', 'Fail2ban', 'security', ('fail2ban',)),
+    ('openssh', 'OpenSSH sunucusu', 'security', ('openssh-server',)),
+    ('openssl', 'OpenSSL', 'security', ('openssl',)),
+    ('python3', 'Python 3', 'other', ('python3',)),
+)
+PHP_FPM_RE = re.compile(r'^php(\d+\.\d+)-fpm$')
+JAIL_RE = re.compile(r'^[A-Za-z0-9_.-]{1,64}$')
+VERSION_RE = re.compile(r'\d+(?:\.\d+)+')
+
+
+# ------------------------------------------------------------------ plumbing
+
+def run(args, timeout=30):
+    """Run a fixed argv; return ``(code, stdout, stderr)``; never raises."""
+    try:
+        done = subprocess.run(args, capture_output=True, text=True, errors='replace',
+                              timeout=timeout, env=ENV, check=False, stdin=subprocess.DEVNULL,
+                              cwd='/')
+    except subprocess.TimeoutExpired as error:
+        out = error.stdout if isinstance(error.stdout, str) else ''
+        return 124, out, 'timeout'
+    except (OSError, ValueError) as error:
+        return 127, '', type(error).__name__
+    return done.returncode, done.stdout or '', done.stderr or ''
+
+
+def iso(epoch):
+    if epoch is None:
+        return None
+    return datetime.fromtimestamp(float(epoch), timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+
+def read_text(path, limit=1 << 20):
+    try:
+        with open(path, 'rb') as handle:
+            return handle.read(limit).decode('utf-8', 'replace')
+    except OSError:
+        return ''
+
+
+def read_gz_tail(path, limit=HISTORY_TAIL):
+    """Tail of a rotated, gzip-compressed log (bounded decompression)."""
+    import gzip
+    try:
+        with gzip.open(path, 'rb') as handle:
+            data = handle.read(4 * 1024 * 1024)
+    except (OSError, EOFError):
+        return ''
+    text = data[-limit:].decode('utf-8', 'replace')
+    if len(data) > limit and '\n\n' in text:
+        text = text.split('\n\n', 1)[1]
+    return text
+
+
+def read_tail(path, limit=HISTORY_TAIL):
+    try:
+        with open(path, 'rb') as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            handle.seek(max(0, size - limit))
+            data = handle.read(limit).decode('utf-8', 'replace')
+    except OSError:
+        return ''
+    if size > limit and '\n\n' in data:
+        data = data.split('\n\n', 1)[1]  # drop the possibly cut first block
+    return data
+
+
+def sanitize(text, cap=STDERR_CAP):
+    text = re.sub(r'(?i)(\b[a-z][a-z0-9+.-]*://)[^/\s:@]+:[^/\s@]+@', r'\1***@', text or '')
+    text = re.sub(r'[\x00-\x08\x0b-\x1f\x7f]', '', text)
+    return text[-cap:]
+
+
+# ------------------------------------------------------------------- parsers
+
+def parse_os_release(text):
+    values = {}
+    for line in (text or '').splitlines():
+        if '=' in line and not line.lstrip().startswith('#'):
+            key, _, value = line.partition('=')
+            values[key.strip()] = value.strip().strip('"').strip("'")
+    return values
+
+
+def kernel_key(name):
+    """``6.8.0-151-generic`` / ``linux-image-6.8.0-151-generic`` -> (6, 8, 0, 151)."""
+    hit = re.search(r'(\d+)\.(\d+)\.(\d+)-(\d+)', name or '')
+    return tuple(int(part) for part in hit.groups()) if hit else None
+
+
+def newest_kernel(package_names):
+    best = None
+    for name in package_names:
+        key = kernel_key(name)
+        if key and name.startswith('linux-image-') and (best is None or key > best[0]):
+            best = (key, name[len('linux-image-'):])
+    return best[1] if best else None
+
+
+def parse_dpkg_installed(text):
+    """``name\\tversion\\tstatus`` lines -> {name: version} for fully installed packages."""
+    packages = {}
+    for line in (text or '').splitlines():
+        parts = line.split('\t')
+        if len(parts) >= 3 and parts[2].strip().startswith('ii'):
+            packages[parts[0].strip()] = parts[1].strip()
+    return packages
+
+
+SIM_INST = re.compile(r'^Inst (\S+)(?: \[([^\]]*)\])? \((\S+) ([^\[\)]*?)(?: \[[^\]]*\])?\)')
+SIM_CONF = re.compile(r'^Conf (\S+)')
+SIM_REMV = re.compile(r'^Remv (\S+)')
+
+
+def parse_simulation(text):
+    """Parse ``apt-get -s dist-upgrade``; returns upgrades, conf/remv counts."""
+    upgrades, conf, remv = [], set(), set()
+    for line in (text or '').splitlines():
+        hit = SIM_INST.match(line)
+        if hit:
+            name, old, new, origin = hit.groups()
+            origin = origin.strip()
+            upgrades.append({'name': name, 'installed': old or None, 'candidate': new,
+                             'origin': origin, 'security': '-security' in origin,
+                             'new_install': old is None})
+            continue
+        hit = SIM_CONF.match(line)
+        if hit:
+            conf.add(hit.group(1))
+            continue
+        hit = SIM_REMV.match(line)
+        if hit:
+            remv.add(hit.group(1))
+    return {'upgrades': upgrades, 'conf': len(conf), 'remv': len(remv)}
+
+
+def _count_entries(value):
+    # "name:arch (old, new), name2:arch (old, new)" -> number of "(...)" groups
+    return len(re.findall(r'\([^()]*\)', value or ''))
+
+
+def parse_history(text):
+    """Last history.log transaction that installed/upgraded something."""
+    blocks, current = [], {}
+    for line in (text or '').splitlines():
+        if not line.strip():
+            if current:
+                blocks.append(current)
+            current = {}
+            continue
+        key, sep, value = line.partition(': ')
+        if sep:
+            current[key.strip()] = value.strip()
+    if current:
+        blocks.append(current)
+    for block in reversed(blocks):
+        if 'Upgrade' in block or 'Install' in block:
+            command = re.sub(r'[\x00-\x1f\x7f]', '', block.get('Commandline', ''))[:200]
+            return {'start': block.get('Start-Date', ''), 'command': command,
+                    'upgraded': _count_entries(block.get('Upgrade')),
+                    'installed': _count_entries(block.get('Install')),
+                    'removed': _count_entries(block.get('Remove'))}
+    return None
+
+
+def parse_history_date(value):
+    """``2026-11-20  06:25:10`` -> ISO UTC-ish string (apt logs local time)."""
+    hit = re.match(r'(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}:\d{2})', value or '')
+    return hit.group(1) + 'T' + hit.group(2) if hit else None
+
+
+def parse_apt_conf(text):
+    """``APT::Periodic::X "1";`` lines (20auto-upgrades or apt-config dump)."""
+    values = {}
+    for hit in re.finditer(r'^\s*APT::Periodic::([A-Za-z-]+)\s+"([^"]*)"\s*;', text or '', re.M):
+        values[hit.group(1)] = hit.group(2)
+    return values
+
+
+def parse_sshd_t(text):
+    values = {}
+    for line in (text or '').splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) == 2:
+            key = parts[0].lower()
+            values.setdefault(key, parts[1].strip().lower())
+            if key == 'port':
+                values.setdefault('ports', []).append(parts[1].strip())
+    return values
+
+
+def parse_f2b_jails(text):
+    hit = re.search(r'Jail list:\s*(.*)', text or '')
+    if not hit:
+        return []
+    return [name for name in (part.strip() for part in hit.group(1).split(','))
+            if JAIL_RE.match(name)]
+
+
+def parse_f2b_jail(text):
+    def number(label):
+        hit = re.search(label + r':\s*(\d+)', text or '')
+        return int(hit.group(1)) if hit else 0
+    return {'banned': number('Currently banned'), 'total_banned': number('Total banned'),
+            'failed': number('Currently failed')}
+
+
+def parse_docker_images(text):
+    images = []
+    for line in (text or '').splitlines():
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(row, dict):
+            continue
+        repo = str(row.get('Repository') or '')
+        tag = str(row.get('Tag') or '')
+        if repo == '<none>' and tag == '<none>':
+            continue
+        images.append({'repository': repo[:200], 'tag': tag[:100],
+                       'created_at': str(row.get('CreatedAt') or '')[:40],
+                       'created_since': str(row.get('CreatedSince') or '')[:40],
+                       'size': str(row.get('Size') or '')[:20]})
+        if len(images) >= MAX_IMAGES:
+            break
+    return images
+
+
+def group_for(name):
+    if re.match(r'^(linux-|ubuntu-|grub|shim|initramfs-tools)', name):
+        return 'os'
+    if name.startswith(('cloudpanel', 'clp-')):
+        return 'cloudpanel'
+    if name.startswith('nginx'):
+        return 'web'
+    if re.match(r'^php(\d|-|$)', name):
+        return 'php'
+    if name.startswith(('mariadb', 'mysql', 'postgresql', 'libpq', 'redis')):
+        return 'database'
+    if name.startswith(('postfix', 'dovecot')):
+        return 'mail'
+    if name.startswith('pdns'):
+        return 'dns'
+    if name.startswith(('docker', 'containerd', 'runc')):
+        return 'container'
+    if name.startswith(('openssh', 'fail2ban', 'libssl')) or name == 'openssl':
+        return 'security'
+    return 'other'
+
+
+def version_of(text):
+    hit = VERSION_RE.search(text or '')
+    return hit.group(0) if hit else None
+
+
+# ----------------------------------------------------------------- sections
+
+def os_section(runner=run):
+    values = parse_os_release(read_text(OS_RELEASE))
+    code, out, _ = runner([DPKG_QUERY, '-W', '-f', '${Package}\t${Version}\t${db:Status-Abbrev}\n',
+                           'linux-image-[0-9]*'], 20)
+    names = list(parse_dpkg_installed(out)) if code == 0 else []
+    running = os.uname().release
+    newest = newest_kernel(names)
+    key_run, key_new = kernel_key(running), kernel_key(newest)
+    pkgs = [line.strip() for line in read_text(REBOOT_PKGS, 8192).splitlines() if line.strip()][:50]
+    uptime = None
+    try:
+        uptime = int(float(read_text(PROC_UPTIME, 256).split()[0]))
+    except (IndexError, ValueError):
+        pass
+    return {'pretty_name': values.get('PRETTY_NAME') or None,
+            'version_id': values.get('VERSION_ID') or None,
+            'kernel_running': running, 'kernel_newest': newest,
+            'kernel_pending': bool(key_run and key_new and key_new > key_run),
+            'reboot_required': REBOOT_FLAG.exists(), 'reboot_packages': pkgs,
+            'uptime_seconds': uptime}
+
+
+def lists_updated_epoch():
+    try:
+        return UPDATE_STAMP.stat().st_mtime
+    except OSError:
+        pass
+    newest = None
+    try:
+        for entry in LISTS_DIR.iterdir():
+            if entry.is_file():
+                mtime = entry.stat().st_mtime
+                newest = mtime if newest is None or mtime > newest else newest
+    except OSError:
+        pass
+    return newest
+
+
+def apt_section(packages, runner=run, now=None):
+    now = time.time() if now is None else now
+    epoch = lists_updated_epoch()
+    config = parse_apt_conf(read_text(AUTO_UPGRADES, 4096))
+    code, out, _ = runner([APT_CONFIG, 'dump'], 15)
+    if code == 0:
+        config.update(parse_apt_conf(out))  # effective value wins over one file
+    code, out, _ = runner([APT_MARK, 'showhold'], 15)
+    held = [line.strip() for line in out.splitlines() if line.strip()][:100] if code == 0 else []
+    code, out, _ = runner([SYSTEMCTL, 'is-active', 'unattended-upgrades'], 10)
+    history = parse_history(read_tail(HISTORY))
+    if not history:
+        # logrotate empties history.log weekly; fall back to rotated copies.
+        for n in range(1, 5):
+            history = parse_history(read_gz_tail(Path(str(HISTORY) + '.' + str(n) + '.gz')))
+            if history:
+                break
+    if history:
+        history['start_iso'] = parse_history_date(history.get('start'))
+    return {'lists_updated_at': iso(epoch),
+            'lists_age_seconds': int(now - epoch) if epoch else None,
+            'history': history,
+            'unattended': {'installed': 'unattended-upgrades' in packages,
+                           'service_active': out.strip() == 'active',
+                           'update_lists': config.get('Update-Package-Lists'),
+                           'unattended_upgrade': config.get('Unattended-Upgrade'),
+                           'enabled': config.get('Unattended-Upgrade') == '1'},
+            'held': held}
+
+
+def upgradable_section(runner=run):
+    code, out, err = runner([APT_GET, '-s', '-o', 'Debug::NoLocking=1', '-o', 'APT::Get::Assume-Yes=false',
+                             'dist-upgrade'], 90)
+    if code not in (0,) and 'Inst ' not in out:
+        return {'ok': False, 'error': sanitize(err, 300) or 'apt simulation failed',
+                'items': [], 'total': 0, 'security': 0, 'conf': 0, 'remv': 0, 'truncated': False}
+    parsed = parse_simulation(out)
+    items = []
+    for item in parsed['upgrades']:
+        item['group'] = group_for(item['name'])
+        items.append(item)
+    items.sort(key=lambda row: (not row['security'], row['group'], row['name']))
+    return {'ok': True, 'items': items[:MAX_UPGRADABLE], 'total': len(items),
+            'security': sum(1 for row in items if row['security']),
+            'conf': parsed['conf'], 'remv': parsed['remv'],
+            'truncated': len(items) > MAX_UPGRADABLE}
+
+
+def components_section(packages, upgradable, os_info, runner=run):
+    by_name = {item['name']: item for item in upgradable.get('items', [])}
+    rows = []
+
+    def add(ident, label, group, names, installed=None):
+        found = next((name for name in names if name in packages), None)
+        pkg_version = packages.get(found) if found else installed
+        if pkg_version is None:
+            return
+        change = by_name.get(found) if found else None
+        rows.append({'id': ident, 'label': label, 'group': group, 'package': found,
+                     'installed': pkg_version,
+                     'candidate': change['candidate'] if change else None,
+                     'security': bool(change and change['security'])})
+
+    kernel_change = next((item for item in upgradable.get('items', [])
+                          if item['name'].startswith('linux-image-')), None)
+    rows.append({'id': 'kernel', 'label': 'Linux çekirdeği', 'group': 'os', 'package': None,
+                 'installed': os_info.get('kernel_running'),
+                 'candidate': (kernel_change['candidate'] if kernel_change
+                               else (os_info.get('kernel_newest') if os_info.get('kernel_pending') else None)),
+                 'security': bool(kernel_change and kernel_change['security'])})
+    for ident, label, group, names in COMPONENTS:
+        add(ident, label, group, names)
+        if ident == 'cloudpanel':
+            code, out, err = runner([CLPCTL, '--version'], 15)
+            version = version_of(out + ' ' + err) if code == 0 else None
+            if version:
+                rows.append({'id': 'clpctl', 'label': 'clpctl', 'group': 'cloudpanel', 'package': None,
+                             'installed': version, 'candidate': None, 'security': False})
+        if ident == 'nginx' and 'nginx' not in packages:
+            code, out, err = runner([NGINX, '-v'], 15)
+            version = version_of(out + ' ' + err) if code == 0 else None
+            if version:
+                add('nginx', 'Nginx', 'web', (), installed=version)
+    php = sorted((name for name in packages if PHP_FPM_RE.match(name)),
+                 key=lambda value: [int(p) for p in re.findall(r'\d+', value)])
+    for name in php:
+        version = PHP_FPM_RE.match(name).group(1)
+        add('php' + version, 'PHP ' + version + ' (FPM)', 'php', (name,))
+    return rows
+
+
+def docker_section(runner=run):
+    if not os.path.exists(DOCKER):
+        return None
+    code, out, _ = runner([DOCKER, 'images', '--format', '{{json .}}'], 20)
+    return parse_docker_images(out) if code == 0 else None
+
+
+def ssh_section(runner=run):
+    code, out, _ = runner([SSHD, '-T'], 15)
+    return parse_sshd_t(out) if code == 0 and out.strip() else None
+
+
+def firewall_section(runner=run):
+    code, out, _ = runner([UFW, 'status'], 10)
+    if code == 0 and re.search(r'^Status:\s*active', out, re.M):
+        return {'kind': 'ufw', 'active': True, 'input_filter': True}
+    code, out, _ = runner([NFT, 'list', 'ruleset'], 20)
+    if code != 0:
+        return None
+    return parse_nft(out)
+
+
+def parse_nft(text):
+    """Docker adds its own tables, so "has rules" is not enough: look for a
+    base chain on the input hook that drops/rejects (policy or rule)."""
+    chains = re.findall(r'chain\s+\S+\s*\{[^}]*?hook input[^}]*\}', text or '', re.S)
+    filtered = any(re.search(r'policy drop|\bdrop\b|\breject\b', chain) for chain in chains)
+    return {'kind': 'nft', 'active': bool(re.search(r'\bchain\b', text or '')),
+            'input_filter': filtered}
+
+
+def fail2ban_section(runner=run):
+    code, out, _ = runner([SYSTEMCTL, 'is-active', 'fail2ban'], 10)
+    active = out.strip() == 'active'
+    info = {'active': active, 'jails': [], 'banned': 0}
+    if not active:
+        return info
+    code, out, _ = runner([F2B, 'status'], 15)
+    if code != 0:
+        return info
+    for jail in parse_f2b_jails(out)[:20]:
+        code, jout, _ = runner([F2B, 'status', jail], 15)
+        stats = parse_f2b_jail(jout) if code == 0 else {'banned': 0, 'total_banned': 0, 'failed': 0}
+        info['jails'].append({'name': jail, **stats})
+        info['banned'] += stats['banned']
+    return info
+
+
+# ------------------------------------------------------------ posture checks
+
+def human_age(seconds):
+    if seconds is None:
+        return 'bilinmiyor'
+    if seconds < 3600:
+        return str(max(1, seconds // 60)) + ' dakika'
+    if seconds < 86400:
+        return str(seconds // 3600) + ' saat'
+    if seconds < 14 * 86400:
+        return str(seconds // 86400) + ' gün'
+    return str(seconds // (7 * 86400)) + ' hafta'
+
+
+def build_checks(ctx):
+    """Ordered posture checks from already collected data (pure function)."""
+    checks = []
+
+    def add(ident, label, status, detail):
+        checks.append({'id': ident, 'label': label, 'status': status, 'detail': detail})
+
+    ssh = ctx.get('ssh')
+    if ssh is None:
+        add('ssh_password', 'SSH parola girişi', 'unknown', 'sshd yapılandırması okunamadı')
+        add('ssh_root', 'Root SSH girişi', 'unknown', 'sshd yapılandırması okunamadı')
+    else:
+        password = ssh.get('passwordauthentication')
+        port = ', '.join(ssh.get('ports') or [ssh.get('port', '22')])
+        if password == 'no':
+            add('ssh_password', 'SSH parola girişi', 'ok', 'Kapalı; yalnızca anahtar ile giriş (port ' + port + ')')
+        elif password == 'yes':
+            add('ssh_password', 'SSH parola girişi', 'warn', 'Açık; parola denemelerine açık (port ' + port + ')')
+        else:
+            add('ssh_password', 'SSH parola girişi', 'unknown', 'Değer okunamadı')
+        root = ssh.get('permitrootlogin')
+        if root == 'yes':
+            add('ssh_root', 'Root SSH girişi', 'bad', 'Root parola ile bile giriş yapabilir')
+        elif root in ('no', 'forced-commands-only'):
+            add('ssh_root', 'Root SSH girişi', 'ok', 'Kapalı')
+        elif root in ('prohibit-password', 'without-password'):
+            add('ssh_root', 'Root SSH girişi', 'ok', 'Yalnızca anahtar ile')
+        else:
+            add('ssh_root', 'Root SSH girişi', 'unknown', 'Değer okunamadı')
+
+    firewall = ctx.get('firewall')
+    if firewall is None:
+        add('firewall', 'Güvenlik duvarı', 'unknown', 'ufw/nft okunamadı')
+    elif firewall.get('input_filter'):
+        add('firewall', 'Güvenlik duvarı', 'ok', 'Etkin (' + str(firewall.get('kind')) + '), gelen trafik filtreleniyor')
+    elif firewall.get('active'):
+        add('firewall', 'Güvenlik duvarı', 'warn', 'Kurallar var ama gelen trafiği kısıtlayan bir zincir görünmüyor')
+    else:
+        add('firewall', 'Güvenlik duvarı', 'bad', 'Etkin kural yok')
+
+    f2b = ctx.get('fail2ban')
+    if f2b is None or not f2b.get('active'):
+        add('fail2ban', 'Fail2ban', 'bad' if f2b is not None else 'unknown',
+            'Çalışmıyor' if f2b is not None else 'Durum okunamadı')
+    else:
+        names = ', '.join(j['name'] for j in f2b.get('jails', [])) or 'jail yok'
+        status = 'ok' if f2b.get('jails') else 'warn'
+        add('fail2ban', 'Fail2ban', status,
+            'Çalışıyor; jail: ' + names + '; engellenen IP: ' + str(f2b.get('banned', 0)))
+
+    auto = (ctx.get('apt') or {}).get('unattended') or {}
+    if auto.get('enabled') and auto.get('update_lists') == '1':
+        add('auto_updates', 'Otomatik güvenlik güncellemeleri', 'ok', 'Açık')
+    elif not auto.get('installed'):
+        add('auto_updates', 'Otomatik güvenlik güncellemeleri', 'warn', 'unattended-upgrades kurulu değil')
+    else:
+        add('auto_updates', 'Otomatik güvenlik güncellemeleri', 'warn',
+            'Kapalı; güncellemeler elle uygulanmalı')
+
+    osinfo = ctx.get('os') or {}
+    if osinfo.get('reboot_required'):
+        pkgs = ', '.join(osinfo.get('reboot_packages') or [])[:120]
+        add('reboot', 'Yeniden başlatma', 'warn', 'Gerekli' + (' (' + pkgs + ')' if pkgs else ''))
+    elif osinfo.get('kernel_pending'):
+        add('reboot', 'Yeniden başlatma', 'warn', 'Yeni çekirdek kurulu; çalışan çekirdek eski')
+    else:
+        add('reboot', 'Yeniden başlatma', 'ok', 'Gerekmiyor')
+
+    age = (ctx.get('apt') or {}).get('lists_age_seconds')
+    if age is None:
+        add('lists_age', 'Paket listesi yaşı', 'unknown', 'Son yenileme zamanı bilinmiyor')
+    elif age > 7 * 86400:
+        add('lists_age', 'Paket listesi yaşı', 'bad', human_age(age) + ' önce yenilendi')
+    elif age > 86400:
+        add('lists_age', 'Paket listesi yaşı', 'warn', human_age(age) + ' önce yenilendi')
+    else:
+        add('lists_age', 'Paket listesi yaşı', 'ok', human_age(age) + ' önce yenilendi')
+
+    upgradable = ctx.get('upgradable') or {}
+    count = upgradable.get('security', 0)
+    if not upgradable.get('ok', False):
+        add('security_updates', 'Bekleyen güvenlik güncellemeleri', 'unknown', 'Simülasyon çalıştırılamadı')
+    elif count:
+        add('security_updates', 'Bekleyen güvenlik güncellemeleri', 'bad', str(count) + ' güvenlik güncellemesi bekliyor')
+    elif age is None or age > 86400:
+        add('security_updates', 'Bekleyen güvenlik güncellemeleri', 'unknown',
+            'Paket listesi eski olduğundan sonuç güvenilir değil')
+    else:
+        add('security_updates', 'Bekleyen güvenlik güncellemeleri', 'ok', 'Bekleyen yok')
+    return checks
+
+
+# ---------------------------------------------------------------- the verbs
+
+def status(runner=run, now=None):
+    now = time.time() if now is None else now
+    out = {'generated_at': iso(now)}
+
+    def safe(name, func, default=None):
+        try:
+            return func()
+        except Exception:  # noqa: BLE001 - one broken section must not hide the rest
+            out.setdefault('errors', []).append(name)
+            return default
+
+    code, text, _ = runner([DPKG_QUERY, '-W', '-f', '${Package}\t${Version}\t${db:Status-Abbrev}\n'], 60)
+    packages = parse_dpkg_installed(text) if code == 0 else {}
+    out['os'] = safe('os', lambda: os_section(runner), {})
+    out['apt'] = safe('apt', lambda: apt_section(packages, runner, now), {})
+    upgradable = safe('upgradable', lambda: upgradable_section(runner),
+                      {'ok': False, 'items': [], 'total': 0, 'security': 0, 'conf': 0, 'remv': 0,
+                       'truncated': False})
+    out['upgradable'] = upgradable
+    out['components'] = safe('components', lambda: components_section(packages, upgradable, out['os'], runner), [])
+    out['docker_images'] = safe('docker', lambda: docker_section(runner))
+    ssh = safe('ssh', lambda: ssh_section(runner))
+    firewall = safe('firewall', lambda: firewall_section(runner))
+    fail2ban = safe('fail2ban', lambda: fail2ban_section(runner))
+    out['ssh'] = ({'passwordauthentication': ssh.get('passwordauthentication'),
+                   'permitrootlogin': ssh.get('permitrootlogin'),
+                   'ports': ssh.get('ports') or []} if ssh else None)
+    out['firewall'] = firewall
+    out['fail2ban'] = fail2ban
+    out['checks'] = build_checks({'ssh': ssh, 'firewall': firewall, 'fail2ban': fail2ban,
+                                  'apt': out['apt'], 'os': out['os'], 'upgradable': upgradable})
+    out['group_labels'] = GROUP_LABELS
+    return out
+
+
+def refresh(runner=run):
+    handle = None
+    try:
+        LOCK.parent.mkdir(parents=True, exist_ok=True)
+        handle = open(LOCK, 'a')
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        if handle:
+            handle.close()
+        return {'ok': False, 'duration': 0, 'stderr_tail': 'Başka bir yenileme sürüyor.', 'busy': True}
+    started = time.monotonic()
+    try:
+        code, out, err = runner([APT_GET, 'update', '-q'], REFRESH_TIMEOUT)
+    finally:
+        fcntl.flock(handle, fcntl.LOCK_UN)
+        handle.close()
+    errors = [line for line in out.splitlines() if line.startswith(('Err:', 'E:', 'W:'))][:10]
+    tail = sanitize('\n'.join(errors + [err.strip()] if err.strip() else errors))
+    return {'ok': code == 0, 'returncode': code, 'duration': round(time.monotonic() - started, 1),
+            'stderr_tail': tail, 'timed_out': code == 124}
+
+
+# ------------------------------------------------------------ update jobs
+
+ANSI_RE = re.compile(r'\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]')
+
+
+def sanitize_log(text, lines=LOG_LINES, cap=LOG_CAP):
+    """ANSI/control characters removed, URL credentials masked, last lines only."""
+    text = ANSI_RE.sub('', text or '')
+    text = text.replace('\r\n', '\n').replace('\r', '\n')
+    text = re.sub(r'(?i)(\b[a-z][a-z0-9+.-]*://)[^/\s:@]+:[^/\s@]+@', r'\1***@', text)
+    text = re.sub(r'[\x00-\x08\x0b-\x1f\x7f]', '', text)
+    kept = text.split('\n')[-lines:]
+    return '\n'.join(kept)[-cap:]
+
+
+def new_job_id(now=None):
+    now = time.time() if now is None else now
+    return time.strftime('%Y%m%dT%H%M%SZ', time.gmtime(now)) + '-' + os.urandom(3).hex()
+
+
+def runner_active():
+    """True while a runner process holds the update lock."""
+    try:
+        RUN_LOCK.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(RUN_LOCK), os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError:
+        return False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return True
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(fd)
+
+
+def job_ids():
+    try:
+        return sorted(p.stem for p in JOBS_DIR.glob('*.json') if JOB_ID_RE.match(p.stem))
+    except OSError:
+        return []
+
+
+def read_job(job_id):
+    try:
+        with open(JOBS_DIR / (job_id + '.json'), 'rb') as handle:
+            data = json.loads(handle.read(1 << 20))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def write_job(job):
+    JOBS_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(JOBS_DIR, 0o750)
+    path = JOBS_DIR / (job['id'] + '.json')
+    tmp = path.with_name(path.name + '.tmp')
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o640)
+    with os.fdopen(fd, 'w') as handle:
+        json.dump(job, handle, ensure_ascii=True)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(tmp, path)
+
+
+def parse_iso(value):
+    try:
+        return datetime.strptime(value, '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=timezone.utc).timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+def settle(job, active, newest, now=None):
+    """A job still marked running whose runner is gone is reported (and stored) as failed."""
+    now = time.time() if now is None else now
+    if job.get('state') != 'running':
+        return job
+    started = parse_iso(job.get('started'))
+    young = started is not None and now - started < START_GRACE
+    if (active and job.get('id') == newest) or young:
+        return job
+    job['state'] = 'failed'
+    job['interrupted'] = True
+    job['finished'] = job.get('finished') or iso(now)
+    if job.get('exit_code') is None:
+        job['exit_code'] = 1
+    for step in job.get('steps') or []:
+        if isinstance(step, dict) and step.get('state') == 'running':
+            step['state'] = 'failed'
+            step['detail'] = 'İşlem beklenmedik biçimde sonlandı'
+    try:
+        write_job(job)
+    except OSError:
+        pass
+    return job
+
+
+def running_job_id(now=None):
+    """Id of the job that is running (or still starting); None when idle."""
+    now = time.time() if now is None else now
+    ids = job_ids()
+    newest = ids[-1] if ids else None
+    job = read_job(newest) if newest else None
+    if runner_active():
+        return newest or 'unknown'
+    if job and job.get('state') == 'running':
+        started = parse_iso(job.get('started'))
+        if started is not None and now - started < START_GRACE:
+            return newest
+    return None
+
+
+def scheduled_reboot():
+    """ISO time of a pending ``shutdown -r`` (systemd marker), else None."""
+    values = dict(line.split('=', 1) for line in read_text(SHUTDOWN_SCHEDULED, 4096).splitlines() if '=' in line)
+    if values.get('MODE') != 'reboot':
+        return None
+    try:
+        return iso(int(values.get('USEC', '')) / 1e6)
+    except ValueError:
+        return None
+
+
+def apply(action, runner=run, now=None):
+    if not isinstance(action, str) or action not in ACTIONS:
+        return {'ok': False, 'error': 'bad_action'}
+    now = time.time() if now is None else now
+    guard = None
+    try:
+        APPLY_LOCK.parent.mkdir(parents=True, exist_ok=True)
+        guard = open(APPLY_LOCK, 'a')
+        fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        if guard:
+            guard.close()
+        return {'ok': False, 'error': 'busy', 'job_id': None}
+    try:
+        busy = running_job_id(now)
+        if busy:
+            return {'ok': False, 'error': 'busy', 'job_id': busy}
+        job_id = new_job_id(now)
+        job = {'id': job_id, 'action': action, 'state': 'running', 'queued': True, 'steps': [],
+               'started': iso(now), 'finished': None, 'exit_code': None, 'summary': {}}
+        try:
+            write_job(job)
+            LOG_DIR.mkdir(parents=True, exist_ok=True)
+            os.chmod(LOG_DIR, 0o750)
+        except OSError:
+            return {'ok': False, 'error': 'state_unwritable'}
+        unit = 'katman-update-' + job_id
+        code, _, err = runner([SYSTEMD_RUN, '--unit=' + unit, '--collect', '--quiet',
+                               '--description=Codebool server update (' + action + ')',
+                               '--property=TimeoutStartSec=' + RUNNER_TIMEOUT_START,
+                               RUNNER, action, job_id], 30)
+        if code != 0:
+            job.update({'state': 'failed', 'finished': iso(now), 'exit_code': code})
+            try:
+                write_job(job)
+            except OSError:
+                pass
+            return {'ok': False, 'error': 'spawn_failed', 'detail': sanitize(err, 300)}
+        return {'ok': True, 'job_id': job_id, 'action': action, 'unit': unit}
+    finally:
+        fcntl.flock(guard, fcntl.LOCK_UN)
+        guard.close()
+
+
+def job_verb(job_id=None, now=None):
+    if job_id is not None and (not isinstance(job_id, str) or not JOB_ID_RE.match(job_id)):
+        return {'ok': False, 'error': 'bad_job_id'}
+    ids = job_ids()
+    newest = ids[-1] if ids else None
+    target = job_id or newest
+    reboot_at = scheduled_reboot()
+    if target is None:
+        return {'ok': True, 'job': None, 'log': '', 'running': False, 'reboot_scheduled': reboot_at}
+    job = read_job(target)
+    if job is None:
+        return {'ok': False, 'error': 'not_found'}
+    job = settle(job, runner_active(), newest, now)
+    log = sanitize_log(read_tail_raw(LOG_DIR / (target + '.log'), LOG_READ))
+    return {'ok': True, 'job': job, 'log': log, 'running': job.get('state') == 'running',
+            'reboot_scheduled': reboot_at}
+
+
+def read_tail_raw(path, limit):
+    try:
+        with open(path, 'rb') as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            handle.seek(max(0, size - limit))
+            return handle.read(limit).decode('utf-8', 'replace')
+    except OSError:
+        return ''
+
+
+def jobs_verb(now=None):
+    ids = job_ids()
+    newest = ids[-1] if ids else None
+    active = runner_active()
+    out = []
+    for job_id in reversed(ids[-JOBS_LISTED:]):
+        job = read_job(job_id)
+        if job is None:
+            continue
+        job = settle(job, active, newest, now)
+        out.append({'id': job_id, 'action': job.get('action'), 'state': job.get('state'),
+                    'started': job.get('started'), 'finished': job.get('finished'),
+                    'exit_code': job.get('exit_code')})
+    return {'ok': True, 'jobs': out}
+
+
+def reboot(cancel=False, runner=run, now=None):
+    now = time.time() if now is None else now
+    if cancel:
+        code, _, err = runner([SHUTDOWN, '-c'], 20)
+        return {'ok': code == 0, 'cancelled': True, 'returncode': code, 'detail': sanitize(err, 200)}
+    busy = running_job_id(now)
+    if busy:
+        return {'ok': False, 'error': 'busy', 'job_id': busy}
+    code, _, err = runner([SHUTDOWN, '-r', '+1', 'Reboot requested from the Codebool panel'], 20)
+    if code != 0:
+        return {'ok': False, 'error': 'shutdown_failed', 'detail': sanitize(err, 200)}
+    return {'ok': True, 'seconds': REBOOT_DELAY, 'scheduled_at': iso(now + REBOOT_DELAY)}
+
+
+# ---------------------------------------------------------------- the verbs
+
+def handle(verb, runner=run, payload=None):
+    payload = payload if isinstance(payload, dict) else {}
+    if verb == 'status':
+        return status(runner)
+    if verb == 'refresh':
+        return refresh(runner)
+    if verb == 'apply':
+        return apply(payload.get('action'), runner)
+    if verb == 'job':
+        return job_verb(payload.get('id'))
+    if verb == 'jobs':
+        return jobs_verb()
+    if verb == 'reboot':
+        return reboot(payload.get('cancel') is True, runner)
+    return {'ok': False, 'error': 'unsupported verb'}
+
+
+def read_payload():
+    raw = sys.stdin.read(1 << 16)
+    try:
+        data = json.loads(raw) if raw.strip() else {}
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def main(argv):
+    if len(argv) != 2 or argv[1] not in VERBS:
+        sys.stdout.write(json.dumps({'ok': False, 'error': 'unsupported verb'}))
+        return 2
+    payload = read_payload()
+    if payload is None:
+        sys.stdout.write(json.dumps({'ok': False, 'error': 'bad_request'}))
+        return 2
+    sys.stdout.write(json.dumps(handle(argv[1], payload=payload), ensure_ascii=True))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv))

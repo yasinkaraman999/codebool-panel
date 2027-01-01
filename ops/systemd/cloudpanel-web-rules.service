@@ -1,0 +1,11 @@
+[Unit]
+Description=Re-apply per-domain web rules (IP deny, protected dirs, error pages, hotlink) to nginx vhosts
+After=nginx.service postgresql.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/cloudpanel-web-rules reconcile
+# also keep the panel's /dbadmin/ location if CloudPanel regenerated the panel vhost
+ExecStartPost=-/usr/local/sbin/cloudpanel-dbadmin apply
+Nice=10
+TimeoutStartSec=300

@@ -1,0 +1,9 @@
+[Unit]
+Description=Retire expired DKIM selectors (mail extras)
+After=postgresql.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/cloudpanel-mail-helper dkim-expire
+StandardInput=null
+NoNewPrivileges=no

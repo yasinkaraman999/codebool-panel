@@ -1,0 +1,165 @@
+#!/usr/bin/env python3
+"""Services of the server (root helper).
+
+The panel names a service by its key in SERVICES; no unit name or path from a
+request reaches systemd. Nothing can be stopped from here, only started,
+restarted or reloaded, and a configuration is tested first where the program
+offers a test. The firewall has its own helper, cloudpanel-firewall.
+
+Usage (root):
+  cloudpanel-hostctl services     JSON
+  cloudpanel-hostctl act|log      JSON on stdin
+"""
+from __future__ import annotations
+
+import glob
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C.UTF-8', 'LC_ALL': 'C.UTF-8'}
+SYSTEMCTL = '/usr/bin/systemctl'
+# key -> (label, unit, what it does, test command, actions, detached)
+SERVICES = {
+    'nginx': ('nginx', 'nginx.service', 'Bütün siteler ve panel', ['/usr/sbin/nginx', '-t', '-q'], ('restart', 'reload'), False),
+    'php': ('PHP (siteler)', 'cloudpanel-php-*.service', 'Panelin açtığı PHP siteleri', None, ('restart',), False),
+    'mariadb': ('MariaDB', 'mariadb.service', 'Sitelerin veritabanları', None, ('restart',), False),
+    'postgresql': ('PostgreSQL', 'postgresql@16-main.service', 'Panelin kendi veritabanı', None, ('restart',), True),
+    'docker': ('Docker', 'docker.service', 'Node.js, Python ve Docker uygulamaları', None, ('restart',), True),
+    'redis': ('Redis', 'redis-server.service', 'Önbellek ve oturumlar', None, ('restart',), False),
+    'memcached': ('Memcached', 'memcached.service', 'Önbellek', None, ('restart',), False),
+    'postfix': ('Postfix', 'postfix@-.service', 'E-posta gönderme ve alma', ['/usr/sbin/postfix', 'check'], ('restart', 'reload'), False),
+    'dovecot': ('Dovecot', 'dovecot.service', 'Posta kutularına giriş', ['/usr/bin/doveconf', '-n'], ('restart', 'reload'), False),
+    'rspamd': ('Rspamd', 'rspamd.service', 'İstenmeyen posta süzgeci', ['/usr/bin/rspamadm', 'configtest'], ('restart',), False),
+    'opendkim': ('OpenDKIM', 'opendkim.service', 'E-posta imzası', None, ('restart',), False),
+    'dns': ('PowerDNS', 'pdns.service', 'Alan adı kayıtları', None, ('restart',), False),
+    'sftp': ('SFTP', 'cloudpanel-sftp.service', 'FTP hesapları (port 2222)', None, ('restart',), False),
+    'cron': ('Zamanlanmış görevler', 'cron.service', 'Sitelerin cron işleri', None, ('restart',), False),
+    'fail2ban': ('Fail2ban', 'fail2ban.service', 'Parola deneyenleri engeller', None, ('restart',), False),
+    'ssh': ('SSH', 'ssh.service', 'Sunucunun komut satırı', ['/usr/sbin/sshd', '-t'], ('reload',), False),
+    'dbadmin': ('phpMyAdmin', 'katman-dbadmin.service', 'Veritabanı yönetim ekranı', None, ('restart',), False),
+    'panel': ('Panel', 'cloudpanel-control.service', 'Bu panel; 5–10 saniye kapanır', None, ('restart',), True),
+}
+# One service per PHP site; the panel's own cloudpanel-php-* jobs are not sites.
+SITE_PHP_RE = re.compile(r'\Acloudpanel-php-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.service\Z')
+
+
+class HostError(Exception):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def run(args, stdin=None, check=False, timeout=60):
+    out = subprocess.run(args, input=stdin, capture_output=True, timeout=timeout, env=ENV, check=False, cwd='/')
+    if check and out.returncode:
+        raise HostError('command_failed', (out.stderr or out.stdout).decode('utf-8', 'replace').strip()[-600:])
+    return out
+
+
+# -- services ---------------------------------------------------------------
+
+def unit_names(pattern):
+    if '*' not in pattern:
+        return [pattern]
+    names = (os.path.basename(path) for path in glob.glob('/etc/systemd/system/' + pattern))
+    return sorted(name for name in names if SITE_PHP_RE.match(name))
+
+
+def show(units):
+    out = run([SYSTEMCTL, 'show', '-p', 'Id,LoadState,ActiveState,SubState,ActiveEnterTimestampMonotonic,MemoryCurrent,NRestarts']
+              + units).stdout.decode()
+    return [dict(line.split('=', 1) for line in block.splitlines() if '=' in line) for block in out.strip().split('\n\n') if block]
+
+
+def number(value):
+    return int(value) if str(value).isdigit() and len(str(value)) < 16 else None
+
+
+def services():
+    rows = []
+    for key, (label, pattern, purpose, _test, actions, _detached) in SERVICES.items():
+        units = unit_names(pattern)
+        found = [item for item in (show(units) if units else []) if item.get('LoadState') == 'loaded']
+        if not found:
+            continue
+        active = [item for item in found if item.get('ActiveState') == 'active']
+        bad = [item for item in found if item.get('ActiveState') == 'failed']
+        since = [int(item.get('ActiveEnterTimestampMonotonic') or 0) for item in active]
+        rows.append({
+            'key': key, 'label': label, 'purpose': purpose, 'actions': list(actions),
+            'state': 'failed' if bad else 'active' if len(active) == len(found) else 'partial' if active else 'inactive',
+            'running': len(active), 'total': len(found),
+            'seconds': max(0, int(time.monotonic() - max(since) / 1e6)) if since else None,
+            'memory': sum(number(item.get('MemoryCurrent')) or 0 for item in active) or None,
+            'restarts': sum(number(item.get('NRestarts')) or 0 for item in found)})
+    return {'status': 'ok', 'services': rows}
+
+
+def act(payload):
+    key, action = payload.get('service'), payload.get('action')
+    spec = SERVICES.get(key)
+    if not spec or action not in spec[4] + ('start',):
+        raise HostError('invalid', 'Bu servis için bu işlem yok')
+    units = [item['Id'] for item in show(unit_names(spec[1])) if item.get('LoadState') == 'loaded']
+    if not units:
+        raise HostError('invalid', 'Servis kurulu değil')
+    if spec[3] and action != 'start':
+        test = run(spec[3], timeout=60)
+        if test.returncode:
+            text = (test.stderr or test.stdout).decode('utf-8', 'replace').strip()[-600:]
+            raise HostError('config', 'Yapılandırmada hata var, servise dokunulmadı: ' + text)
+    if '*' in spec[1] and action == 'restart':
+        units = [item['Id'] for item in show(units) if item.get('ActiveState') != 'inactive']   # a stopped site stays stopped
+        if not units:
+            return {'status': 'ok', 'detached': False}
+    if spec[5]:
+        # The answer has to leave before the panel (or what it needs) goes down.
+        run(['/usr/bin/systemd-run', '--quiet', '--collect', '--on-active=2s', SYSTEMCTL, action] + units, check=True)
+        return {'status': 'ok', 'detached': True}
+    out = run([SYSTEMCTL, action] + units, timeout=120)
+    time.sleep(1)
+    down = [item['Id'] for item in show(units) if item.get('ActiveState') != 'active']
+    if out.returncode or down:
+        raise HostError('failed', '%s çalışmıyor. Nedeni için Günlük’e bakın.' % spec[0])
+    return {'status': 'ok', 'detached': False}
+
+
+def log(payload):
+    spec = SERVICES.get(payload.get('service'))
+    if not spec:
+        raise HostError('invalid', 'Servis bulunamadı')
+    args = ['/usr/bin/journalctl', '-n', '150', '--no-pager', '-o', 'short-iso']
+    for unit in unit_names(spec[1]):
+        args += ['-u', unit]
+    return {'status': 'ok', 'log': run(args).stdout.decode('utf-8', 'replace')[-40000:]}
+
+
+def main(argv):
+    plain = {'services': services}
+    stdin = {'act': act, 'log': log}
+    if len(argv) != 1 or argv[0] not in {**plain, **stdin}:
+        print(__doc__.strip())
+        return 2
+    try:
+        if os.geteuid() != 0:
+            raise HostError('not_root', 'must run as root')
+        if argv[0] in plain:
+            result = plain[argv[0]]()
+        else:
+            payload = json.loads(sys.stdin.buffer.read(4096) or b'{}')
+            result = stdin[argv[0]](payload if isinstance(payload, dict) else {})
+    except HostError as error:
+        result = {'status': 'error', 'code': error.code, 'message': error.message}
+    except Exception as error:  # noqa: BLE001 - always one JSON line
+        result = {'status': 'error', 'code': 'internal', 'message': type(error).__name__}
+    print(json.dumps(result, sort_keys=True))
+    return 0 if result.get('status') == 'ok' else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

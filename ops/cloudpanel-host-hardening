@@ -1,0 +1,316 @@
+#!/usr/bin/env python3
+"""Keep the host hardening that CloudPanel updates can undo, and watch `clp`.
+
+  cloudpanel-host-hardening apply   # reconcile + scan the clp sudo log (timer, deploy)
+  cloudpanel-host-hardening ack     # forget the clp findings seen so far
+  cloudpanel-host-hardening acme    # only the acme-challenge fix (before an LE issuance)
+
+Reconciled (each only rewritten when it drifted, each change validated):
+  * /etc/sudoers.d/cloudpanel: drop ``ALL ALL=(ALL) NOPASSWD: /usr/bin/clpctlWrapper``
+    (it let every account, site users included, run clpctl as clp).
+  * /etc/sudoers.d/katman-clp-log: every root command clp runs is logged.
+  * CloudPanel's own file-manager PHP pool runs as clp, not root, no core dumps.
+  * nginx real IP: trust only loopback (and Cloudflare via its own include),
+    never the private ranges site containers live in.
+  * Every root-owned PHP docroot keeps ``.well-known`` and its
+    ``acme-challenge`` as real root:root 0755 directories. CloudPanel's
+    Let's Encrypt (issue and the daily renewal) runs, as root,
+    ``rm -rf '<docroot>/.well-known/acme-challenge/'``: with the trailing
+    slash a symlink planted there by the site's PHP code would make root
+    empty the link's target (a neighbour site, /etc/nginx ...). Owned by
+    root inside a root-owned docroot, the site can neither plant nor swap it.
+
+The `clp` root sudo itself stays (CloudPanel needs it; accepted risk, decision
+2026-12-15). Commands clp runs that are not on the allow-list become a
+critical panel alert through /run/cloudpanel-metrics/hardening.json.
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+SUDOERS_CP = Path('/etc/sudoers.d/cloudpanel')
+SUDOERS_LOG = Path('/etc/sudoers.d/katman-clp-log')
+SUDO_LOG = Path('/var/log/sudo-clp.log')
+LOGROTATE = Path('/etc/logrotate.d/katman-sudo-clp')
+FM_POOL = Path('/home/clp/services/php-fpm/fpm/pool.d/file-manager.conf')
+NGINX_CONF = Path('/etc/nginx/nginx.conf')
+STATE = Path('/var/lib/cloudpanel-hardening/state.json')
+SNAPSHOT = Path('/run/cloudpanel-metrics/hardening.json')
+
+WRAPPER_LINE = re.compile(r'^\s*ALL\s+ALL\s*=\s*\(ALL\)\s+NOPASSWD:\s*/usr/bin/clpctlWrapper\s*$')
+LOG_RULE = 'Defaults:clp logfile=/var/log/sudo-clp.log, loglinelen=0\n'
+PRIVATE_REALIP = re.compile(
+    r'^\s*set_real_ip_from\s+(10\.0\.0\.0/8|172\.16\.0\.0/12|192\.168\.0\.0/16);\s*$')
+# What clpctl/CloudPanel legitimately runs as root (executable paths). Anything
+# else in the clp sudo log is reported. Extend only after reviewing a finding.
+ALLOWED = (
+    '/usr/bin/clpctlWrapper', '/usr/sbin/useradd', '/usr/sbin/userdel', '/usr/sbin/usermod',
+    '/usr/sbin/groupadd', '/usr/sbin/groupdel', '/usr/bin/chown', '/bin/chown',
+    '/usr/bin/chmod', '/bin/chmod', '/usr/bin/mkdir', '/bin/mkdir', '/usr/bin/rm', '/bin/rm',
+    '/usr/bin/mv', '/bin/mv', '/usr/bin/cp', '/bin/cp', '/usr/bin/ln', '/bin/ln',
+    '/usr/bin/touch', '/bin/touch', '/usr/bin/systemctl', '/bin/systemctl',
+    '/usr/sbin/nginx', '/usr/bin/crontab', '/usr/bin/chpasswd', '/usr/sbin/chpasswd',
+    '/usr/bin/mysql', '/usr/bin/mariadb', '/usr/bin/mysqldump', '/usr/bin/mariadb-dump',
+    '/usr/bin/tee', '/usr/bin/cat', '/bin/cat', '/usr/bin/find', '/usr/bin/du',
+    '/usr/bin/setfacl', '/usr/bin/test', '/usr/sbin/service', '/usr/bin/certbot',
+)
+# CloudPanel's own site-delete steps, exact shapes only: a bash wrapper around
+# 'rm -f' of one file in its config directories, and killing a site user's
+# processes. Anything else run through bash stays unexpected.
+ALLOWED_SHAPES = (
+    re.compile(r"^/bin/bash -c '/bin/rm -f \\'/etc/(?:php/[0-9.]+/fpm/pool\.d|nginx/sites-enabled"
+               r"|nginx/ssl-certificates|nginx/basic-auth|cron\.d|logrotate\.d)/[A-Za-z0-9._-]+\\''$"),
+    re.compile(r'^/usr/bin/pkill -9 -u [a-z_][a-z0-9_-]{0,31}$'),
+    # Let's Encrypt clean-up; safe only because fix_acme_dirs keeps the path a
+    # real root-owned directory (a planted symlink would be followed).
+    re.compile(r"^/bin/bash -c '/bin/rm -rf \\'/home/[a-z_][a-z0-9_-]{0,31}/htdocs/[a-z0-9.-]+"
+               r"/\.well-known/acme-challenge/\\''$"),
+)
+KEEP_FINDINGS = 7 * 86400
+
+
+def _visudo_ok(path):
+    return subprocess.run(['/usr/sbin/visudo', '-cqf', str(path)],
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+
+
+def _write_sudoers(path, content):
+    """Install a sudoers file only if visudo accepts it."""
+    fd, temp = tempfile.mkstemp(dir=str(path.parent), prefix='.katman-')
+    with os.fdopen(fd, 'w') as handle:
+        handle.write(content)
+    os.chmod(temp, 0o440)
+    if not _visudo_ok(temp):
+        os.unlink(temp)
+        raise RuntimeError('visudo rejected %s' % path)
+    os.replace(temp, path)
+
+
+def fix_wrapper(path=SUDOERS_CP):
+    if not path.exists():
+        return None
+    lines = path.read_text().splitlines(keepends=True)
+    kept = [line for line in lines if not WRAPPER_LINE.match(line)]
+    if kept == lines:
+        return None
+    _write_sudoers(path, ''.join(kept))
+    return 'clpctlWrapper sudo satırı kaldırıldı'
+
+
+def fix_clp_log(path=SUDOERS_LOG):
+    if path.exists() and path.read_text() == LOG_RULE:
+        return None
+    _write_sudoers(path, LOG_RULE)
+    if not LOGROTATE.exists():
+        LOGROTATE.write_text('/var/log/sudo-clp.log {\n  weekly\n  rotate 8\n  compress\n'
+                             '  missingok\n  notifempty\n  create 0600 root root\n}\n')
+    return 'clp sudo logu açıldı'
+
+
+def fix_fm_pool(path=FM_POOL, restart=True):
+    if not path.exists():
+        return None
+    old = path.read_text()
+    new = re.sub(r'(?m)^user[ \t]*=[ \t]*root[ \t]*$', 'user = clp', old)
+    new = re.sub(r'(?m)^rlimit_core[ \t]*=[ \t]*unlimited[ \t]*$', 'rlimit_core = 0', new)
+    if new == old:
+        return None
+    path.write_text(new)
+    # try-restart: the CloudPanel UI is normally off (cloudpanel-clp-ui); a plain
+    # restart would start it (seen 2026-12-15, clp_ui_exposed alert).
+    if restart and subprocess.run(['systemctl', 'try-restart', 'clp-php-fpm']).returncode != 0:
+        path.write_text(old)
+        subprocess.run(['systemctl', 'try-restart', 'clp-php-fpm'])
+        raise RuntimeError('clp-php-fpm did not restart with the clp pool user; reverted')
+    return 'CloudPanel dosya yöneticisi havuzu clp kullanıcısına alındı'
+
+
+def fix_realip(path=NGINX_CONF, nginx='/usr/sbin/nginx', reload=True):
+    if not path.exists():
+        return None
+    old = path.read_text()
+    lines = [line for line in old.splitlines(keepends=True) if not PRIVATE_REALIP.match(line)]
+    text = ''.join(lines)
+    if 'set_real_ip_from ::1;' not in text:
+        text = re.sub(r'(?m)^([ \t]*)set_real_ip_from 127\.0\.0\.1;[ \t]*$',
+                      lambda m: m.group(0) + '\n' + m.group(1) + 'set_real_ip_from ::1;', text, count=1)
+    if text == old:
+        return None
+    path.write_text(text)
+    if subprocess.run([nginx, '-t', '-q']).returncode != 0:
+        path.write_text(old)
+        raise RuntimeError('nginx -t rejected the real-ip change; reverted')
+    if reload:
+        subprocess.run(['systemctl', 'reload', 'nginx'], check=False)
+    return 'nginx özel ağ IP güveni kaldırıldı'
+
+
+def parse_log(text):
+    """(timestamp text, command) for each clp sudo entry (loglinelen=0: one line)."""
+    out = []
+    for line in text.splitlines():
+        if ' : clp : ' not in line or 'COMMAND=' not in line:
+            continue
+        stamp = line.split(' : ', 1)[0].strip()
+        command = line.split('COMMAND=', 1)[1].strip()
+        out.append((stamp, command))
+    return out
+
+
+def unexpected(entries, allowed=ALLOWED):
+    return [(stamp, cmd) for stamp, cmd in entries
+            if cmd.split(' ', 1)[0] not in allowed
+            and not any(shape.match(cmd) for shape in ALLOWED_SHAPES)]
+
+
+def scan_log(state, log=SUDO_LOG, now=None):
+    now = now or time.time()
+    findings = [f for f in state.get('findings', []) if now - f.get('seen', 0) < KEEP_FINDINGS]
+    if log.exists():
+        info = log.stat()
+        offset = state.get('offset', 0)
+        if state.get('inode') != info.st_ino or offset > info.st_size:
+            offset = 0  # rotated or truncated
+        with open(log, 'rb') as handle:
+            handle.seek(offset)
+            chunk = handle.read(4 << 20).decode('utf-8', 'replace')
+            state['offset'] = handle.tell()
+        state['inode'] = info.st_ino
+        for stamp, cmd in unexpected(parse_log(chunk)):
+            findings.append({'when': stamp, 'command': cmd[:300], 'seen': now})
+    state['findings'] = findings[-50:]
+    return state['findings']
+
+
+def _load_state():
+    try:
+        return json.loads(STATE.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_state(state):
+    STATE.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    STATE.write_text(json.dumps(state))
+
+
+def write_snapshot(payload, path=SNAPSHOT):
+    path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(dir=str(path.parent), prefix='.hardening-')
+    with os.fdopen(fd, 'w') as handle:
+        json.dump(payload, handle, sort_keys=True)
+    os.chmod(name, 0o644)  # the exporter runs as cloudpanel-metrics
+    os.replace(name, path)
+
+
+HOME_ROOT = Path('/home')
+
+
+def _root_only(info):
+    import stat as _stat
+    return (_stat.S_ISDIR(info.st_mode) and info.st_uid == 0
+            and not info.st_mode & 0o022)
+
+
+def _harden_acme_dir(parent_fd, name):
+    """Make parent/name a real root:root 0755 directory; return what changed."""
+    import stat as _stat
+    try:
+        info = os.lstat(name, dir_fd=parent_fd)
+    except FileNotFoundError:
+        os.mkdir(name, 0o755, dir_fd=parent_fd)
+        os.chown(name, 0, 0, dir_fd=parent_fd, follow_symlinks=False)
+        return None  # creating a missing directory is not drift worth reporting
+    if not _stat.S_ISDIR(info.st_mode):
+        os.unlink(name, dir_fd=parent_fd)  # symlink or file: never followed
+        os.mkdir(name, 0o755, dir_fd=parent_fd)
+        os.chown(name, 0, 0, dir_fd=parent_fd, follow_symlinks=False)
+        return 'replaced'
+    if info.st_uid != 0 or info.st_gid != 0 or _stat.S_IMODE(info.st_mode) != 0o755:
+        fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+        try:
+            os.fchown(fd, 0, 0)
+            os.fchmod(fd, 0o755)
+        finally:
+            os.close(fd)
+        return 'owner'
+    return None
+
+
+def fix_acme_dirs(home=HOME_ROOT):
+    fixed = []
+    for docroot in sorted(home.glob('*/htdocs/*')):
+        try:
+            htdocs_info = os.lstat(docroot.parent)
+            fd = os.open(docroot, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except OSError:
+            continue  # symlinked or vanished docroot: not ours to touch
+        try:
+            # Only where the site cannot rename the docroot itself: container and
+            # CloudPanel-owned docroots are not served to site code on the host.
+            if not (_root_only(htdocs_info) and _root_only(os.fstat(fd))):
+                continue
+            change = _harden_acme_dir(fd, '.well-known')
+            wk = os.open('.well-known', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            try:
+                change = _harden_acme_dir(wk, 'acme-challenge') or change
+            finally:
+                os.close(wk)
+            if change:
+                fixed.append(docroot.name)
+        finally:
+            os.close(fd)
+    if not fixed:
+        return None
+    return 'acme-challenge root sahipliğine alındı: ' + ', '.join(fixed[:10])
+
+
+def cmd_apply():
+    changed, failed = [], []
+    for fix in (fix_wrapper, fix_clp_log, fix_fm_pool, fix_realip, fix_acme_dirs):
+        try:
+            note = fix()
+            if note:
+                changed.append(note)
+        except Exception as exc:  # noqa: BLE001 - report, keep reconciling the rest
+            failed.append('%s: %s' % (fix.__name__, exc))
+    state = _load_state()
+    findings = scan_log(state)
+    _save_state(state)
+    payload = {'ok': not failed, 'checked_at': int(time.time()), 'changed': changed,
+               'failed': failed,
+               'clp_unexpected': [{'when': f['when'], 'command': f['command']}
+                                  for f in findings][-20:]}
+    write_snapshot(payload)
+    print(json.dumps(payload, ensure_ascii=False))
+    return 0 if not failed else 1
+
+
+def cmd_ack():
+    state = _load_state()
+    state['findings'] = []
+    _save_state(state)
+    return cmd_apply()
+
+
+def main(argv):
+    verb = argv[1] if len(argv) > 1 else 'apply'
+    if verb == 'apply':
+        return cmd_apply()
+    if verb == 'ack':
+        return cmd_ack()
+    if verb == 'acme':
+        # Called right before a Let's Encrypt issuance (cloudpanel-domain-ssl).
+        print(json.dumps({'changed': fix_acme_dirs()}, ensure_ascii=False))
+        return 0
+    print(__doc__)
+    return 2
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv))

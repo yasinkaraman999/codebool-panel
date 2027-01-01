@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+"""Security posture snapshot (root, stdlib only, read-only).
+
+Checks the controls whose silent loss would reopen a hole, and writes
+``/run/cloudpanel-metrics/posture.json`` for the exporter:
+
+* ``clp_ui`` — CloudPanel's web UI (clp-nginx/clp-php-fpm on 127.0.0.1:8443,
+  unpatched upstream RCE, clp has sudo ALL) must be stopped, unless it was
+  opened with ``cloudpanel-clp-ui on N`` (an auto-off timer is pending). A
+  ``clp-update`` run re-enables it.
+* ``hardening`` — ``cloudpanel-php-hardening reconcile --all --dry-run``: pool
+  INI/limits and the nginx webshell guard on every PHP vhost. The 60 s
+  reconcile timer repairs managed sites; a drift that survives is reported.
+
+The egress policy reports its own posture in ``egress.json``
+(``cloudpanel-egress snapshot``).
+
+Usage: cloudpanel-security-posture [--snapshot]
+"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+SNAPSHOT = Path('/run/cloudpanel-metrics/posture.json')
+SYSTEMCTL = '/usr/bin/systemctl'
+HARDENING = '/usr/local/sbin/cloudpanel-php-hardening'
+UI_UNITS = ('clp-nginx.service', 'clp-php-fpm.service')
+UI_TIMER = 'cloudpanel-clp-ui-autooff.timer'
+DPKG_QUERY = '/usr/bin/dpkg-query'
+VERIFIED = Path('/var/lib/cloudpanel-safe-update/versions.verified')
+TRACKED = ('cloudpanel', 'nginx', 'php*-fpm')
+ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C.UTF-8'}
+
+
+def run(args, timeout=60):
+    try:
+        result = subprocess.run(args, capture_output=True, text=True, timeout=timeout,
+                                env=ENV, check=False)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return 127, '', type(error).__name__
+    return result.returncode, result.stdout, result.stderr
+
+
+def unit_active(unit, runner=run):
+    code, out, _ = runner([SYSTEMCTL, 'is-active', unit], 15)
+    return code == 0 and out.strip() == 'active'
+
+
+def clp_ui(runner=run):
+    active = [unit for unit in UI_UNITS if unit_active(unit, runner)]
+    timer = unit_active(UI_TIMER, runner)
+    return {'active_units': active, 'auto_off_pending': timer,
+            'ok': not active or timer}
+
+
+def hardening(runner=run):
+    code, out, err = runner([HARDENING, 'reconcile', '--all', '--dry-run'], 120)
+    try:
+        data = json.loads(out)
+    except ValueError:
+        return {'ok': False, 'error': (err or out or 'no output').strip()[:200],
+                'drift_count': None, 'drift': []}
+    drift = [{'kind': item.get('kind'), 'domain': item.get('domain'),
+              'keys': [change.get('key') for change in item.get('changes') or []][:5]}
+             for item in data.get('drift') or [] if isinstance(item, dict)]
+    errors = data.get('errors') or []
+    return {'ok': code == 0 and not drift and not errors,
+            'drift_count': len(drift), 'drift': drift[:20],
+            'errors': [str(item)[:200] for item in errors][:5]}
+
+
+def _version_lines(text):
+    return {line.split(' ', 1)[0]: line.split(' ', 1)[1]
+            for line in (text or '').splitlines() if ' ' in line.strip()}
+
+
+def packages(runner=run, verified_path=VERIFIED):
+    """CloudPanel/nginx/PHP-FPM versions vs the set the last safe update verified.
+
+    A change outside ``cloudpanel-safe-update`` (raw /usr/bin/clp-update, apt)
+    skipped the re-hardening and verification steps.
+    """
+    code, out, _ = runner([DPKG_QUERY, '-W', '-f=${Package} ${Version}\\n', *TRACKED], 30)
+    current = _version_lines(out)
+    try:
+        verified = _version_lines(Path(verified_path).read_text())
+    except OSError:
+        return {'ok': True, 'baseline': False, 'changed': []}
+    changed = [
+        {'package': name, 'verified': verified.get(name), 'current': current.get(name)}
+        for name in sorted(set(current) | set(verified)) if current.get(name) != verified.get(name)]
+    return {'ok': not changed, 'baseline': True, 'changed': changed[:10]}
+
+
+def collect(runner=run, verified_path=VERIFIED):
+    ui = clp_ui(runner)
+    php = hardening(runner)
+    pkgs = packages(runner, verified_path)
+    return {'collected_at': int(time.time()), 'ok': ui['ok'] and php['ok'] and pkgs['ok'],
+            'clp_ui': ui, 'hardening': php, 'packages': pkgs}
+
+
+def write_snapshot(payload, path=SNAPSHOT):
+    path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(dir=str(path.parent), prefix='.posture-')
+    with os.fdopen(fd, 'w') as handle:
+        json.dump(payload, handle, sort_keys=True)
+    os.chmod(name, 0o644)
+    os.replace(name, path)
+
+
+def main(argv):
+    if argv and argv[0] in ('-h', '--help'):
+        print(__doc__.strip())
+        return 0
+    if os.geteuid() != 0:
+        print(json.dumps({'status': 'error', 'error': 'must run as root'}))
+        return 2
+    payload = collect()
+    if '--snapshot' in argv:
+        write_snapshot(payload)
+    print(json.dumps(payload, indent=2, sort_keys=True))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

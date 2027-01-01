@@ -1,0 +1,6 @@
+# PAM service of cloudpanel-sftp.service (the program name of its sshd).
+auth     required pam_faildelay.so delay=2000000
+auth     required pam_unix.so nodelay
+account  required pam_unix.so
+session  required pam_limits.so
+password required pam_deny.so

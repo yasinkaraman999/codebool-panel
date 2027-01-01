@@ -1,0 +1,18 @@
+[Unit]
+Description=Count where sites and Docker applications connect to (docs/firewall.md)
+After=postgresql.service docker.service cloudpanel-egress.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/cloudpanel-outbound
+StateDirectory=cloudpanel-outbound
+StateDirectoryMode=0700
+Nice=10
+IOSchedulingClass=idle
+MemoryMax=192M
+TasksMax=32
+TimeoutStartSec=180
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/run/lock -/run/cloudpanel-metrics

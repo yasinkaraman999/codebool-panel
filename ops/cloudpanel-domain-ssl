@@ -1,0 +1,1372 @@
+#!/usr/bin/python3 -I
+"""Per-domain TLS management helper for CloudPanel site vhosts.
+
+Invocation (root only; the verb is argv[1], a JSON object arrives on stdin):
+
+    cloudpanel-domain-ssl status      <<< '{"domain":"php.demo.test"}'
+    cloudpanel-domain-ssl reissue     <<< '{"domain":"php.demo.test","include_aliases":true,"aliases":["a.example"]}'
+    cloudpanel-domain-ssl hsts        <<< '{"domain":"php.demo.test","enabled":true,"max_age":31536000}'
+    cloudpanel-domain-ssl force-https <<< '{"domain":"php.demo.test","enabled":true}'
+    cloudpanel-domain-ssl letsencrypt <<< '{"domain":"php.demo.test","email":"ops@example.com"}'
+    cloudpanel-domain-ssl renew       < /dev/null      (cloudpanel-domain-ssl-renew.timer)
+
+Safety contract
+---------------
+* Only `/etc/nginx/sites-enabled/<domain>.conf` is rewritten. The certificate
+  pair must be exactly `/etc/nginx/ssl-certificates/<domain>.{crt,key}`;
+  anything else is refused. Other vhosts are read, never written.
+* A mutation is a transaction: every touched file is copied to a private
+  backup, written through a same-directory rename, checked with `nginx -t`,
+  then reloaded. Any failure restores the snapshot and re-runs `nginx -t`.
+* `flock` on `/run/cloudpanel-domain-ssl.lock` serialises calls.
+* Key bytes are never echoed, logged or returned; only modes and booleans.
+* Let's Encrypt is attempted only for a hostname that resolves to this server
+  or to the Cloudflare tunnel. The current certificate is snapshotted first and
+  restored if issuance or installation fails, so a failed request never
+  removes working TLS.
+* No shell: every external program is called with an exact argv list.
+"""
+from __future__ import annotations
+
+import fcntl
+import json
+import ipaddress
+import os
+import re
+import secrets
+import shutil
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+for _candidate in (HERE,
+                   Path('/usr/local/lib/cloudpanel'),
+                   Path('/opt/cloudpanel-control/bundle/ops'),
+                   Path('/root/cloudpanel-src/ops')):
+    if (_candidate / 'alias_helper.py').is_file():
+        sys.path.insert(0, str(_candidate))
+        break
+
+try:
+    import alias_helper as alias
+except ImportError:  # pragma: no cover - the CLI still reports one JSON line
+    alias = None
+
+SITES_ENABLED = Path('/etc/nginx/sites-enabled')
+SSL_DIRECTORY = Path('/etc/nginx/ssl-certificates')
+CA_DIRECTORY = Path('/var/lib/cloudpanel-local-network/ca')
+BACKUP_ROOT = Path('/var/backups/cloudpanel-domain-ssl')
+HARDENING = '/usr/local/sbin/cloudpanel-host-hardening'
+LOCK_PATH = Path('/run/cloudpanel-domain-ssl.lock')
+AUDIT_LOG = Path('/var/log/cloudpanel-domain-ssl.log')
+NGINX = '/usr/sbin/nginx'
+SYSTEMCTL = '/usr/bin/systemctl'
+OPENSSL = '/usr/bin/openssl'
+IP_BIN = '/usr/sbin/ip'
+RENEW_DIRECTORY = Path('/var/lib/cloudpanel-domain-ssl')
+RENEW_DAYS = 30
+ACME_BIN = '/var/lib/cloudpanel-mail/acme/acme.sh'
+CURL = '/usr/bin/curl'
+DIG = '/usr/bin/dig'
+CF_ENV_FILE = '/etc/cloudpanel-control/cloudflare.env'
+LE_DIRECTORY = 'https://acme-v02.api.letsencrypt.org/directory'
+TUNNEL_SUFFIX = '.cfargotunnel.com'
+# Cloudflare's published edge ranges (https://www.cloudflare.com/ips/). A name
+# that resolves only into these is an orange-cloud (proxied) record: the origin
+# behind it is hidden, so HTTP-01 is simply tried through the proxy, the way
+# other panels do it, and a failure is explained instead of refused up front.
+CLOUDFLARE_RANGES = (
+    '173.245.48.0/20', '103.21.244.0/22', '103.22.200.0/22', '103.31.4.0/22',
+    '141.101.64.0/18', '108.162.192.0/18', '190.93.240.0/20', '188.114.96.0/20',
+    '197.234.240.0/22', '198.41.128.0/17', '162.158.0.0/15', '104.16.0.0/13',
+    '104.24.0.0/14', '172.64.0.0/13', '131.0.72.0/22',
+    '2400:cb00::/32', '2606:4700::/32', '2803:f800::/32', '2405:b500::/32',
+    '2405:8100::/32', '2a06:98c0::/29', '2c0f:f248::/32',
+)
+MAX_REQUEST_BYTES = 128 * 1024
+MAX_ALIASES = 100
+MAX_CERT_BYTES = 2 * 1024 * 1024
+MAX_AGE_DEFAULT = 31536000
+MAX_AGE_CEILING = 63072000
+PRELOAD_MIN_AGE = 31536000
+LOCK_TIMEOUT = 120
+PRIVATE_SUFFIXES = ('.test', '.local', '.internal', '.localhost', '.invalid',
+                    '.example', '.home.arpa')
+ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C.UTF-8', 'HOME': '/root'}
+EMAIL_RE = re.compile(r'\A[^@\s]{1,64}@[A-Za-z0-9.-]{1,189}\.[A-Za-z]{2,}\Z')
+DATE_FORMATS = ('%b %d %H:%M:%S %Y %Z',)
+
+HSTS_BEGIN = '# BEGIN CLOUDPANEL HSTS (managed; do not edit)'
+HSTS_END = '# END CLOUDPANEL HSTS (managed; do not edit)'
+FORCE_BEGIN = '# BEGIN CLOUDPANEL FORCE-HTTPS (managed; do not edit)'
+FORCE_END = '# END CLOUDPANEL FORCE-HTTPS (managed; do not edit)'
+HSTS_MARKER_RE = re.compile(
+    r'(?ms)^[ \t]*# BEGIN CLOUDPANEL HSTS[^\n]*\n.*?^[ \t]*# END CLOUDPANEL HSTS[^\n]*\n?')
+FORCE_MARKER_RE = re.compile(
+    r'(?ms)^[ \t]*# BEGIN CLOUDPANEL FORCE-HTTPS[^\n]*\n.*?^[ \t]*# END CLOUDPANEL FORCE-HTTPS[^\n]*\n?')
+HSTS_VALUE_RE = re.compile(r'max-age=(\d+)', re.IGNORECASE)
+UNMANAGED_HSTS_RE = re.compile(r'Strict-Transport-Security', re.IGNORECASE)
+UNMANAGED_REDIRECT_RE = re.compile(
+    r'\$scheme\s*!=\s*["\']https["\']|return\s+301\s+https://|'
+    r'rewrite\s+\^?\s*https://\S*\s+permanent', re.IGNORECASE)
+SSL_LISTEN_RE = re.compile(r'(?m)^[ \t]*listen[ \t][^;]*\bssl\b')
+HTTP_LISTEN_RE = re.compile(r'(?m)^[ \t]*listen[ \t]+[^;]*\b80\b')
+
+
+class SslError(Exception):
+    """A policy or infrastructure failure with a stable public code."""
+
+    def __init__(self, code, message, *, rolled_back=False):
+        self.code = code
+        self.message = message
+        self.rolled_back = rolled_back
+        super().__init__(message)
+
+
+ERRORS = (SslError, OSError, ValueError) + ((alias.AliasError,) if alias else ())
+
+
+@dataclass
+class Layout:
+    """Every path and program is injectable so tests need no root or VM."""
+
+    sites_enabled: Path = SITES_ENABLED
+    ssl_directory: Path = SSL_DIRECTORY
+    ca_directory: Path = CA_DIRECTORY
+    system_ca_directory: Path = Path('/etc/ssl/certs')
+    backup_root: Path = BACKUP_ROOT
+    lock_path: Path = LOCK_PATH
+    audit_log: Path = AUDIT_LOG
+    work_root: Path = Path('/run')
+    renew_directory: Path = RENEW_DIRECTORY
+    nginx: str = NGINX
+    systemctl: str = SYSTEMCTL
+    openssl: str = OPENSSL
+    acme: str = ACME_BIN
+    curl: str = CURL
+    dig: str = DIG
+    verify_http: bool = True
+    cf_env: Path = CF_ENV_FILE
+    le_directory: str = LE_DIRECTORY
+    # HTTP-01 goes through CloudPanel; DNS-01 uses the domain's DNS provider.
+    clpctl: str = '/usr/bin/clpctl'
+    cfdns_dir: Path = Path('/etc/cloudpanel-control/cloudflare-dns')
+    pdns_key: Path = Path('/etc/cloudpanel-local-network/api.key')
+    pdns_url: str = 'http://127.0.0.1:8081'
+    server_ips: tuple | None = None
+    resolver: object = None
+    now: object = None
+    require_root: bool = True
+
+
+LAYOUT = Layout()
+
+
+def _alias_layout(layout):
+    return alias.Layout(
+        sites_enabled=layout.sites_enabled,
+        ssl_directory=layout.ssl_directory,
+        ca_directory=layout.ca_directory,
+        backup_root=layout.backup_root,
+        lock_path=layout.lock_path,
+        audit_log=layout.audit_log,
+        work_root=layout.work_root,
+        nginx=layout.nginx,
+        systemctl=layout.systemctl,
+        openssl=layout.openssl,
+        require_root=layout.require_root,
+    )
+
+
+def run(argv, timeout=60, env=None):
+    try:
+        process = subprocess.run(
+            [str(value) for value in argv], stdin=subprocess.DEVNULL,
+            capture_output=True, env=env or ENV, cwd='/', timeout=timeout,
+            start_new_session=True, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        raise SslError('command_failed', 'Fixed command could not run') from None
+    if process.returncode:
+        raise SslError('command_failed', Path(str(argv[0])).name + ' failed')
+    return process.stdout
+
+
+def openssl(layout, args, timeout=30):
+    try:
+        return run([layout.openssl, *args], timeout=timeout)
+    except SslError:
+        raise SslError('openssl_failed', 'Certificate operation failed') from None
+
+
+def validate_domain(value):
+    if alias is None:
+        raise SslError('helper_missing', 'alias_helper.py is not installed')
+    try:
+        return alias.validate_hostname(value)
+    except alias.AliasError as error:
+        raise SslError(error.code, error.message) from None
+
+
+def validate_email(value):
+    text = str(value or '').strip()
+    if len(text) > 254 or not EMAIL_RE.match(text):
+        raise SslError('invalid_email', 'A valid contact e-mail is required')
+    return text
+
+
+def _now(layout):
+    if callable(layout.now):
+        return layout.now()
+    return datetime.now(UTC)
+
+
+def parse_cert_dates(text):
+    """Parse `openssl x509 -dates` output into aware UTC datetimes."""
+    values = {}
+    for line in text.splitlines():
+        key, _, value = line.partition('=')
+        key = key.strip()
+        if key in ('notBefore', 'notAfter') and value:
+            normalised = ' '.join(value.split())
+            for fmt in DATE_FORMATS:
+                try:
+                    parsed = datetime.strptime(normalised, fmt)
+                except ValueError:
+                    continue
+                values[key] = parsed.replace(tzinfo=UTC)
+                break
+    return values.get('notBefore'), values.get('notAfter')
+
+
+def parse_cert_subject(text):
+    for line in text.splitlines():
+        key, _, value = line.partition('=')
+        if key.strip() in ('subject', 'issuer'):
+            yield key.strip(), value.strip()
+
+
+def days_left(not_after, now=None):
+    """Whole days until expiry; negative when already expired."""
+    if not isinstance(not_after, datetime):
+        return None
+    if not_after.tzinfo is None:
+        not_after = not_after.replace(tzinfo=UTC)
+    current = now or datetime.now(UTC)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=UTC)
+    return int((not_after - current).total_seconds() // 86400)
+
+
+def classify_source(issuer):
+    text = str(issuer or '').lower()
+    if 'cloudpanel' in text and 'local' in text:
+        return 'local-ca'
+    if "let's encrypt" in text or 'letsencrypt' in text:
+        return 'letsencrypt'
+    return 'imported'
+
+
+def parse_hsts_block(text, start=0, end=None):
+    """Return the managed HSTS parameters found inside one block, or None."""
+    body = text[start:end]
+    match = HSTS_MARKER_RE.search(body)
+    if not match:
+        return None
+    block = match.group(0).lower()
+    age = HSTS_VALUE_RE.search(block)
+    return {
+        'enabled': True,
+        'max_age': int(age.group(1)) if age else None,
+        'include_subdomains': 'includesubdomains' in block,
+        'preload': re.search(r'\bpreload\b', block) is not None,
+    }
+
+
+def has_managed_hsts(text):
+    return HSTS_MARKER_RE.search(text) is not None
+
+
+def has_managed_force_https(text):
+    return FORCE_MARKER_RE.search(text) is not None
+
+
+def hsts_directive(max_age, include_subdomains, preload, indent='  '):
+    parts = ['max-age=' + str(int(max_age))]
+    if include_subdomains:
+        parts.append('includeSubDomains')
+    if preload:
+        parts.append('preload')
+    value = '; '.join(parts)
+    return (HSTS_BEGIN + '\n' + indent +
+            'add_header Strict-Transport-Security "' + value + '" always;\n' +
+            HSTS_END + '\n')
+
+
+def force_directive(indent='  '):
+    return acme_http_text(FORCE_BEGIN + '\n' + indent +
+            'if ($scheme != "https") {\n' + indent + '  return 301 https://$host$request_uri;\n' +
+            indent + '}\n' + FORCE_END + '\n')
+
+
+def validate_hsts(enabled, max_age, include_subdomains, preload):
+    if not isinstance(enabled, bool):
+        raise SslError('invalid_request', 'enabled must be a boolean')
+    if not enabled:
+        return {'enabled': False, 'max_age': 0, 'include_subdomains': False,
+                'preload': False}
+    if isinstance(max_age, bool) or not isinstance(max_age, int):
+        raise SslError('invalid_max_age', 'max_age must be an integer')
+    if max_age < 0 or max_age > MAX_AGE_CEILING:
+        raise SslError('invalid_max_age', 'max_age must be between 0 and 63072000')
+    include_subdomains = bool(include_subdomains)
+    preload = bool(preload)
+    if preload and (not include_subdomains or max_age < PRELOAD_MIN_AGE):
+        raise SslError('invalid_preload',
+                       'preload needs includeSubDomains and a one-year max_age')
+    return {'enabled': True, 'max_age': max_age,
+            'include_subdomains': include_subdomains, 'preload': preload}
+
+
+def _server_block_spans(text):
+    spans = []
+    for match in re.finditer(r'(?m)^[ \t]*server[ \t]*\{', text):
+        index = match.end() - 1
+        depth = 0
+        quote = None
+        while index < len(text):
+            char = text[index]
+            if quote:
+                if char == '\\':
+                    index += 2
+                    continue
+                if char == quote:
+                    quote = None
+            elif char in ('"', "'"):
+                quote = char
+            elif char == '#':
+                newline = text.find('\n', index)
+                index = len(text) if newline < 0 else newline
+                continue
+            elif char == '{':
+                depth += 1
+            elif char == '}':
+                depth -= 1
+                if depth == 0:
+                    spans.append({'open': match.end() - 1, 'close': index,
+                                  'start': match.end(), 'end': index,
+                                  'body': text[match.end():index]})
+                    break
+            index += 1
+    return spans
+
+
+def _server_names(body):
+    if alias is None:
+        return []
+    names = []
+    for row in alias.parse_server_name_lines(body):
+        names.extend(row[0])
+    return names
+
+
+def _tls_block_spans(text, domain):
+    selected = []
+    for span in _server_block_spans(text):
+        body = span['body']
+        names = _server_names(body)
+        if domain not in names:
+            continue
+        if SSL_LISTEN_RE.search(body) or 'ssl_certificate' in body:
+            selected.append(span)
+    return selected
+
+
+def _http_block_spans(text, domain):
+    selected = []
+    for span in _server_block_spans(text):
+        body = span['body']
+        if domain in _server_names(body) and HTTP_LISTEN_RE.search(body):
+            selected.append(span)
+    return selected
+
+
+def _insert(text, position, block):
+    if text[position:position + 1] == '\n':
+        position += 1
+    elif position > 0 and text[position - 1] != '\n':
+        block = '\n' + block
+    return text[:position] + block + text[position:]
+
+
+def apply_hsts(text, domain, params):
+    """Insert, replace or remove the managed HSTS marker in every TLS block."""
+    spans = _tls_block_spans(text, domain)
+    if not spans:
+        raise SslError('no_tls_vhost', 'No TLS server block lists this hostname')
+    directive = (hsts_directive(params['max_age'], params['include_subdomains'],
+                                params['preload']) if params['enabled'] else None)
+    for span in reversed(spans):
+        block = text[span['start']:span['end']]
+        managed = HSTS_MARKER_RE.search(block)
+        if managed:
+            if directive is None:
+                block = block[:managed.start()] + block[managed.end():]
+            else:
+                block = block[:managed.start()] + directive + block[managed.end():]
+        elif directive is not None:
+            if UNMANAGED_HSTS_RE.search(block):
+                raise SslError('hsts_unmanaged',
+                               'An unmanaged HSTS header already exists in this vhost')
+            block = _insert(block, 0, directive)
+        text = text[:span['start']] + block + text[span['end']:]
+    return text
+
+
+def apply_force_https(text, domain, enabled):
+    spans = _http_block_spans(text, domain)
+    if not spans:
+        raise SslError('no_http_vhost', 'No HTTP server block lists this hostname')
+    directive = force_directive() if enabled else None
+    for span in reversed(spans):
+        block = text[span['start']:span['end']]
+        managed = FORCE_MARKER_RE.search(block)
+        if managed:
+            if directive is None:
+                block = block[:managed.start()] + block[managed.end():]
+            else:
+                block = block[:managed.start()] + directive + block[managed.end():]
+        elif directive is not None:
+            unmanaged = UNMANAGED_REDIRECT_RE.search(block)
+            if unmanaged:
+                # CloudPanel already renders an HTTP->HTTPS redirect. Adding a
+                # second one would duplicate the rule; report it as enabled but
+                # unmanaged instead.
+                raise SslError('force_https_unmanaged',
+                               'An unmanaged HTTP to HTTPS redirect already exists')
+            block = _insert(block, 0, directive)
+        text = text[:span['start']] + block + text[span['end']:]
+    return text
+
+
+def vhost_summary(text, domain):
+    spans = _tls_block_spans(text, domain)
+    hsts_rows = []
+    force_enabled = False
+    hsts_unmanaged = force_unmanaged = False
+    for span in spans:
+        body = span['body']
+        params = parse_hsts_block(text, span['start'], span['end'])
+        remaining = HSTS_MARKER_RE.sub('', body)
+        if params and params['enabled']:
+            hsts_rows.append(params)
+        if UNMANAGED_HSTS_RE.search(remaining):
+            hsts_unmanaged = True
+    for span in _http_block_spans(text, domain):
+        body = span['body']
+        if FORCE_MARKER_RE.search(body):
+            force_enabled = True
+        elif UNMANAGED_REDIRECT_RE.search(body):
+            force_enabled = True
+            force_unmanaged = True
+    params = hsts_rows[0] if hsts_rows else {'enabled': False, 'max_age': None,
+                                             'include_subdomains': False,
+                                             'preload': False}
+    params = dict(params)
+    params['vhosts'] = len(spans)
+    params['unmanaged'] = hsts_unmanaged
+    return params, {'enabled': bool(force_enabled), 'vhosts': len(spans),
+                    'unmanaged': bool(force_unmanaged)}
+
+
+def _vhost_path(layout, domain):
+    return Path(layout.sites_enabled) / (domain + '.conf')
+
+
+def _read_vhost(layout, domain):
+    path = _vhost_path(layout, domain)
+    if not os.path.lexists(path):
+        raise SslError('vhost_missing', 'The site vhost does not exist')
+    return path, alias.read_file(path, _alias_layout(layout)).decode('utf-8')
+
+
+def cert_paths(layout, domain):
+    cert = Path(layout.ssl_directory) / (domain + '.crt')
+    key = Path(layout.ssl_directory) / (domain + '.key')
+    return key, cert
+
+
+def _cert_meta(layout, path):
+    if not os.path.lexists(path):
+        return None
+    raw = alias.read_file(path, _alias_layout(layout), max_bytes=MAX_CERT_BYTES)
+    text = openssl(layout, ['x509', '-in', str(path), '-noout',
+                            '-subject', '-issuer', '-dates',
+                            '-ext', 'subjectAltName']).decode('utf-8', 'replace')
+    fields = dict(parse_cert_subject(text))
+    not_before, not_after = parse_cert_dates(text)
+    sans = alias.parse_cert_sans(text) if alias is not None else []
+    return {
+        'subject': fields.get('subject'),
+        'issuer': fields.get('issuer'),
+        'not_before': not_before.isoformat() if not_before else None,
+        'not_after': not_after.isoformat() if not_after else None,
+        'not_after_value': not_after,
+        'sans': sans,
+        'source': classify_source(fields.get('issuer')),
+        'pem_bytes': len(raw),
+    }
+
+
+def _chain_valid(layout, cert, source):
+    ca_file = Path(layout.ca_directory) / 'ca.crt'
+    args = [layout.openssl, 'verify', '-purpose', 'sslserver']
+    if source == 'local-ca':
+        if not os.path.lexists(ca_file):
+            return False, 'ca_missing'
+        args.extend(['-CAfile', str(ca_file)])
+    else:
+        args.extend(['-CApath', str(layout.system_ca_directory)])
+    # nginx stores leaf + intermediates together. `verify` reads only the first
+    # certificate as its target; the rest must be supplied as chain candidates.
+    # -untrusted does not make a bundled root trusted: trust still comes from
+    # the configured CAfile/CApath above.
+    args.extend(['-untrusted', str(cert)])
+    args.append(str(cert))
+    try:
+        run(args, 20)
+    except SslError:
+        return False, 'chain_untrusted'
+    return True, None
+
+
+def _key_state(layout, key, cert):
+    if not os.path.lexists(key):
+        return None, False
+    info = os.lstat(key)
+    if stat.S_ISLNK(info.st_mode):
+        raise SslError('untrusted_path', 'Symlinked key refused')
+    mode = '%04o' % stat.S_IMODE(info.st_mode)
+    if not os.path.lexists(cert):
+        return mode, False
+    try:
+        key_public = openssl(layout, ['pkey', '-in', str(key), '-pubout'])
+        cert_public = openssl(layout, ['x509', '-in', str(cert), '-pubkey', '-noout'])
+    except SslError:
+        return mode, False
+    return mode, key_public.strip() == cert_public.strip()
+
+
+def _vhosts_using_cert(layout, cert):
+    rows = []
+    directory = Path(layout.sites_enabled)
+    if not os.path.isdir(directory):
+        return rows
+    wanted = str(Path(cert))
+    for path in sorted(directory.glob('*.conf')):
+        try:
+            text = alias.read_file(path, _alias_layout(layout)).decode('utf-8')
+        except ERRORS:  # one odd file must not hide every site's status
+            continue
+        certs = [line.strip() for line in alias.TLS_CERT_RE.findall(text)]
+        if wanted not in certs and os.path.basename(wanted) not in [
+                os.path.basename(value) for value in certs]:
+            continue
+        rows.append({'file': path.name,
+                     'server_names': _server_names(text)})
+    return rows
+
+
+def _resolver_default(hostname):
+    infos = socket.getaddrinfo(hostname, 443, type=socket.SOCK_STREAM)
+    rows = []
+    for info in infos:
+        sockaddr = info[4]
+        canonical = info[3] if len(info) > 3 else None
+        if sockaddr:
+            rows.append({'ip': str(sockaddr[0]), 'canonical': canonical})
+    return rows
+
+
+def _server_ips(layout):
+    if layout.server_ips is not None:
+        return {str(value) for value in layout.server_ips}
+    try:
+        output = run([IP_BIN, '-4', '-o', 'addr', 'show', 'scope', 'global'],
+                     10).decode('utf-8', 'replace')
+    except SslError:
+        return set()
+    ips = set()
+    for line in output.splitlines():
+        match = re.search(r'\binet\s+(\d+\.\d+\.\d+\.\d+)/', line)
+        if match:
+            ips.add(match.group(1))
+    return ips
+
+
+DNS_MODES = ('builtin', 'cloudflare', 'external')
+
+
+def is_cloudflare_ip(value):
+    try:
+        address = ipaddress.ip_address(str(value).split('%', 1)[0])
+    except ValueError:
+        return False
+    return any(address in ipaddress.ip_network(net) for net in CLOUDFLARE_RANGES)
+
+
+def dns_eligibility(layout, hostname, dns_mode=None):
+    """Explain whether public ACME can work for this hostname."""
+    lowered = hostname.lower()
+    if '.' not in lowered:
+        return {'eligible': False, 'reason': 'single_label',
+                'detail': 'A single label cannot carry a public certificate.'}
+    for suffix in PRIVATE_SUFFIXES:
+        if lowered.endswith(suffix):
+            return {'eligible': False, 'reason': 'private_name',
+                    'detail': 'A private name cannot be validated by a public CA.'}
+    resolver = layout.resolver or _resolver_default
+    try:
+        rows = resolver(hostname)
+    except (OSError, socket.gaierror):
+        return {'eligible': False, 'reason': 'dns_missing',
+                'detail': 'The hostname does not resolve in public DNS.'}
+    rows = list(rows or [])
+    if not rows:
+        return {'eligible': False, 'reason': 'dns_missing',
+                'detail': 'The hostname does not resolve in public DNS.'}
+    for row in rows:
+        canonical = str(row.get('canonical') or '').lower()
+        if canonical.endswith(TUNNEL_SUFFIX):
+            return {'eligible': True, 'reason': 'tunnel',
+                    'detail': 'The hostname is a Cloudflare tunnel CNAME.'}
+    if layout.resolver is None and os.path.isfile(layout.dig):
+        # A proxied Cloudflare CNAME is flattened by the resolver, so the
+        # canonical name is gone; ask for the CNAME explicitly before refusing.
+        try:
+            answer = run([layout.dig, '+short', 'CNAME', hostname], 10)
+        except SslError:
+            answer = b''
+        for line in answer.decode('utf-8', 'replace').splitlines():
+            if line.strip().lower().rstrip('.').endswith(TUNNEL_SUFFIX):
+                return {'eligible': True, 'reason': 'tunnel',
+                        'detail': 'The hostname is a Cloudflare tunnel CNAME.'}
+    server_ips = _server_ips(layout)
+    if server_ips and any(str(row.get('ip')) in server_ips for row in rows):
+        return {'eligible': True, 'reason': 'direct',
+                'detail': 'The hostname resolves to this server.'}
+    if dns_mode == 'cloudflare':
+        # Proxied (orange) records resolve to Cloudflare, not to us; DNS-01
+        # through the zone's API works either way.
+        return {'eligible': True, 'reason': 'cloudflare',
+                'detail': 'The zone is managed through Cloudflare (DNS-01 available).'}
+    if all(is_cloudflare_ip(row.get('ip')) for row in rows):
+        return {'eligible': True, 'reason': 'cloudflare_proxy',
+                'detail': 'Cloudflare proxy (turuncu bulut): HTTP doğrulaması Cloudflare '
+                          'üzerinden sunucuya iletilerek denenecek.'}
+    return {'eligible': False, 'reason': 'dns_elsewhere',
+            'detail': 'DNS points to a different host than this server.'}
+
+
+def _backup(layout, domain, files):
+    stamp = datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')
+    root = Path(layout.backup_root)
+    if not os.path.lexists(root):
+        if layout.require_root:
+            alias._check_directory(root.parent, _alias_layout(layout))
+        os.makedirs(root, mode=0o700, exist_ok=True)
+    directory = root / (stamp + '-' + domain.replace('.', '_') + '-'
+                        + secrets.token_hex(4))
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    for name, (path, data) in files.items():
+        if data is not None:
+            alias.atomic_write(directory / name, data, 0o600, _alias_layout(layout))
+    return directory
+
+
+def _snapshot(layout, paths):
+    transaction = alias.Transaction(_alias_layout(layout))
+    return {name: transaction.snapshot(path) for name, path in paths.items()}
+
+
+def verify_force_https(layout, domain):
+    """Prove one HTTP->HTTPS 301 and no HTTPS redirect loop."""
+    if not layout.verify_http:
+        return {'checked': False}
+    try:
+        first = run([layout.curl, '-sS', '--max-time', '8', '-o', '/dev/null',
+                     '-w', '%{http_code} %{redirect_url}', '-H', 'Host: ' + domain,
+                     'http://127.0.0.1/'], 15).decode('utf-8', 'replace').strip()
+    except SslError:
+        return {'checked': False, 'reason': 'probe_unavailable'}
+    parts = first.split()
+    code = parts[0] if parts else ''
+    target = parts[1] if len(parts) > 1 else ''
+    if code != '301' or not target.lower().startswith('https://'):
+        raise SslError('redirect_verify_failed',
+                       'HTTP request did not return a 301 to HTTPS')
+    try:
+        second = run([layout.curl, '-sS', '--max-time', '8', '-k', '-o', '/dev/null',
+                      '-w', '%{http_code} %{redirect_url}',
+                      '--resolve', domain + ':443:127.0.0.1', target], 15)
+    except SslError:
+        return {'checked': False, 'reason': 'probe_unavailable'}
+    parts = second.decode('utf-8', 'replace').strip().split()
+    code = parts[0] if parts else ''
+    follow = parts[1] if len(parts) > 1 else ''
+    if code in ('301', '302', '307', '308') and follow.lower().startswith('https://'):
+        raise SslError('redirect_verify_failed', 'HTTPS redirect loop detected')
+    return {'checked': True, 'http_status': 301, 'https_status': int(code or 0)}
+
+
+def _mutate(layout, domain, vhost_path, old_text, new_text, extra=None,
+            verify=None):
+    """Write the vhost plus optional cert/key files as one rollback unit."""
+    paths = {'vhost.conf': vhost_path}
+    if extra:
+        paths.update({name: path for name, (path, _data, _mode) in extra.items()})
+    snapshot = _snapshot(layout, paths)
+    _backup(layout, domain, {name: (row[0], row[1])
+                             for name, row in snapshot.items()})
+    transaction = alias.Transaction(_alias_layout(layout))
+    try:
+        info = os.lstat(vhost_path) if os.path.lexists(vhost_path) else None
+        mode = stat.S_IMODE(info.st_mode) if info else 0o644
+        if new_text is not None and new_text != old_text:
+            transaction.write(vhost_path, new_text.encode('utf-8'), mode)
+        for _name, (path, data, file_mode) in (extra or {}).items():
+            transaction.write(path, data, file_mode)
+        alias.nginx_test(_alias_layout(layout))
+        alias.nginx_reload(_alias_layout(layout))
+        if verify is not None:
+            verification = verify()
+        else:
+            verification = None
+    except BaseException as error:
+        rolled_back = False
+        try:
+            transaction.rollback()
+            rolled_back = True
+        except BaseException:
+            pass
+        try:
+            alias.nginx_test(_alias_layout(layout))
+            alias.nginx_reload(_alias_layout(layout))
+        except BaseException:
+            pass
+        if isinstance(error, SslError):
+            error.rolled_back = rolled_back
+            raise
+        if isinstance(error, alias.AliasError):
+            raise SslError(error.code, error.message, rolled_back=rolled_back) from None
+        raise SslError('operation_failed', 'TLS change failed',
+                       rolled_back=rolled_back) from None
+    return verification
+
+
+def _status_payload(layout, domain, dns_mode=None):
+    key_path, cert_path = cert_paths(layout, domain)
+    vhost_path = _vhost_path(layout, domain)
+    payload = {
+        'status': 'ok', 'domain': domain,
+        'available': False, 'source': None, 'issuer': None, 'subject': None,
+        'not_before': None, 'not_after': None, 'days_left': None, 'sans': [],
+        'key_mode': None, 'key_matches': False, 'chain_valid': False,
+        'chain_error': None, 'vhosts': [], 'hsts': None, 'force_https': None,
+        'letsencrypt': dns_eligibility(layout, domain, dns_mode),
+    }
+    if os.path.lexists(vhost_path):
+        try:
+            text = alias.read_file(vhost_path, _alias_layout(layout)).decode('utf-8')
+        except ERRORS:
+            text = None
+        if text is not None:
+            hsts, force = vhost_summary(text, domain)
+            payload['hsts'] = hsts
+            payload['force_https'] = force
+    if not os.path.lexists(cert_path):
+        payload['reason'] = 'cert_missing'
+        return payload
+    meta = _cert_meta(layout, cert_path)
+    if meta is None:
+        payload['reason'] = 'cert_unreadable'
+        return payload
+    payload.update({
+        'available': True, 'source': meta['source'], 'issuer': meta['issuer'],
+        'subject': meta['subject'], 'not_before': meta['not_before'],
+        'not_after': meta['not_after'], 'sans': meta['sans'],
+    })
+    payload['days_left'] = days_left(meta['not_after_value'], _now(layout))
+    mode, matches = _key_state(layout, key_path, cert_path)
+    payload['key_mode'] = mode
+    payload['key_matches'] = matches
+    valid, reason = _chain_valid(layout, cert_path, meta['source'])
+    payload['chain_valid'] = valid
+    payload['chain_error'] = reason
+    payload['vhosts'] = _vhosts_using_cert(layout, cert_path)
+    return payload
+
+
+def _reissue(layout, domain, include_aliases, aliases):
+    key_path, cert_path = cert_paths(layout, domain)
+    vhost_path, _text = _read_vhost(layout, domain)
+    if not os.path.lexists(key_path) and not os.path.lexists(cert_path):
+        # Nothing to reuse; create a local-CA pair from scratch.
+        pass
+    current = _cert_meta(layout, cert_path) if os.path.lexists(cert_path) else None
+    if current and current['source'] == 'letsencrypt':
+        raise SslError('use_letsencrypt',
+                       'This certificate is public; renew it with Let\'s Encrypt')
+    if current and current['source'] == 'imported':
+        raise SslError('imported_certificate',
+                       'This certificate was imported; replace it instead of reissuing locally')
+    existing = current['sans'] if current else []
+    requested = []
+    if include_aliases:
+        for value in aliases:
+            requested.append(validate_domain(value))
+    required = [domain, *existing, *requested]
+    try:
+        sans = alias.merge_sans(existing, add=requested, required=[domain])
+    except alias.AliasError as error:
+        raise SslError(error.code, error.message) from None
+    if len(required) > MAX_ALIASES:
+        raise SslError('sans_limit', 'Too many SANs for one certificate')
+    key_mode, _matches = _key_state(layout, key_path, cert_path)
+    if key_mode is None:
+        key_data = alias._read_or_create_key(key_path, _alias_layout(layout))
+    else:
+        alias._ensure_key_mode(key_path, _alias_layout(layout))
+        key_data = alias.read_file(key_path, _alias_layout(layout))
+    leaf = alias.issue_leaf(_alias_layout(layout), domain, key_data, sans,
+                            verify_names=[domain, *requested])
+    _mutate(layout, domain, vhost_path, _text, None,
+            extra={'certificate.crt': (cert_path, leaf, 0o644),
+                   'private.key': (key_path, key_data, 0o600)})
+    return {'status': 'ok', 'domain': domain, 'reissued': True,
+            'source': 'local-ca', 'sans': sans, 'aliases_included': requested}
+
+
+def _hsts(layout, domain, params):
+    vhost_path, text = _read_vhost(layout, domain)
+    updated = apply_hsts(text, domain, params)
+    changed = updated != text
+    if changed:
+        _mutate(layout, domain, vhost_path, text, updated)
+    payload = _status_payload(layout, domain)
+    return {'status': 'ok', 'domain': domain, 'changed': changed,
+            'hsts': payload.get('hsts')}
+
+
+def _force_https(layout, domain, enabled):
+    vhost_path, text = _read_vhost(layout, domain)
+    updated = apply_force_https(text, domain, enabled)
+    changed = updated != text
+    verification = None
+    if changed:
+        verification = (_mutate(layout, domain, vhost_path, text, updated,
+                                verify=lambda: verify_force_https(layout, domain))
+                        if enabled else
+                        _mutate(layout, domain, vhost_path, text, updated))
+    payload = _status_payload(layout, domain)
+    return {'status': 'ok', 'domain': domain, 'changed': changed,
+            'force_https': payload.get('force_https'),
+            'verification': verification}
+
+
+def _cf_env(layout):
+    path = Path(layout.cf_env)
+    if not os.path.lexists(path):
+        raise SslError('acme_unavailable', 'Cloudflare credentials are not installed')
+    info = os.lstat(path)
+    if stat.S_ISLNK(info.st_mode) or info.st_mode & 0o077:
+        raise SslError('acme_unavailable', 'Cloudflare credentials file is not private')
+    data = {}
+    try:
+        raw = Path(path).read_text(encoding='utf-8')
+    except OSError:
+        raise SslError('acme_unavailable', 'Cloudflare credentials are unreadable') from None
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line or line.startswith('#') or '=' not in line:
+            continue
+        key, _, value = line.partition('=')
+        data[key.strip()] = value.strip().strip('"').strip("'")
+    return data
+
+
+def _env_file(path, label):
+    path = Path(path)
+    if not os.path.lexists(path):
+        raise SslError('acme_unavailable', '%s credentials are not installed' % label)
+    info = os.lstat(path)
+    if stat.S_ISLNK(info.st_mode) or info.st_mode & 0o077:
+        raise SslError('acme_unavailable', '%s credentials file is not private' % label)
+    data = {}
+    for line in Path(path).read_text(encoding='utf-8').splitlines():
+        line = line.strip()
+        if line and not line.startswith('#') and '=' in line:
+            key, _, value = line.partition('=')
+            data[key.strip()] = value.strip().strip('"').strip("'")
+    return data
+
+
+def dns01_provider(layout, dns_mode, credential):
+    """(acme.sh dns hook, environment) for the domain's DNS provider."""
+    if dns_mode == 'cloudflare':
+        name = credential or 'default'
+        if not re.fullmatch(r'[a-z0-9][a-z0-9_-]{0,31}', name):
+            raise SslError('invalid_request', 'Invalid Cloudflare credential name')
+        data = _env_file(Path(layout.cfdns_dir) / (name + '.env'), 'Cloudflare')
+        if not data.get('CF_API_TOKEN'):
+            raise SslError('acme_unavailable', 'Cloudflare credentials are empty')
+        env = {'CF_Token': data['CF_API_TOKEN']}
+        if data.get('CF_ACCOUNT_ID'):
+            env['CF_Account_ID'] = data['CF_ACCOUNT_ID']
+        return 'dns_cf', env
+    if dns_mode == 'builtin':
+        try:
+            key = Path(layout.pdns_key).read_text(encoding='ascii').strip()
+        except OSError:
+            raise SslError('acme_unavailable', 'PowerDNS API key is not readable') from None
+        return 'dns_pdns', {'PDNS_Url': layout.pdns_url, 'PDNS_ServerId': 'localhost',
+                            'PDNS_Token': key, 'PDNS_Ttl': '60'}
+    if dns_mode == 'external':
+        raise SslError('letsencrypt_failed',
+                       'HTTP-01 validation failed and DNS-01 is not possible for an '
+                       'externally managed zone; point the A record to this server')
+    credentials = _cf_env(layout)  # legacy tunnel deployments
+    if not credentials:
+        raise SslError('acme_unavailable', 'Cloudflare credentials are empty')
+    return 'dns_cf', credentials
+
+
+ACME_BEGIN = '# BEGIN KATMAN ACME HTTP (managed; do not edit)'
+ACME_END = '# END KATMAN ACME HTTP'
+REDIRECT_RE = re.compile(
+    r'(?m)^(?P<indent>[ \t]*)if \(\$scheme != "https"\) \{\n'
+    r'[ \t]*(?P<redirect>rewrite \^ https://\$host\$request_uri permanent;|'
+    r'return 301 https://\$host\$request_uri;)\n'
+    r'[ \t]*\}\n')
+
+
+def acme_http_text(text):
+    """CloudPanel redirects every plain-HTTP request to HTTPS, including the
+    ACME challenge. Behind a Cloudflare proxy in Full (strict) mode the
+    followed HTTPS request fails (526) until a public certificate exists, so
+    the challenge path stays on HTTP; everything else is still redirected.
+    Handles the stock rewrite and the panel's managed return directive.
+    Idempotent; leaves unrecognized redirect rules unchanged."""
+    def replace(match):
+        pad = match.group('indent')
+        return (pad + ACME_BEGIN + '\n'
+                + pad + 'set $katman_https_redirect 1;\n'
+                + pad + 'if ($scheme = "https") { set $katman_https_redirect 0; }\n'
+                + pad + 'if ($uri ~ "^/[.]well-known/acme-challenge/") { set $katman_https_redirect 0; }\n'
+                + pad + 'if ($katman_https_redirect) {\n'
+                + pad + '  ' + match.group('redirect') + '\n'
+                + pad + '}\n'
+                + pad + ACME_END + '\n')
+    return REDIRECT_RE.sub(replace, text)
+
+
+def _allow_acme_over_http(layout, domain):
+    vhost_path, text = _read_vhost(layout, domain)
+    updated = acme_http_text(text)
+    if updated != text:
+        _mutate(layout, domain, vhost_path, text, updated)
+    return updated != text
+
+
+def _http01(layout, domain, aliases):
+    """Let CloudPanel validate over HTTP-01; True when a public LE cert landed."""
+    if not os.path.isfile(layout.clpctl):
+        return False
+    # clpctl ends with a root `rm -rf <docroot>/.well-known/acme-challenge/`:
+    # make sure that path is a root-owned directory, never a site's symlink.
+    if os.path.isfile(HARDENING):
+        run([HARDENING, 'acme'], 120)
+    argv = [layout.clpctl, 'lets-encrypt:install:certificate', '--domainName=' + domain]
+    if aliases:
+        argv.append('--subjectAlternativeName=' + ','.join(aliases))
+    try:
+        run(argv, 300)
+    except SslError:
+        return False
+    _key_path, cert_path = cert_paths(layout, domain)
+    meta = _cert_meta(layout, cert_path)
+    landed = bool(meta and meta['source'] == 'letsencrypt'
+                  and domain.lower() in [value.lower() for value in meta['sans']])
+    if landed:
+        # clpctl writes the files but its own reload can be coalesced when
+        # several certificates are issued back to back (seen in production:
+        # the file was new, nginx still served the old one). Reload here.
+        _reload_nginx(layout)
+    return landed
+
+
+def _reload_nginx(layout):
+    try:
+        alias.nginx_test(_alias_layout(layout))
+        alias.nginx_reload(_alias_layout(layout))
+    except alias.AliasError as error:
+        raise SslError('nginx_reload_failed', str(error)) from None
+
+
+def _renew_record(layout, domain):
+    return Path(layout.renew_directory) / (domain + '.json')
+
+
+def _remember_renewal(layout, domain, record):
+    """Note how a DNS-01 certificate was issued. CloudPanel's nightly job renews
+    only what it issued itself (HTTP-01), so without this note a DNS-01
+    certificate would run out after 90 days."""
+    directory = Path(layout.renew_directory)
+    directory.mkdir(mode=0o700, exist_ok=True)
+    alias.atomic_write(_renew_record(layout, domain), json.dumps(record, sort_keys=True).encode(),
+                       0o600, _alias_layout(layout))
+
+
+def _forget_renewal(layout, domain):
+    _renew_record(layout, domain).unlink(missing_ok=True)
+
+
+def _renew(layout):
+    """Daily pass over the DNS-01 certificates; each is replaced in its last 30 days."""
+    renewed, failed, kept = [], [], 0
+    for path in sorted(Path(layout.renew_directory).glob('*.json')):
+        domain = path.name[:-len('.json')]
+        try:
+            validate_domain(domain)
+            with exclusive_lock(layout):
+                if not path.is_file():
+                    continue
+                record = json.loads(path.read_text(encoding='utf-8'))
+                _key, cert = cert_paths(layout, domain)
+                meta = _cert_meta(layout, cert) if os.path.lexists(_vhost_path(layout, domain)) else None
+                if meta is None or meta['source'] != 'letsencrypt':
+                    _forget_renewal(layout, domain)     # site gone, or another certificate took over
+                    continue
+                left = days_left(meta['not_after_value'], _now(layout))
+                if left is not None and left > RENEW_DAYS:
+                    kept += 1
+                    continue
+                _letsencrypt(layout, domain, record.get('email'), record.get('aliases') or [],
+                             record.get('dns_mode'), record.get('dns_credential'))
+            renewed.append(domain)
+            log_event(layout, {'action': 'renew', 'domain': domain, 'status': 'ok'})
+        except ERRORS as error:
+            code = getattr(error, 'code', 'internal_error')
+            failed.append({'domain': domain, 'code': code})
+            log_event(layout, {'action': 'renew', 'domain': domain, 'status': 'error', 'code': code})
+    return {'status': 'error' if failed else 'ok', 'renewed': renewed, 'failed': failed, 'kept': kept}
+
+
+def _letsencrypt(layout, domain, email, aliases, dns_mode=None, credential=None):
+    eligibility = dns_eligibility(layout, domain, dns_mode)
+    if not eligibility['eligible']:
+        raise SslError(eligibility['reason'], eligibility['detail'])
+    # 1. HTTP-01 (file validation) first: works whenever port 80 reaches us.
+    if eligibility['reason'] in ('cloudflare', 'cloudflare_proxy'):
+        _allow_acme_over_http(layout, domain)
+    if eligibility['reason'] in ('direct', 'cloudflare', 'cloudflare_proxy') \
+            and _http01(layout, domain, aliases):
+        _key_path, cert_path = cert_paths(layout, domain)
+        meta = _cert_meta(layout, cert_path)
+        _forget_renewal(layout, domain)     # CloudPanel renews this one
+        return {'status': 'ok', 'domain': domain, 'source': 'letsencrypt',
+                'method': 'http-01', 'sans': meta['sans'], 'not_after': meta['not_after'],
+                'email': email}
+    if eligibility['reason'] == 'cloudflare_proxy':
+        # The zone is not ours (records live in Cloudflare by hand), so there is
+        # no DNS-01 fallback; explain the usual causes instead.
+        raise SslError('cloudflare_origin',
+                       'Let\'s Encrypt doğrulaması Cloudflare üzerinden bu sunucuya ulaşamadı. '
+                       'Kontrol edin: (1) Cloudflare\'deki A kaydı bu sunucunun IP\'sini göstermeli; '
+                       '(2) SSL/TLS modu ilk sertifika için "Full" olmalı ("Full (strict)" henüz '
+                       'sertifika yokken 526 verir); (3) "Always Use HTTPS" açıksa geçici olarak '
+                       'kapatın ya da modu "Full" yapın; (4) Cloudflare\'de /.well-known yolunu '
+                       'engelleyen bir kural olmamalı. Sertifika alınınca modu "Full (strict)" yapın.')
+    # 2. DNS-01 through the domain's DNS provider.
+    if not os.path.isfile(layout.acme) or not os.access(layout.acme, os.X_OK):
+        raise SslError('acme_unavailable', 'The ACME client is not installed')
+    hook, credentials = dns01_provider(layout, dns_mode, credential)
+    key_path, cert_path = cert_paths(layout, domain)
+    vhost_path, _text = _read_vhost(layout, domain)
+    work = Path(tempfile.mkdtemp(prefix='cloudpanel-domain-ssl-',
+                                 dir=str(layout.work_root)))
+    try:
+        os.chmod(work, 0o700)
+        staged_key = work / 'leaf.key'
+        staged_cert = work / 'leaf.crt'
+        argv = [layout.acme, '--issue', '--dns', hook, '-d', domain]
+        for value in aliases:
+            argv.extend(['-d', value])
+        # --force: acme.sh answers "not due yet" with an error otherwise.
+        argv.extend(['--force', '--keylength', '2048', '--server', layout.le_directory,
+                     '--home', str(Path(layout.acme).parent)])
+        child_env = dict(ENV)
+        child_env.update(credentials)
+        try:
+            run(argv, 300, env=child_env)
+            run([layout.acme, '--install-cert', '-d', domain,
+                 '--key-file', str(staged_key),
+                 '--fullchain-file', str(staged_cert),
+                 '--reloadcmd', 'true',
+                 '--home', str(Path(layout.acme).parent)], 120, env=child_env)
+        except SslError:
+            # The live pair was never touched; the current certificate stays.
+            raise SslError('letsencrypt_failed',
+                           'Let\'s Encrypt issuance failed; the current certificate is unchanged') from None
+        meta = _cert_meta(layout, staged_cert)
+        if meta is None or meta['source'] != 'letsencrypt':
+            raise SslError('letsencrypt_failed',
+                           'Issued certificate is not a public Let\'s Encrypt certificate')
+        if domain.lower() not in [value.lower() for value in meta['sans']]:
+            raise SslError('letsencrypt_failed',
+                           'Issued certificate does not cover the hostname')
+        key_data = alias.read_file(staged_key, _alias_layout(layout), max_bytes=MAX_CERT_BYTES)
+        cert_data = alias.read_file(staged_cert, _alias_layout(layout), max_bytes=MAX_CERT_BYTES)
+        _remember_renewal(layout, domain, {'email': email, 'aliases': list(aliases),
+                                           'dns_mode': dns_mode, 'dns_credential': credential})
+        _mutate(layout, domain, vhost_path, _text, None,
+                extra={'certificate.crt': (cert_path, cert_data, 0o644),
+                       'private.key': (key_path, key_data, 0o600)})
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    return {'status': 'ok', 'domain': domain, 'source': 'letsencrypt',
+            'method': 'dns-01', 'sans': meta['sans'], 'not_after': meta['not_after'],
+            'email': email}
+
+
+PEM_CERT = re.compile(r'-----BEGIN CERTIFICATE-----[A-Za-z0-9+/=\s]+-----END CERTIFICATE-----')
+PEM_KEY = re.compile(r'-----BEGIN (?P<kind>(?:RSA |EC )?PRIVATE KEY)-----[A-Za-z0-9+/=\s]+-----END (?P=kind)-----')
+
+
+def covers(names, domain):
+    parent = domain.split('.', 1)[-1]
+    return any(name.lower() in (domain, '*.' + parent) for name in names)
+
+
+def _upload(layout, domain, key_text, cert_text):
+    """Install the customer's own pair. The key is never logged or returned."""
+    if not isinstance(key_text, str) or not isinstance(cert_text, str):
+        raise SslError('invalid_request', 'private_key and certificate are required')
+    if 'ENCRYPTED' in key_text:
+        raise SslError('key_encrypted', 'Anahtar parolalı; parolasız halini yapıştırın')
+    key = PEM_KEY.search(key_text)
+    if not key:
+        raise SslError('invalid_key', 'Özel anahtar okunamadı; -----BEGIN PRIVATE KEY----- ile başlamalı')
+    chain = PEM_CERT.findall(cert_text)
+    if not chain or len(chain) > 10:
+        raise SslError('invalid_certificate', 'Sertifika okunamadı; -----BEGIN CERTIFICATE----- ile başlamalı')
+    key_path, cert_path = cert_paths(layout, domain)
+    vhost_path, text = _read_vhost(layout, domain)
+    work = Path(tempfile.mkdtemp(prefix='cloudpanel-domain-ssl-', dir=str(layout.work_root)))
+    try:
+        os.chmod(work, 0o700)
+
+        def put(name, value):
+            alias.atomic_write(work / name, (value.strip() + '\n').encode(), 0o600, _alias_layout(layout))
+            return work / name
+        staged_key = put('leaf.key', key.group(0))
+        try:
+            key_public = openssl(layout, ['pkey', '-in', str(staged_key), '-pubout']).strip()
+        except SslError:
+            raise SslError('invalid_key', 'Özel anahtar okunamadı') from None
+        # The site's own certificate may stand anywhere in the pasted text.
+        leaf = None
+        for index, pem in enumerate(chain):
+            try:
+                public = openssl(layout, ['x509', '-in', str(put('try.crt', pem)), '-pubkey', '-noout']).strip()
+            except SslError:
+                raise SslError('invalid_certificate', '%d. sertifika okunamadı' % (index + 1)) from None
+            if public == key_public:
+                leaf = index
+                break
+        if leaf is None:
+            raise SslError('key_mismatch', 'Anahtar bu sertifikaya ait değil')
+        ordered = [chain[leaf]] + chain[:leaf] + chain[leaf + 1:]
+        staged_cert = put('leaf.crt', '\n'.join(pem.strip() for pem in ordered))
+        meta = _cert_meta(layout, staged_cert)
+        left = days_left(meta['not_after_value'], _now(layout))
+        if meta['not_after_value'] is None or left is None or meta['not_after_value'] <= _now(layout):
+            raise SslError('certificate_expired', 'Sertifikanın süresi dolmuş')
+        if not covers(meta['sans'], domain):
+            raise SslError('certificate_name', 'Sertifika bu alan adını kapsamıyor; kapsadıkları: %s' % (
+                ', '.join(meta['sans'][:10]) or '-'))
+        trusted, _reason = _chain_valid(layout, staged_cert, 'imported')
+        key_data = alias.read_file(staged_key, _alias_layout(layout), max_bytes=MAX_CERT_BYTES)
+        cert_data = alias.read_file(staged_cert, _alias_layout(layout), max_bytes=MAX_CERT_BYTES)
+
+        def register():
+            # CloudPanel renews the certificate its own database calls active:
+            # without this its daily job would put the old one back.
+            if not os.path.isfile(layout.clpctl):
+                return
+            argv = [layout.clpctl, 'site:install:certificate', '--domainName=' + domain,
+                    '--privateKey=' + str(staged_key), '--certificate=' + str(put('one.crt', ordered[0]))]
+            if len(ordered) > 1:
+                argv.append('--certificateChain=' + str(put('chain.crt', '\n'.join(ordered[1:]))))
+            run(argv, 120)
+            matches = _key_state(layout, key_path, cert_path)[1]
+            live = _cert_meta(layout, cert_path)
+            if not matches or live['not_after'] != meta['not_after'] or live['sans'] != meta['sans']:
+                raise SslError('operation_failed', 'CloudPanel did not install the certificate')
+            _reload_nginx(layout)
+        _mutate(layout, domain, vhost_path, text, None,
+                extra={'certificate.crt': (cert_path, cert_data, 0o644),
+                       'private.key': (key_path, key_data, 0o600)}, verify=register)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    return {'status': 'ok', 'domain': domain, 'uploaded': True, 'issuer': meta['issuer'],
+            'sans': meta['sans'], 'not_after': meta['not_after'], 'days_left': left,
+            'trusted': trusted}
+
+
+@contextmanager
+def exclusive_lock(layout, timeout=LOCK_TIMEOUT):
+    path = Path(layout.lock_path)
+    if layout.require_root:
+        alias._check_directory(path.parent, _alias_layout(layout))
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    except OSError:
+        raise SslError('lock_failed', 'SSL lock is unavailable') from None
+    try:
+        os.fchmod(fd, 0o600)
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise SslError('busy', 'Another TLS operation is running') from None
+                time.sleep(0.05)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def log_event(layout, event):
+    try:
+        path = Path(layout.audit_log)
+        if os.path.lexists(path) and os.lstat(path).st_size > 5 * 1024 * 1024:
+            os.replace(path, str(path) + '.1')
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o640)
+        try:
+            os.fchmod(fd, 0o640)
+            os.write(fd, (json.dumps(event, sort_keys=True) + '\n').encode())
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def execute(payload, layout=None):
+    layout = layout or LAYOUT
+    if alias is None:
+        raise SslError('helper_missing', 'alias_helper.py is not installed')
+    if not isinstance(payload, dict):
+        raise SslError('invalid_request', 'JSON object required')
+    action = payload.get('action')
+    if action == 'renew':
+        return _renew(layout)
+    if action not in {'status', 'reissue', 'hsts', 'force-https', 'letsencrypt', 'upload'}:
+        raise SslError('invalid_action', 'Unsupported action')
+    domain = validate_domain(payload.get('domain'))
+    dns_mode = payload.get('dns_mode')
+    if dns_mode is not None and dns_mode not in DNS_MODES:
+        raise SslError('invalid_request', 'Unknown dns_mode')
+    credential = payload.get('dns_credential')
+    if credential is not None and not re.fullmatch(r'[a-z0-9][a-z0-9_-]{0,31}', str(credential)):
+        raise SslError('invalid_request', 'Invalid dns_credential')
+    with exclusive_lock(layout):
+        if action == 'status':
+            result = _status_payload(layout, domain, dns_mode)
+        elif action == 'reissue':
+            aliases = payload.get('aliases') or []
+            if not isinstance(aliases, list) or len(aliases) > MAX_ALIASES:
+                raise SslError('invalid_request', 'aliases must be a list')
+            result = _reissue(layout, domain, bool(payload.get('include_aliases')),
+                              aliases)
+        elif action == 'hsts':
+            params = validate_hsts(bool(payload.get('enabled')),
+                                   payload.get('max_age', MAX_AGE_DEFAULT),
+                                   payload.get('include_subdomains', False),
+                                   payload.get('preload', False))
+            result = _hsts(layout, domain, params)
+        elif action == 'force-https':
+            enabled = payload.get('enabled')
+            if not isinstance(enabled, bool):
+                raise SslError('invalid_request', 'enabled must be a boolean')
+            result = _force_https(layout, domain, enabled)
+        elif action == 'upload':
+            result = _upload(layout, domain, payload.get('private_key'), payload.get('certificate'))
+        else:
+            email = validate_email(payload.get('email'))
+            aliases = payload.get('aliases') or []
+            if not isinstance(aliases, list) or len(aliases) > MAX_ALIASES:
+                raise SslError('invalid_request', 'aliases must be a list')
+            result = _letsencrypt(layout, domain, email,
+                                  [validate_domain(value) for value in aliases],
+                                  dns_mode, credential)
+    log_event(layout, {'action': action, 'domain': domain, 'status': 'ok'})
+    return result
+
+
+def error_payload(action, domain, error):
+    return {
+        'status': 'error', 'action': action if isinstance(action, str) else None,
+        'domain': domain if isinstance(domain, str) else None,
+        'code': error.code, 'message': error.message,
+        'rolled_back': bool(error.rolled_back),
+    }
+
+
+def cli(stdin=None, stdout=None):
+    source = stdin or sys.stdin.buffer
+    sink = stdout or sys.stdout
+    verb = sys.argv[1] if len(sys.argv) > 1 else None
+    action = verb
+    domain = None
+    try:
+        raw = source.read(MAX_REQUEST_BYTES + 1)
+        if len(raw) > MAX_REQUEST_BYTES:
+            raise SslError('request_too_large', 'Request is too large')
+        try:
+            payload = json.loads(raw.decode('utf-8') or '{}')
+        except (UnicodeDecodeError, ValueError):
+            raise SslError('invalid_json', 'Valid JSON is required') from None
+        if not isinstance(payload, dict):
+            raise SslError('invalid_json', 'JSON object required')
+        if verb:
+            payload['action'] = verb
+        action = payload.get('action')
+        domain = payload.get('domain')
+        result = execute(payload)
+    except SslError as error:
+        result = error_payload(action, domain, error)
+    except Exception as error:  # noqa: BLE001 - the CLI must always emit one JSON line
+        known = alias is not None and isinstance(error, alias.AliasError)
+        result = error_payload(action, domain,
+                               SslError(error.code, error.message) if known
+                               else SslError('internal_error', 'Operation failed'))
+    sink.write(json.dumps(result, ensure_ascii=False, sort_keys=True) + '\n')
+    sink.flush()
+    return 0 if result.get('status') == 'ok' else 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(cli())

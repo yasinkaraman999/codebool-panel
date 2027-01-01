@@ -1,0 +1,436 @@
+#!/usr/bin/env python3
+"""Per-site outgoing mail rate limit (rspamd ratelimit + maildrop quarantine).
+
+A hacked site's first move is usually spam, which burns the server IP. Every
+PHP ``mail()`` carries ``X-PHP-Originating-Script: <uid>:<script>`` as its
+first header (``mail.add_x_header`` is admin-locked in every pool) and the
+exec family is disabled, so ``mail()`` is the only way a site process can hand
+mail to Postfix. Remote port 25 is blocked by the egress policy and relaying
+through local SMTP requires SASL.
+
+* rspamd ``ratelimit`` buckets: per site uid (from that header) and per SASL
+  user. ``check_local``/``check_authed`` are required: rspamd skips local and
+  authenticated mail by default, which is exactly the outgoing path.
+* Over the limit rspamd answers *soft reject*: the message is not lost, it
+  stays in Postfix's maildrop and pickup retries it every few seconds (each
+  retry is a full rspamd scan). ``sweep`` (timer, 30 s) moves maildrop files
+  stuck longer than STUCK_SECONDS into a root-only quarantine, so a spam burst
+  costs no CPU and nothing leaves until an operator decides.
+
+Usage:
+  cloudpanel-mail-limit apply                    render rspamd config, test, reload
+  cloudpanel-mail-limit sweep [--snapshot]       re-render if the site limits
+                                                 changed, quarantine stuck files
+  cloudpanel-mail-limit list
+  cloudpanel-mail-limit release --user NAME      back to maildrop (rate-limited again)
+  cloudpanel-mail-limit purge --user NAME        delete quarantined messages
+"""
+from __future__ import annotations
+
+import json
+import os
+import pwd
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+CONFIG = Path('/etc/cloudpanel-control/mail-limit.json')
+RSPAMD_FILE = Path('/etc/rspamd/local.d/ratelimit.conf')
+RSPAMADM = '/usr/bin/rspamadm'
+SYSTEMCTL = '/usr/bin/systemctl'
+MAILDROP = Path('/var/spool/postfix/maildrop')
+QUARANTINE = Path('/var/lib/cloudpanel-mail-quarantine')
+SNAPSHOT = Path('/run/cloudpanel-metrics/mail-limit.json')
+ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C.UTF-8'}
+STUCK_SECONDS = 20
+# Released files get one full pickup interval (master.cf: 60 s) plus scan time
+# before the 30 s sweep may judge them stuck again.
+RELEASE_GRACE_SECONDS = 120
+POSTKICK = '/usr/sbin/postkick'
+MIN_UID = 1000  # root/daemons are never rate-limited, so never quarantined
+ACCOUNT = re.compile(r'^[a-z_][a-z0-9_-]{0,31}$')
+QUEUE_FILE = re.compile(r'^[A-Za-z0-9]{6,32}$')
+HEADER_UID = re.compile(rb'X-PHP-Originating-Script:\s*(\d+):')
+DEFAULTS = {'enabled': True, 'per_hour': 100, 'burst': 100, 'sasl_per_hour': 200}
+MARKER = '# Managed by cloudpanel-mail-limit; do not edit.'
+
+
+class Failure(Exception):
+    pass
+
+
+def load_config(path=CONFIG):
+    data = dict(DEFAULTS)
+    if path is not None and Path(path).exists():
+        try:
+            raw = json.loads(Path(path).read_text())
+        except ValueError as error:
+            raise Failure(f'config is not JSON: {error}') from None
+        if not isinstance(raw, dict) or set(raw) - set(DEFAULTS):
+            raise Failure('config keys: ' + ', '.join(sorted(DEFAULTS)))
+        data.update(raw)
+    if not isinstance(data['enabled'], bool):
+        raise Failure('enabled must be a boolean')
+    for key, (low, high) in {'per_hour': (1, 100000), 'burst': (1, 100000),
+                             'sasl_per_hour': (1, 100000)}.items():
+        value = data[key]
+        if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+            raise Failure(f'{key} must be an integer {low}..{high}')
+    return data
+
+
+def render(config, overrides=None):
+    """rspamd local.d/ratelimit.conf (UCL). Redis is set for this module only,
+    so greylisting/statistics do not silently switch on.
+
+    ``overrides`` maps a site uid to its own hourly limit (per subscription,
+    set in the panel). The generic bucket excludes those uids, otherwise the
+    stricter server default would still cap a raised site."""
+    if not config['enabled']:
+        return MARKER + '\nenabled = false;\n'
+    overrides = {int(uid): int(rate) for uid, rate in (overrides or {}).items()
+                 if MIN_UID <= int(uid) <= 4294967294 and 1 <= int(rate) <= 100000}
+    exclude = '|'.join(str(uid) for uid in sorted(overrides))
+    generic = ('^(?!(?:%s):)([0-9]+):' % exclude) if exclude else '^([0-9]+):'
+    lines = [
+        MARKER,
+        'servers = "127.0.0.1:6379";',
+        '# outgoing mail is local (127.0.0.1) or authenticated: never skip it',
+        'check_local = true;',
+        'check_authed = true;',
+        'rates {',
+        '  katman_site_uid {',
+        "    selector = 'header(\"X-PHP-Originating-Script\").regexp(\"%s\").last';" % generic,
+        f'    bucket = {{ burst = {config["burst"]}; rate = "{config["per_hour"]} / 1h"; }}',
+        '  }',
+    ]
+    for uid in sorted(overrides):
+        rate = overrides[uid]
+        lines += [
+            '  katman_uid_%d {' % uid,
+            "    selector = 'header(\"X-PHP-Originating-Script\").regexp(\"^(%d):\").last';" % uid,
+            '    bucket = { burst = %d; rate = "%d / 1h"; }' % (rate, rate),
+            '  }',
+        ]
+    lines += [
+        '  user {',
+        f'    bucket = {{ burst = {config["sasl_per_hour"]}; rate = "{config["sasl_per_hour"]} / 1h"; }}',
+        '  }',
+        '}',
+        '',
+    ]
+    return '\n'.join(lines)
+
+
+def site_overrides():
+    """{uid: per_hour} from subscriptions.mail_per_hour (panel setting).
+    Read-only, best effort: None when the database could not be read."""
+    query = ("SELECT coalesce(json_agg(json_build_object('site',s.id,'rate',sub.mail_per_hour)),'[]')"
+             " FROM sites s JOIN subscriptions sub ON sub.id=s.subscription_id"
+             " WHERE sub.mail_per_hour IS NOT NULL AND sub.status<>'deleted'")
+    try:
+        out = subprocess.run(['/usr/sbin/runuser', '-u', 'postgres', '--', '/usr/bin/psql',
+                              '--no-psqlrc', '--quiet', '--no-align', '--tuples-only',
+                              '--dbname=cloudpanel_control', '-c', query],
+                             capture_output=True, timeout=30, env=ENV, check=False, cwd='/')
+        if out.returncode != 0:
+            return None
+        rows = json.loads(out.stdout.decode() or '[]')
+    except Exception:  # noqa: BLE001
+        return None
+    result = {}
+    for row in rows:
+        site = str(row.get('site') or '')
+        if not re.fullmatch(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}', site):
+            continue
+        try:
+            uid = pwd.getpwnam('ks' + site.replace('-', '')[:18]).pw_uid
+        except KeyError:
+            continue
+        result[uid] = int(row.get('rate') or 0)
+    return result
+
+
+def command(args, timeout=60):
+    try:
+        result = subprocess.run(args, capture_output=True, text=True, timeout=timeout,
+                                env=ENV, check=False)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise Failure(f'{args[0]}: {type(error).__name__}') from None
+    if result.returncode != 0:
+        raise Failure(f'{os.path.basename(args[0])} rc={result.returncode}: '
+                      + (result.stderr or result.stdout).strip()[:300])
+    return result.stdout
+
+
+def atomic_write(path, text, mode=0o644):
+    path = Path(path)
+    fd, name = tempfile.mkstemp(dir=str(path.parent), prefix='.' + path.name + '-')
+    with os.fdopen(fd, 'w') as handle:
+        handle.write(text)
+    os.chmod(name, mode)
+    os.replace(name, path)
+
+
+def apply(overrides=None):
+    config = load_config()
+    if overrides is None:
+        overrides = site_overrides()  # still None on a fault: server default
+    text = render(config, overrides)
+    previous = RSPAMD_FILE.read_text() if RSPAMD_FILE.exists() else None
+    if previous == text:
+        return {'status': 'unchanged', 'config': config}
+    atomic_write(RSPAMD_FILE, text)
+    try:
+        command([RSPAMADM, 'configtest'])
+        # An active limit needs a running rspamd even with spam filtering off.
+        command([SYSTEMCTL, 'reload-or-restart' if config['enabled']
+                 else 'try-reload-or-restart', 'rspamd'])
+    except Failure:
+        if previous is None:
+            RSPAMD_FILE.unlink()
+        else:
+            atomic_write(RSPAMD_FILE, previous)
+        raise
+    return {'status': 'applied', 'config': config}
+
+
+def refresh(overrides):
+    """Re-render when the site -> limit map moved: a site added to a limited
+    subscription must not stay on the server default until the next manual
+    apply. Unknown limits (None) or a host without the limiter: no change.
+    Returns an error text or None."""
+    if overrides is None or not RSPAMD_FILE.exists():
+        return None
+    try:
+        apply(overrides)
+    except (Failure, OSError) as error:
+        return str(error)
+    return None
+
+
+def move_preserving(source, target):
+    """Move keeping owner/group/mode. A copied maildrop file owned by root would
+    re-enter Postfix as root mail, i.e. outside the per-site bucket."""
+    info = os.lstat(source)
+    try:
+        os.rename(source, target)
+    except OSError:
+        # Complete the copy under a name pickup ignores (not a queue id).
+        partial = os.path.join(os.path.dirname(target), '.%s.tmp' % os.path.basename(target))
+        try:
+            shutil.copy2(source, partial, follow_symlinks=False)
+            os.chown(partial, info.st_uid, info.st_gid, follow_symlinks=False)
+            os.chmod(partial, info.st_mode & 0o7777)
+            os.rename(partial, target)
+        except OSError:
+            if os.path.lexists(partial):
+                os.unlink(partial)
+            raise
+        os.unlink(source)
+    return info.st_uid
+
+
+def _owner(uid):
+    try:
+        return pwd.getpwuid(uid).pw_name
+    except KeyError:
+        return str(uid)
+
+
+def stuck_files(maildrop=MAILDROP, now=None, stuck_seconds=STUCK_SECONDS):
+    """Maildrop entries pickup could not take for ``stuck_seconds``.
+
+    Only regular files owned by a regular account (uid >= 1000): root/daemon
+    mail is never rate-limited, so it is never quarantined.
+    """
+    now = time.time() if now is None else now
+    found = []
+    try:
+        entries = list(os.scandir(maildrop))
+    except OSError:
+        return found
+    for entry in entries:
+        if not QUEUE_FILE.match(entry.name):
+            continue
+        try:
+            info = entry.stat(follow_symlinks=False)
+        except OSError:
+            continue
+        if not entry.is_file(follow_symlinks=False) or info.st_uid < MIN_UID:
+            continue
+        if now - info.st_mtime < stuck_seconds:
+            continue
+        found.append((entry.path, info.st_uid))
+    return found
+
+
+def release_marker(user, quarantine=QUARANTINE):
+    return Path(quarantine) / ('.released-' + user)
+
+
+def recently_released(user, quarantine=QUARANTINE, now=None):
+    now = time.time() if now is None else now
+    try:
+        return now - os.lstat(release_marker(user, quarantine)).st_mtime < RELEASE_GRACE_SECONDS
+    except OSError:
+        return False
+
+
+def sweep(maildrop=MAILDROP, quarantine=QUARANTINE, now=None, postfix_running=None):
+    """Move stuck maildrop files into ``quarantine/<user>/`` (root, 0700)."""
+    if postfix_running is None:
+        postfix_running = subprocess.run([SYSTEMCTL, 'is-active', '--quiet', 'postfix'],
+                                         env=ENV, check=False).returncode == 0
+    moved = {}
+    if not postfix_running:
+        # files pile up in maildrop when pickup is down, not because of a limit
+        return {'status': 'postfix-down', 'moved': moved}
+    for path, uid in stuck_files(maildrop, now):
+        user = _owner(uid)
+        if not ACCOUNT.match(user) and not user.isdigit():
+            continue
+        if recently_released(user, quarantine, now):
+            continue
+        target_dir = Path(quarantine) / user
+        target_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(quarantine, 0o700)
+        target = target_dir / os.path.basename(path)
+        try:
+            move_preserving(path, target)
+        except OSError:
+            continue
+        moved[user] = moved.get(user, 0) + 1
+    return {'status': 'ok', 'moved': moved}
+
+
+def inventory(quarantine=QUARANTINE):
+    result = {}
+    root = Path(quarantine)
+    if not root.is_dir():
+        return result
+    for user_dir in sorted(root.iterdir()):
+        if not user_dir.is_dir() or user_dir.is_symlink():
+            continue
+        files = [p for p in user_dir.iterdir() if p.is_file() and not p.is_symlink()]
+        if not files:
+            continue
+        oldest = min(p.stat().st_mtime for p in files)
+        result[user_dir.name] = {'count': len(files), 'oldest': int(oldest)}
+    return result
+
+
+def wake_pickup():
+    """Ask pickup to scan now; without it the 60 s wake-up does the same."""
+    try:
+        subprocess.run([POSTKICK, 'public', 'pickup', 'W'], capture_output=True,
+                       timeout=10, env=ENV, check=False)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def release(user, maildrop=MAILDROP, quarantine=QUARANTINE):
+    """Back into maildrop with the original owner; pickup takes them through
+    rspamd again, so the bucket still applies.
+
+    The file time becomes "now": Postfix takes it as the arrival time, so a
+    long stay in quarantine does not use up maximal_queue_lifetime. The marker
+    keeps the sweep away until pickup had a chance to take the files."""
+    if not ACCOUNT.match(user or '') and not (user or '').isdigit():
+        raise Failure('invalid user')
+    source = Path(quarantine) / user
+    count = 0
+    if source.is_dir():
+        marker = release_marker(user, quarantine)
+        marker.touch(mode=0o600)
+        for path in sorted(source.iterdir()):
+            if path.is_file() and not path.is_symlink() and QUEUE_FILE.match(path.name):
+                os.utime(path)
+                move_preserving(str(path), str(Path(maildrop) / path.name))
+                count += 1
+        os.utime(marker)  # a large release: the grace starts after the last file
+    if count and Path(maildrop) == MAILDROP:
+        wake_pickup()
+    return {'status': 'released', 'user': user, 'count': count}
+
+
+def purge(user, quarantine=QUARANTINE):
+    if not ACCOUNT.match(user or '') and not (user or '').isdigit():
+        raise Failure('invalid user')
+    source = Path(quarantine) / user
+    count = 0
+    if source.is_dir():
+        for path in source.iterdir():
+            if path.is_file() and not path.is_symlink():
+                path.unlink()
+                count += 1
+    return {'status': 'purged', 'user': user, 'count': count}
+
+
+def write_snapshot(payload, path=SNAPSHOT):
+    path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(dir=str(path.parent), prefix='.mail-limit-')
+    with os.fdopen(fd, 'w') as handle:
+        json.dump(payload, handle, sort_keys=True)
+    os.chmod(name, 0o644)
+    os.replace(name, path)
+
+
+def _user_arg(args):
+    if '--user' in args and args.index('--user') + 1 < len(args):
+        return args[args.index('--user') + 1]
+    raise Failure('--user NAME required')
+
+
+def main(argv):
+    if not argv or argv[0] in ('-h', '--help'):
+        print(__doc__.strip())
+        return 0
+    if os.geteuid() != 0:
+        print(json.dumps({'status': 'error', 'error': 'must run as root'}))
+        return 2
+    verb, args = argv[0], argv[1:]
+    try:
+        if verb == 'apply':
+            result = apply()
+        elif verb == 'sweep':
+            limits = site_overrides()
+            refresh_error = refresh(limits)
+            result = sweep()
+            if '--snapshot' in args:
+                config, error = DEFAULTS, refresh_error
+                try:
+                    config = load_config()
+                except Failure as exc:
+                    error = str(exc)
+                overrides = {}
+                for uid, rate in (limits or {}).items():
+                    overrides[_owner(uid)] = rate
+                write_snapshot({'collected_at': int(time.time()), 'ok': error is None,
+                                'overrides': overrides,
+                                'enabled': config['enabled'], 'per_hour': config['per_hour'],
+                                'burst': config['burst'], 'sasl_per_hour': config['sasl_per_hour'],
+                                'config_error': error, 'sweep': result['status'],
+                                'moved': result['moved'], 'quarantine': inventory()})
+        elif verb == 'list':
+            result = inventory()
+        elif verb == 'release':
+            result = release(_user_arg(args))
+        elif verb == 'purge':
+            result = purge(_user_arg(args))
+        else:
+            print(json.dumps({'status': 'error', 'error': 'usage'}))
+            return 2
+    except Failure as error:
+        print(json.dumps({'status': 'error', 'error': str(error)}))
+        return 1
+    print(json.dumps(result, indent=2, sort_keys=True))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

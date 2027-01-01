@@ -1,0 +1,33 @@
+[Unit]
+Description=Private development CloudPanel control API
+After=network.target docker.service postgresql@16-main.service
+Requires=postgresql@16-main.service
+
+[Service]
+Type=simple
+User=controlapi
+Group=controlapi
+WorkingDirectory=/opt/cloudpanel-control/api
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment="CONTROL_DATABASE_URL=dbname=cloudpanel_control user=controlapi host=/var/run/postgresql"
+# Legacy superadmin bearer token is disabled by default; bootstrap real users.
+Environment=CONTROL_LEGACY_TOKEN=0
+ExecStart=/opt/cloudpanel-control/venv/bin/uvicorn app:app --host 127.0.0.1 --port 18080 --workers 1 --no-access-log
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=1000
+UMask=0077
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+LockPersonality=true
+RestrictRealtime=true
+MemoryMax=384M
+# 40 worker threads plus sudo helper children; 64 ran out under fast navigation.
+TasksMax=256
+# 50% throttled the API (and its helpers) longer than it ran; sites keep 2.5 of 4 cores.
+CPUQuota=150%
+
+[Install]
+WantedBy=multi-user.target

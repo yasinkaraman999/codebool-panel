@@ -1,0 +1,550 @@
+#!/usr/bin/env python3
+"""SFTP accounts of PHP, Node.js and Python sites (root helper).
+
+A second OpenSSH server, ``cloudpanel-sftp.service`` on port 2222, serves only
+these accounts; the operators' sshd on port 22 is never touched and does not
+know them. The table ``sftp_accounts`` is the desired state; ``sync`` makes the
+host match it:
+
+* one system account per active row, with the *site's own* uid and gid, so an
+  uploaded file belongs to the site exactly like one from the file manager. No
+  shell, no home, password hash and keys readable by root only;
+* a chroot in /run/katman-sftp/<name>/ (root-owned) holding two bind mounts:
+  ``<domain>`` (the site's files) and ``storage`` (its storage folder);
+* the site folder's top level becomes 1775 while an account exists: writable
+  for the site, but sticky, so root's ``.well-known`` cannot be swapped (see
+  cloudpanel-host-hardening). With the last account it is 0755 again;
+* sshd_config with ``AllowUsers name[@address]``: an account that is switched
+  off, expired, suspended or used from another address does not exist for sshd;
+* without accounts the service is stopped and the port closed.
+
+Only the SFTP subsystem runs: no shell, no forwarding, no tunnels, and no
+symlinks or hard links (nginx workers run as root and would follow them).
+
+Usage (root):
+  cloudpanel-sftp sync              make the host match the database (timer)
+  cloudpanel-sftp apply             the same, from the API: runs outside the
+                                    API's private mount namespace
+  cloudpanel-sftp log               recent sign-ins; {"names": [...]} on stdin
+"""
+from __future__ import annotations
+
+import fcntl
+import grp
+import ipaddress
+import json
+import os
+import pwd
+import re
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+PORT = 2222
+GROUP = 'katman-sftp'
+UNIT = 'cloudpanel-sftp.service'
+SSHD = '/usr/local/sbin/katman-sftpd'
+ETC = Path('/etc/cloudpanel-sftp')
+KEYS = ETC / 'keys'
+CONFIG = ETC / 'sshd_config'
+ROOTS = Path('/run/katman-sftp')
+HOME = Path('/home')
+LOCK = '/run/lock/katman-sftp.lock'
+HOST_KEY = Path('/etc/ssh/ssh_host_ed25519_key.pub')
+SELF = '/usr/local/sbin/cloudpanel-sftp'
+CGROUP = Path('/sys/fs/cgroup/system.slice') / UNIT / 'cgroup.procs'
+ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C.UTF-8', 'LC_ALL': 'C.UTF-8'}
+STORAGE_NAME = 'storage'
+NODE_APPS = Path('/etc/katman-node')       # <user>.json: a Node.js or Python site, its folder stays open
+
+NAME_RE = re.compile(r'\A[a-z][a-z0-9]{0,15}_[a-z0-9]{2,12}\Z')
+USER_RE = re.compile(r'\Aks[0-9a-f]{18}\Z')
+HOST_RE = re.compile(r'\A(?=.{4,253}\Z)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}\Z')
+HASH_RE = re.compile(r'\A\$6\$[./A-Za-z0-9]{1,16}\$[./A-Za-z0-9]{86}\Z')
+KEY_RE = re.compile(r'\A(?:ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(?:256|384|521)|sk-ssh-ed25519@openssh\.com) [A-Za-z0-9+/]{40,2000}={0,3}\Z')
+ACCEPTED_RE = re.compile(r'\AAccepted (password|publickey) for (\S+) from (\S+) port \d+')
+FAILED_RE = re.compile(r'\AFailed password for (?:invalid user )?(\S+) from (\S+) port \d+')
+
+ACTIVE_SQL = """
+SELECT coalesce(json_agg(json_build_object('name',a.name,'site',s.id,'domain',s.domain,
+  'hash',a.password_hash,'keys',a.public_keys,'allow',a.allow_from) ORDER BY a.name),'[]')
+FROM sftp_accounts a JOIN sites s ON s.id=a.site_id
+LEFT JOIN subscriptions sub ON sub.id=s.subscription_id
+WHERE a.enabled AND (a.expires_at IS NULL OR a.expires_at>now()) AND s.kind IN ('php','node','python','dotnet') AND s.state='ready'
+  AND (sub.id IS NULL OR sub.status='active')
+  AND NOT EXISTS (SELECT 1 FROM domains d WHERE d.site_id::text=s.id AND d.hostname=s.domain AND d.status='suspended');
+"""
+
+
+class SftpError(Exception):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def run(args, stdin=None, check=True, timeout=60, **extra):
+    result = subprocess.run(args, input=stdin, capture_output=True, timeout=timeout, env=ENV, check=False, **extra)
+    if check and result.returncode:
+        raise SftpError('command_failed', '%s: %s' % (
+            os.path.basename(args[0]), (result.stderr or result.stdout).decode('utf-8', 'replace').strip()[:300]))
+    return result
+
+
+def psql(query):
+    return run(['/usr/sbin/runuser', '-u', 'postgres', '--', '/usr/bin/psql', '-X', '-A', '-t', '-q',
+                '-v', 'ON_ERROR_STOP=1', '-d', 'cloudpanel_control'], query.encode()).stdout.decode().strip()
+
+
+# -- what should be there ---------------------------------------------------
+
+def normalize(row):
+    """One database row, checked again; the helper never trusts its input."""
+    name, domain = str(row.get('name') or ''), str(row.get('domain') or '')
+    user = 'ks' + str(row.get('site') or '').replace('-', '')[:18]
+    if not NAME_RE.match(name) or not USER_RE.match(user) or not HOST_RE.match(domain):
+        raise SftpError('invalid', 'invalid account row')
+    if row.get('hash') and not HASH_RE.match(row['hash']):
+        raise SftpError('invalid', 'invalid password hash')
+    keys = row.get('keys') or []
+    if any(not isinstance(k, str) or not KEY_RE.match(k) for k in keys):
+        raise SftpError('invalid', 'invalid public key')
+    try:
+        allow = [str(ipaddress.ip_network(str(item), strict=False)) for item in row.get('allow') or []]
+    except ValueError:
+        raise SftpError('invalid', 'invalid address') from None
+    return {'name': name, 'user': user, 'domain': domain, 'hash': row.get('hash') or None,
+            'keys': keys, 'allow': allow}
+
+
+def render_config(accounts):
+    who = []
+    for item in accounts:
+        who += ['%s@%s' % (item['name'], net) for net in item['allow']] or [item['name']]
+    return '\n'.join([
+        '# Managed by cloudpanel-sftp; do not edit.',
+        'Port %d' % PORT,
+        'HostKey /etc/ssh/ssh_host_ed25519_key',
+        'HostKey /etc/ssh/ssh_host_ecdsa_key',
+        'HostKey /etc/ssh/ssh_host_rsa_key',
+        'PidFile none',
+        'UsePAM yes',
+        'PasswordAuthentication yes',
+        'KbdInteractiveAuthentication no',
+        'PubkeyAuthentication yes',
+        'PermitEmptyPasswords no',
+        'PermitRootLogin no',
+        'AuthorizedKeysFile %s/%%u' % KEYS,
+        'AllowGroups ' + GROUP,
+        *['AllowUsers ' + name for name in who],
+        'LoginGraceTime 30',
+        'MaxAuthTries 4',
+        'MaxSessions 4',
+        'MaxStartups 10:30:40',
+        'PerSourceMaxStartups 5',
+        'ClientAliveInterval 60',
+        'ClientAliveCountMax 5',
+        'DisableForwarding yes',
+        'PermitTTY no',
+        'PermitUserRC no',
+        'PermitUserEnvironment no',
+        'PrintMotd no',
+        'PrintLastLog no',
+        'UseDNS no',
+        'Subsystem sftp internal-sftp',
+        'ChrootDirectory %s/%%u' % ROOTS,
+        'ForceCommand internal-sftp -u 0022 -P symlink,hardlink',
+    ]) + '\n'
+
+
+# -- files and mounts -------------------------------------------------------
+
+def write_file(path, text, mode):
+    fd, temp = tempfile.mkstemp(dir=str(path.parent), prefix='.sftp-')
+    try:
+        with os.fdopen(fd, 'w') as handle:
+            handle.write(text)
+        os.chmod(temp, mode)
+        os.replace(temp, path)
+    except BaseException:
+        try:
+            os.unlink(temp)
+        except OSError:
+            pass
+        raise
+
+
+def open_dir(*parts):
+    """fd of /home/<parts>; no component may be a symlink. The site owns its
+    home and could swap a folder for a link to a neighbour's."""
+    fd = os.open(HOME, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    for part in parts:
+        try:
+            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+        finally:
+            os.close(fd)
+        fd = child
+    return fd
+
+
+def mounts():
+    found = []
+    for line in Path('/proc/self/mountinfo').read_text().splitlines():
+        point = line.split(' ')[4]
+        if point.startswith(str(ROOTS) + '/'):
+            found.append(point)
+    return found
+
+
+def bind(fd, target):
+    here = os.fstat(fd)
+    if str(target) in mounts():
+        there = os.stat(target)
+        if (there.st_dev, there.st_ino) == (here.st_dev, here.st_ino):
+            return False
+        run(['/usr/bin/umount', '--lazy', str(target)])
+    target.mkdir(mode=0o755, exist_ok=True)
+    run(['/usr/bin/mount', '--no-canonicalize', '--bind', '-o', 'nosuid,nodev,noexec',
+         '/proc/%d/fd/%d' % (os.getpid(), fd), str(target)])
+    there = os.stat(target)
+    if (there.st_dev, there.st_ino) != (here.st_dev, here.st_ino):
+        run(['/usr/bin/umount', '--lazy', str(target)], check=False)
+        raise SftpError('mount', 'folder could not be bound')
+    return True
+
+
+def build_root(item, uid):
+    root = ROOTS / item['name']
+    root.mkdir(mode=0o755, exist_ok=True)
+    wanted = {}
+    for label, parts in ((item['domain'], (item['user'], 'htdocs', item['domain'])),
+                         (STORAGE_NAME, (item['user'], 'storage'))):
+        try:
+            fd = open_dir(*parts)
+        except OSError:
+            if label == STORAGE_NAME:
+                continue
+            raise SftpError('site_missing', 'site folder is missing') from None
+        try:
+            if os.fstat(fd).st_uid not in (0, uid):
+                raise SftpError('untrusted', 'site folder has another owner')
+            bind(fd, root / label)
+        finally:
+            os.close(fd)
+        wanted[label] = True
+    drop_root(item['name'], keep=wanted)
+
+
+def drop_root(name, keep=()):
+    """Unmount and remove; rmdir only, so a stuck mount can never lose files."""
+    root = ROOTS / name
+    for point in mounts():
+        if point.startswith(str(root) + '/') and point[len(str(root)) + 1:] not in keep:
+            run(['/usr/bin/umount', '--lazy', point], check=False)
+    if not root.is_dir():
+        return
+    for entry in root.iterdir():
+        if entry.name not in keep:
+            entry.rmdir()
+    if not keep:
+        root.rmdir()
+
+
+def pin_root_dir(parent, name):
+    """parent/name as a real root-owned folder. Certificate renewal writes there
+    as root; once the parent is writable, a site could plant a link instead."""
+    try:
+        os.mkdir(name, 0o755, dir_fd=parent)
+    except FileExistsError:
+        if not stat.S_ISDIR(os.stat(name, dir_fd=parent, follow_symlinks=False).st_mode):
+            os.unlink(name, dir_fd=parent)
+            os.mkdir(name, 0o755, dir_fd=parent)
+    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    os.fchown(fd, 0, 0)
+    os.fchmod(fd, 0o755)
+    return fd
+
+
+def set_docroot(user, domain, uid, gid, writable):
+    """Top level of the site folder: 1775 with accounts, 0755 without."""
+    fd = open_dir(user, 'htdocs', domain)
+    try:
+        info = os.fstat(fd)
+        if info.st_uid != 0 or info.st_gid != gid:
+            return False                                # the site owns it already
+        if writable:
+            well_known = pin_root_dir(fd, '.well-known')
+            try:
+                os.close(pin_root_dir(well_known, 'acme-challenge'))
+            finally:
+                os.close(well_known)
+        mode = 0o1775 if writable else 0o755
+        changed = stat.S_IMODE(info.st_mode) != mode
+        if changed:
+            os.fchmod(fd, mode)
+        if writable:
+            # The starter index.php is root's; the owner must be able to replace it.
+            for name in os.listdir(fd):
+                child = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                if stat.S_ISREG(child.st_mode) and child.st_uid == 0 and child.st_nlink == 1:
+                    os.chown(name, uid, gid, dir_fd=fd, follow_symlinks=False)
+                    changed = True
+        return changed
+    finally:
+        os.close(fd)
+
+
+# -- accounts ---------------------------------------------------------------
+
+def existing():
+    try:
+        return set(grp.getgrnam(GROUP).gr_mem)
+    except KeyError:
+        run(['/usr/sbin/groupadd', '--system', GROUP])
+        return set()
+
+
+def shadow():
+    out = {}
+    for line in Path('/etc/shadow').read_text().splitlines():
+        parts = line.split(':')
+        out[parts[0]] = parts[1]
+    return out
+
+
+def ensure_account(item, known):
+    """True when a session that is open now must not go on."""
+    site = pwd.getpwnam(item['user'])
+    changed = False
+    try:
+        entry = pwd.getpwnam(item['name'])
+        if item['name'] not in known:
+            raise SftpError('name_taken', 'a system account has this name')
+        if (entry.pw_uid, entry.pw_gid) != (site.pw_uid, site.pw_gid):
+            remove_account(item['name'])
+            raise KeyError
+    except KeyError:
+        run(['/usr/sbin/useradd', '--system', '--no-create-home', '--no-user-group', '--non-unique',
+             '--uid', str(site.pw_uid), '--gid', str(site.pw_gid), '--groups', GROUP,
+             '--home-dir', '/nonexistent', '--shell', '/usr/sbin/nologin', '--comment', 'katman sftp',
+             item['name']])
+        changed = True
+    password = item['hash'] or '*'
+    if shadow().get(item['name']) != password:
+        run(['/usr/sbin/chpasswd', '--encrypted'], ('%s:%s\n' % (item['name'], password)).encode())
+        changed = True
+    path = KEYS / item['name']
+    text = ''.join(key + '\n' for key in item['keys'])
+    if not path.is_file() or path.read_text() != text:
+        write_file(path, text, 0o644)
+        changed = True
+    return changed
+
+
+def kill_sessions(name):
+    """Only sshd processes of our own unit; the site cannot get in there."""
+    try:
+        pids = [int(value) for value in CGROUP.read_text().split()]
+    except OSError:
+        return
+    for pid in pids:
+        try:
+            title = Path('/proc/%d/cmdline' % pid).read_bytes().replace(b'\0', b' ').decode('utf-8', 'replace')
+            if re.search(r': %s(?: \[|@)' % re.escape(name), title):
+                os.kill(pid, signal.SIGKILL)
+        except OSError:
+            continue
+
+
+def remove_account(name):
+    kill_sessions(name)
+    drop_root(name)
+    # --force: the site's own processes share the uid and would block it. No
+    # --remove: the account has no home, and nothing on disk is its own.
+    run(['/usr/sbin/userdel', '--force', name], check=False)
+    (KEYS / name).unlink(missing_ok=True)
+    try:
+        pwd.getpwnam(name)
+    except KeyError:
+        return
+    raise SftpError('remove_failed', 'account could not be removed')
+
+
+def firewall(is_open):
+    status = run(['/usr/sbin/ufw', 'status'], check=False).stdout.decode('utf-8', 'replace')
+    if 'Status: active' not in status:
+        return
+    present = 'katman sftp' in status
+    if is_open and not present:
+        run(['/usr/sbin/ufw', 'allow', '%d/tcp' % PORT, 'comment', 'katman sftp'])
+    elif not is_open and present:
+        run(['/usr/sbin/ufw', 'delete', 'allow', '%d/tcp' % PORT])
+
+
+def service_active():
+    return run(['/usr/bin/systemctl', 'is-active', '--quiet', UNIT], check=False).returncode == 0
+
+
+def allowed_names(text, name):
+    return sorted(line for line in text.splitlines()
+                  if re.match(r'AllowUsers %s(?:@|$)' % re.escape(name), line))
+
+
+def note_sign_ins(names):
+    """last_login_at/last_login_ip from the unit's journal."""
+    last = {}
+    for item in journal('10 min ago'):
+        if item['ok'] and item['name'] in names:
+            last[item['name']] = item
+    if last:
+        psql(''.join("UPDATE sftp_accounts SET last_login_at=to_timestamp(%d),last_login_ip='%s' WHERE name='%s'"
+                     " AND (last_login_at IS NULL OR last_login_at<to_timestamp(%d));\n"
+                     % (i['time'], ipaddress.ip_address(i['ip']), i['name'], i['time']) for i in last.values()))
+
+
+def sync():
+    known = existing()
+    rows = json.loads(psql(ACTIVE_SQL) or '[]')
+    if not rows and not known and not service_active() and not CONFIG.exists():
+        return {'status': 'ok', 'accounts': 0, 'failed': []}
+    for path, mode in ((ETC, 0o755), (KEYS, 0o755), (ROOTS, 0o755)):
+        path.mkdir(mode=mode, exist_ok=True)
+    accounts, failed, stale = [], [], set()
+    for row in rows:
+        try:
+            item = normalize(row)
+            entry = pwd.getpwnam(item['user'])
+            if ensure_account(item, known):
+                stale.add(item['name'])
+            set_docroot(item['user'], item['domain'], entry.pw_uid, entry.pw_gid, True)
+            build_root(item, entry.pw_uid)
+            accounts.append(item)
+        except (SftpError, KeyError, OSError) as error:
+            failed.append({'name': str(row.get('name'))[:32],
+                           'code': getattr(error, 'code', None) or type(error).__name__})
+    names = {item['name'] for item in accounts}
+    broken = {item['name'] for item in failed}
+    for name in sorted(known - names - broken):
+        try:
+            remove_account(name)
+        except (SftpError, OSError) as error:
+            failed.append({'name': name, 'code': getattr(error, 'code', None) or type(error).__name__})
+    # Site folders nobody signs in to any more.
+    in_use = {(item['user'], item['domain']) for item in accounts}
+    for docroot in HOME.glob('ks*/htdocs/*'):
+        user, domain = docroot.parts[-3], docroot.parts[-1]
+        try:
+            # cloudpanel-tasks opens it for a running Composer and closes it itself;
+            # a Node.js or Python application writes into its folder all the time.
+            if ((user, domain) not in in_use and os.lstat(docroot).st_mode & stat.S_ISVTX
+                    and not Path('/run/katman-tasks-open', user).exists()
+                    and not (NODE_APPS / (user + '.json')).exists()):
+                entry = pwd.getpwnam(user)
+                set_docroot(user, domain, entry.pw_uid, entry.pw_gid, False)
+        except (OSError, KeyError):
+            continue
+    if not accounts:
+        run(['/usr/bin/systemctl', 'disable', '--now', '--quiet', UNIT], check=False)
+        firewall(False)
+        CONFIG.unlink(missing_ok=True)
+        return {'status': 'ok', 'accounts': 0, 'failed': failed}
+    old = CONFIG.read_text() if CONFIG.is_file() else ''
+    new = render_config(accounts)
+    if new != old:
+        draft = ETC / 'sshd_config.new'
+        write_file(draft, new, 0o600)
+        try:
+            run([SSHD, '-t', '-f', str(draft)])
+        except SftpError:
+            draft.unlink(missing_ok=True)
+            raise
+        os.replace(draft, CONFIG)
+        stale |= {name for name in names if allowed_names(old, name) != allowed_names(new, name)}
+    if not service_active():
+        run(['/usr/bin/systemctl', 'enable', '--now', '--quiet', UNIT])
+    elif new != old:
+        run(['/usr/bin/systemctl', 'reload', UNIT])
+    for name in stale:
+        kill_sessions(name)
+    firewall(True)
+    note_sign_ins(names)
+    return {'status': 'ok', 'accounts': len(accounts), 'failed': failed}
+
+
+# -- sign-in log ------------------------------------------------------------
+
+def parse_entry(record):
+    message = record.get('MESSAGE')
+    if not isinstance(message, str):
+        return None
+    good, bad = ACCEPTED_RE.match(message), FAILED_RE.match(message)
+    if not good and not bad:
+        return None
+    name, address = (good[2], good[3]) if good else (bad[1], bad[2])
+    try:
+        address = str(ipaddress.ip_address(address))
+        when = int(record.get('__REALTIME_TIMESTAMP', 0)) // 1000000
+    except ValueError:
+        return None
+    return {'time': when, 'name': name, 'ip': address, 'ok': bool(good),
+            'method': good[1] if good else 'password'}
+
+
+def journal(since, lines=2000):
+    raw = run(['/usr/bin/journalctl', '-u', UNIT, '-o', 'json', '--no-pager', '--output-fields=MESSAGE',
+               '--since', since, '-n', str(lines)], check=False).stdout
+    out = []
+    for line in raw.splitlines():
+        try:
+            item = parse_entry(json.loads(line))
+        except ValueError:
+            continue
+        if item:
+            out.append(item)
+    return out
+
+
+def sign_ins(names):
+    wanted = {name for name in names if isinstance(name, str) and NAME_RE.match(name)}
+    found = [item for item in journal('30 days ago', 5000) if item['name'] in wanted] if wanted else []
+    fingerprint = None
+    if HOST_KEY.is_file():
+        parts = run(['/usr/bin/ssh-keygen', '-lf', str(HOST_KEY)], check=False).stdout.decode().split()
+        fingerprint = parts[1] if len(parts) > 1 else None
+    return {'status': 'ok', 'entries': found[-30:][::-1], 'port': PORT, 'fingerprint': fingerprint}
+
+
+def main(argv):
+    try:
+        if os.geteuid() != 0:
+            raise SftpError('not_root', 'must run as root')
+        if argv == ['sync']:
+            fd = os.open(LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            result = sync()
+        elif argv == ['apply']:
+            # The API has a private mount namespace; the binds and the account
+            # files belong to the host.
+            done = run(['/usr/bin/systemd-run', '--quiet', '--pipe', '--wait', '--collect',
+                        '--property=TimeoutStartSec=90', SELF, 'sync'], check=False, timeout=100)
+            result = json.loads(done.stdout.decode().strip().splitlines()[-1])
+        elif argv == ['log']:
+            payload = json.loads(sys.stdin.buffer.read(20000) or b'{}')
+            result = sign_ins(payload.get('names') or [])
+        else:
+            print(__doc__.strip())
+            return 2
+    except SftpError as error:
+        result = {'status': 'error', 'code': error.code, 'message': error.message}
+    except Exception as error:  # noqa: BLE001 - always one JSON line
+        result = {'status': 'error', 'code': 'internal', 'message': type(error).__name__}
+    print(json.dumps(result, sort_keys=True))
+    return 0 if result.get('status') == 'ok' else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

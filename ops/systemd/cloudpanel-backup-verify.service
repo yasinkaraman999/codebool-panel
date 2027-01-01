@@ -1,0 +1,24 @@
+[Unit]
+Description=CloudPanel daily backup verify drill (every unverified run)
+After=postgresql@16-main.service
+Wants=postgresql@16-main.service
+ConditionPathExists=/etc/cloudpanel-control/backup.json
+OnFailure=cloudpanel-alert@cloudpanel-backup-verify.service
+
+[Service]
+Type=oneshot
+User=root
+# The helper reads one JSON object from stdin; "pending" verifies every
+# succeeded run that has no verified_at yet, so nothing is interpolated into argv.
+ExecStart=/usr/local/sbin/cloudpanel-backup verify
+StandardInputText={"pending": true}
+Nice=10
+IOSchedulingClass=idle
+MemoryMax=256M
+TasksMax=32
+TimeoutStartSec=1800
+UMask=0077
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=read-only
+ReadWritePaths=/run/lock

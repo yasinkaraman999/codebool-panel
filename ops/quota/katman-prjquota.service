@@ -1,0 +1,12 @@
+[Unit]
+Description=Katman: activate ext4 project quotas on / (per-subscription disk limits)
+After=local-fs.target
+Before=cloudpanel-control.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/katman-prjquota-activate --activate
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

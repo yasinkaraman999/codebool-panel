@@ -1,0 +1,1133 @@
+#!/usr/bin/env python3
+"""Server firewall behind the panel's Güvenlik Duvarı page (root helper).
+
+It manages rules, it is not a firewall of its own: port rules are ufw rules,
+blocked addresses (``ip_blocks``) are one nftables table that is evaluated
+before every other rule, Docker's included. Visitors who come through
+Cloudflare never show their own address to nftables, so the same list is also
+written to nginx.
+
+Ready attacker lists and the country rule (``firewall_settings``) are a second
+table, ``katman_lists``. It only looks at new connections, so what the server
+itself opened is never cut, and it leaves incoming mail and DNS alone. For web
+sites the country rule is applied by nginx, which lets the certificate check
+through. The lists are downloaded once a day and the last good copy is kept.
+
+A change that can cut somebody off is undone after 60 seconds unless the panel
+confirms it. The undo runs in systemd, not in the panel. SSH and the panel's
+own ports cannot be closed here at all (docs/firewall.md).
+
+Usage (root):
+  cloudpanel-firewall block-sync          load blocked addresses (timer, boot)
+  cloudpanel-firewall expire              undo an unconfirmed change (timer)
+  cloudpanel-firewall status|log          JSON
+  cloudpanel-firewall outbound-apply
+  cloudpanel-firewall db-remote           open MariaDB for the addresses listed per database
+  cloudpanel-firewall lookup|countries|rule-add|rule-edit|rule-delete|confirm|undo|unban
+                                          JSON on stdin
+"""
+from __future__ import annotations
+
+import ast
+import contextlib
+import fcntl
+import hashlib
+import importlib.machinery
+import importlib.util
+import ipaddress
+import json
+import os
+import re
+import secrets
+import shlex
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from pathlib import Path
+
+for _candidate in (Path('/usr/local/lib/cloudpanel'), Path(__file__).resolve().parents[1] / 'services' / 'control-api'):
+    if (_candidate / 'firewall_rules.py').is_file():
+        sys.path.insert(0, str(_candidate))
+        break
+sys.dont_write_bytecode = True
+import firewall_rules  # noqa: E402
+
+ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C.UTF-8', 'LC_ALL': 'C.UTF-8'}
+UFW = '/usr/sbin/ufw'
+SYSTEMCTL = '/usr/bin/systemctl'
+SELF = '/usr/local/sbin/cloudpanel-firewall'
+TABLE = 'katman_blocks'
+STATE_DIR = '/var/lib/cloudpanel-firewall'
+PENDING = STATE_DIR + '/pending.json'
+LOCK = '/run/lock/cloudpanel-firewall.lock'
+UNDO_UNIT = 'katman-firewall-undo'
+UNDO_SECONDS = 60
+NGINX = '/usr/sbin/nginx'
+NGINX_CONF = '/etc/nginx/nginx.conf'
+NGINX_BLOCKS = '/etc/nginx/katman-blocks.conf'
+CLOUDFLARE = '/usr/local/share/cloudpanel/cloudflare-ips.txt'
+AUDIT_LOG = '/var/log/nginx/modsec-audit.log'
+F2B_LOG = '/var/log/fail2ban.log'
+LOG_PREFIX = '[KATMAN BLOCK] '
+LIST_PREFIX = '[KATMAN LIST BLOCK] '
+LIST_TABLE = 'katman_lists'
+LISTS_DIR = STATE_DIR + '/lists'
+LISTS_STATE = STATE_DIR + '/lists.json'
+LIST_AGE = 20 * 3600            # seconds until a list is downloaded again
+LIST_RETRY = 3600               # after a failed download
+LIST_BYTES = 8 << 20
+NGINX_LISTS = '/etc/nginx/katman-lists.conf'
+NGINX_COUNTRY = '/etc/nginx/katman-country.conf'
+# For a server block outside the country rule: the panel itself, chosen sites.
+NGINX_OPEN = '/etc/nginx/katman-open.conf'
+NGINX_SITES = '/etc/nginx/sites-enabled'
+LOGSTATS = '/usr/local/sbin/cloudpanel-logstats-job'
+SOURCES = {
+    'spamhaus': ('https://www.spamhaus.org/drop/drop_v4.json', 'https://www.spamhaus.org/drop/drop_v6.json'),
+    'cins': ('https://cinsscore.com/list/ci-badguys.txt',),
+    'blocklist_de': ('https://lists.blocklist.de/lists/all.txt',),
+    'tor': ('https://check.torproject.org/torbulkexitlist',),
+    # Search engines are never turned away, whatever country they come from.
+    'crawlers': ('https://developers.google.com/static/search/apis/ipranges/googlebot.json', 'https://www.bing.com/toolbox/bingbot.json'),
+}
+COUNTRY_SOURCES = ('https://www.ipdeny.com/ipblocks/data/aggregated/%s-aggregated.zone', 'https://www.ipdeny.com/ipv6/ipaddresses/aggregated/%s-aggregated.zone')
+PANEL_PORTS = {80, 443}
+PORTS = {21: 'FTP', 22: 'SSH', 25: 'E-posta alma', 53: 'DNS', 80: 'Web (HTTP)', 110: 'Posta kutusu (POP3)', 143: 'Posta kutusu (IMAP)',
+         443: 'Web (HTTPS)', 465: 'E-posta gönderme', 587: 'E-posta gönderme', 993: 'Posta kutusu (IMAP)',
+         995: 'Posta kutusu (POP3)', 1433: 'SQL Server', 2222: 'SFTP', 2375: 'Docker API', 3306: 'MariaDB', 4190: 'Posta süzgeçleri',
+         5432: 'PostgreSQL', 6379: 'Redis', 8443: 'CloudPanel', 9200: 'Elasticsearch', 11211: 'Memcached', 27017: 'MongoDB'}
+# Programs that trust whoever reaches them, or are attacked all day.
+RISKY = (1433, 2375, 2376, 3306, 5432, 5984, 6379, 9200, 11211, 27017)
+# Never blocked: this host itself and the networks behind it.
+PROTECTED = [ipaddress.ip_network(net) for net in (
+    '0.0.0.0/8', '10.0.0.0/8', '127.0.0.0/8', '169.254.0.0/16', '172.16.0.0/12', '192.168.0.0/16', '224.0.0.0/3',
+    '::/8', 'fc00::/7', 'fe80::/10', 'ff00::/8')]
+JAIL_RE = re.compile(r'\A[a-z0-9][a-z0-9-]{0,40}\Z')
+RULE_ID_RE = re.compile(r'\A[0-9a-f]{12}\Z')
+ACTOR_RE = re.compile(r'\A[\w.@-]{1,64}\Z', re.A)
+# Rules other parts of the panel add and remove by themselves.
+MANAGED_NOTES = {'katman sftp': 'sftp', 'katman db': 'db'}
+
+# Remote database access: MariaDB itself only listens inside the server.
+DB_NOTE = 'katman db'
+DB_TABLE = 'katman_db'
+DB_ADDRESS = '172.30.0.1'
+
+
+class FirewallError(Exception):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def run(args, stdin=None, check=False, timeout=60):
+    out = subprocess.run(args, input=stdin, capture_output=True, timeout=timeout, env=ENV, check=False, cwd='/')
+    if check and out.returncode:
+        raise FirewallError('command_failed', (out.stderr or out.stdout).decode('utf-8', 'replace').strip()[-600:])
+    return out
+
+
+def text_of(args, timeout=60):
+    return run(args, timeout=timeout).stdout.decode('utf-8', 'replace')
+
+
+def psql(query):
+    return run(['/usr/sbin/runuser', '-u', 'postgres', '--', '/usr/bin/psql', '-X', '-A', '-t', '-q', '-v',
+                'ON_ERROR_STOP=1', '-d', 'cloudpanel_control'], query.encode(), check=True).stdout.decode().strip()
+
+
+def write_file(path, text, mode):
+    fd, temp = tempfile.mkstemp(prefix='.katman-', dir=os.path.dirname(path))
+    try:
+        with os.fdopen(fd, 'w') as handle:
+            handle.write(text)
+        os.chmod(temp, mode)
+        os.replace(temp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(temp)
+        raise
+
+
+def read_file(path):
+    try:
+        with open(path, encoding='utf-8') as handle:
+            return handle.read()
+    except OSError:
+        return ''
+
+
+@contextlib.contextmanager
+def locked():
+    fd = os.open(LOCK, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
+    try:
+        deadline = time.monotonic() + 30
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() > deadline:
+                    raise FirewallError('busy', 'Güvenlik duvarında başka bir işlem sürüyor; birazdan yeniden deneyin') from None
+                time.sleep(0.2)
+        yield
+    finally:
+        os.close(fd)
+
+
+# -- reading ufw ------------------------------------------------------------
+
+def parse_rule(line):
+    """One line of ``ufw show added`` -> dict, or None. ``args`` recreates it."""
+    try:
+        words = shlex.split(line)
+    except ValueError:
+        return None
+    if len(words) < 3 or words[0] != 'ufw':
+        return None
+    words, note = words[1:], ''
+    if 'comment' in words[1:]:
+        at = words.index('comment', 1)
+        note, words = ' '.join(words[at + 1:]), words[:at]
+    rule = {'args': list(words), 'note': note, 'direction': 'in', 'iface': '', 'proto': 'any', 'source': '', 'target': '',
+            'port': '', 'sport': '', 'odd': False}
+    rest = list(words)
+    if rest[0] == 'route':
+        rule['odd'] = True
+        rest.pop(0)
+    rule['action'] = rest.pop(0) if rest else ''
+    if rule['action'] not in ('allow', 'deny', 'reject', 'limit'):
+        return None
+    side = ''
+    while rest:
+        word = rest.pop(0)
+        if word in ('in', 'out'):
+            rule['direction'] = word
+        elif word == 'on' and rest:
+            rule['iface'] = rest.pop(0)
+        elif word in ('log', 'log-all'):
+            rule['odd'] = True
+        elif word in ('from', 'to') and rest:
+            side, value = word, rest.pop(0)
+            rule['source' if word == 'from' else 'target'] = '' if value == 'any' else value
+        elif word == 'port' and rest:
+            rule['sport' if side == 'from' else 'port'] = rest.pop(0)
+        elif word == 'proto' and rest:
+            rule['proto'] = rest.pop(0)
+        else:
+            simple = re.match(r'\A(\d[\d:,]*)(?:/(tcp|udp))?\Z', word)
+            if simple:
+                rule['port'], rule['proto'] = simple[1], simple[2] or 'any'
+            else:
+                rule['odd'] = True             # application profile
+                rule['port'] = rule['port'] or word
+    rule['id'] = hashlib.sha256(' '.join(rule['args']).encode()).hexdigest()[:12]
+    return rule
+
+
+def parse_added(text):
+    return [rule for rule in map(parse_rule, text.splitlines()) if rule]
+
+
+def ranges(port):
+    """'80,3000:3010' -> [(80, 80), (3000, 3010)]; [] means every port."""
+    out = []
+    for part in port.split(',') if port else ():
+        low, _, high = part.partition(':')
+        if not low.isdigit() or (high and not high.isdigit()):
+            return []
+        out.append((int(low), int(high or low)))
+    return out
+
+
+def covers(rule, proto, port):
+    if rule['proto'] not in ('any', proto):
+        return False
+    return not rule['port'] or any(low <= port <= high for low, high in ranges(rule['port']))
+
+
+def network(value):
+    try:
+        return ipaddress.ip_network(value, strict=False)
+    except ValueError:
+        return None
+
+
+def ssh_ports():
+    found = {int(line.split()[1]) for line in text_of(['/usr/sbin/sshd', '-T']).splitlines()
+             if re.match(r'\Aport \d+\Z', line)}
+    return found or {22}
+
+
+def lock_reason(rule, guarded):
+    """Why the panel does not touch this rule; '' when it may."""
+    if rule['note'] == DB_NOTE:
+        return MANAGED_NOTES[DB_NOTE]
+    if rule['iface'] or rule['sport'] or rule['odd'] or rule['action'] in ('reject', 'limit') \
+            or (rule['target'] and rule['direction'] == 'in') or (rule['source'] and rule['direction'] == 'out'):
+        return 'system'
+    if rule['direction'] == 'in' and rule['action'] == 'allow' and any(covers(rule, 'tcp', port) for port in guarded):
+        return 'protected'
+    return MANAGED_NOTES.get(rule['note'], '')
+
+
+def parse_ports(text):
+    """``ss -Hltnup`` -> {(proto, port): {'process', 'scope'}}."""
+    out = {}
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) < 5 or parts[0] not in ('tcp', 'udp'):
+            continue
+        address, _, port = parts[4].rpartition(':')
+        address = address.strip('[]').split('%')[0]
+        if not port.isdigit():
+            continue
+        if address in ('*', '0.0.0.0', '::'):
+            scope = 'public'
+        else:
+            try:
+                ip = ipaddress.ip_address(address)
+            except ValueError:
+                continue
+            scope = 'local' if ip.is_loopback else 'inner' if ip.is_private or ip.is_link_local else 'public'
+        name = re.search(r'\(\("([^"]+)"', line)
+        process = {'master': 'postfix'}.get(name[1], name[1]) if name else ''
+        row = out.setdefault((parts[0], int(port)), {'process': process, 'scope': scope})
+        if ('local', 'inner', 'public').index(scope) > ('local', 'inner', 'public').index(row['scope']):
+            row.update(scope=scope, process=process or row['process'])
+    return out
+
+
+def describe(rules, listening, guarded):
+    """Rows of the port table and the listeners no rule mentions."""
+    rows = []
+    for rule in rules:
+        if rule['note'].startswith('by Fail2Ban'):
+            continue
+        hits = [(key, item) for key, item in sorted(listening.items(), key=lambda pair: (pair[0][1], pair[0][0]))
+                if rule['direction'] == 'in' and rule['port'] and covers(rule, *key)
+                and item['scope'] in (('public', 'inner') if rule['iface'] else ('public',))]
+        only_local = not hits and rule['port'] and any(covers(rule, *key) for key in listening)
+        first = ranges(rule['port'])
+        rows.append({
+            'id': rule['id'], 'action': rule['action'], 'direction': rule['direction'], 'proto': rule['proto'],
+            'port': rule['port'], 'source': rule['source'] if rule['direction'] == 'in' else rule['target'],
+            'iface': rule['iface'], 'note': rule['note'], 'locked': lock_reason(rule, guarded),
+            'label': PORTS.get(first[0][0], '') if first and first[0][0] == first[0][1] else '',
+            'programs': sorted({item['process'] for _key, item in hits if item['process']}),
+            'listening': 'yes' if hits else 'local' if only_local else 'no'})
+    loose = []
+    for (proto, port), item in sorted(listening.items(), key=lambda pair: (pair[0][1], pair[0][0])):
+        docker = item['process'] == 'docker-proxy'
+        if item['scope'] != 'public' or (not docker and any(
+                rule['direction'] == 'in' and rule['action'] == 'allow' and rule['port'] and not rule['iface']
+                and covers(rule, proto, port) for rule in rules)):
+            continue
+        # Docker publishes its ports past ufw.
+        loose.append({'port': port, 'proto': proto, 'process': item['process'], 'label': PORTS.get(port, ''), 'open': docker})
+    return rows, loose
+
+
+def banned():
+    try:
+        data = ast.literal_eval(text_of(['/usr/bin/fail2ban-client', 'banned']).strip() or '[]')
+    except (ValueError, SyntaxError):
+        return []
+    return [{'jail': jail, 'ip': str(ip)} for item in data for jail, ips in item.items() for ip in ips][:500]
+
+
+def rules_now():
+    return parse_added(text_of([UFW, 'show', 'added']))
+
+
+def is_active():
+    return 'Status: active' in text_of([UFW, 'status'])
+
+
+def status(_payload=None):
+    guarded = ssh_ports() | PANEL_PORTS
+    active = is_active()
+    rows, loose = describe(rules_now(), parse_ports(text_of(['/usr/bin/ss', '-Hltnup'])), guarded)
+    if not active:
+        loose = [{**item, 'open': True} for item in loose]
+    table = run(['/usr/sbin/nft', 'list', 'table', 'inet', TABLE])
+    return {'status': 'ok', 'active': active, 'rules': rows, 'loose': loose, 'guarded': sorted(guarded), 'risky': RISKY,
+            'own': sorted({str(net.network_address) for net in own_networks()}),
+            'banned': banned(), 'blocks_loaded': table.returncode == 0,
+            'dropped': sum(int(n) for n in re.findall(rb'counter packets (\d+)[^\n]*drop', table.stdout)),
+            'lists': read_state(), 'pending': public_pending(read_pending())}
+
+
+# -- changing ufw -----------------------------------------------------------
+
+def clean_port(value):
+    value = re.sub(r'\s+', '', str(value or '')).replace('-', ':').strip(',')
+    if not value:
+        return ''
+    if not re.match(r'\A\d{1,5}(:\d{1,5})?(,\d{1,5}(:\d{1,5})?)*\Z', value):
+        raise FirewallError('invalid', 'Port geçersiz. Örnek: 8080, 3000-3010 ya da 8080,8443')
+    parts = sorted(ranges(value))
+    if any(low < 1 or high > 65535 or low > high for low, high in parts):
+        raise FirewallError('invalid', 'Port 1 ile 65535 arasında olmalı')
+    if any(before[1] >= after[0] for before, after in zip(parts, parts[1:])):
+        raise FirewallError('invalid', 'Aynı port iki kez yazılmış')
+    if sum(1 if low == high else 2 for low, high in parts) > 15:
+        raise FirewallError('invalid', 'Bir kuralda en çok 15 port olabilir')
+    return ','.join(str(low) if low == high else '%d:%d' % (low, high) for low, high in parts)
+
+
+def clean_note(value):
+    # ufw refuses quotes in a comment; line breaks would split its rule file.
+    note = ' '.join(re.sub(r"['\"\\\x00-\x1f\x7f]", ' ', str(value or '')).split())[:80]
+    if note.startswith('by Fail2Ban') or note.lower().startswith(('katman ', 'cloudpanel ')):
+        raise FirewallError('invalid', 'Bu not panelin kendi kuralları için ayrılmış; başka bir not yazın')
+    return note
+
+
+def build(payload, guarded):
+    """Validated form -> list of (args without comment, specific?), note."""
+    action, direction, proto = (payload.get(key) for key in ('action', 'direction', 'proto'))
+    if action not in ('allow', 'deny') or direction not in ('in', 'out') or proto not in ('tcp', 'udp', 'any'):
+        raise FirewallError('invalid', 'Kural geçersiz')
+    port, note, peer = clean_port(payload.get('port')), clean_note(payload.get('note')), ''
+    if str(payload.get('source') or '').strip():
+        net = network(str(payload['source']).strip())
+        if net is None:
+            raise FirewallError('invalid', 'Adres geçersiz')
+        if net.prefixlen:
+            peer = str(net.network_address) if net.num_addresses == 1 else str(net)
+    if not port and not peer:
+        raise FirewallError('invalid', 'Port ya da adres yazın')
+    probe = {'proto': proto, 'port': port}
+    if direction == 'in' and action == 'deny':
+        if not peer:
+            raise FirewallError('invalid', 'Kuralı olmayan port zaten kapalıdır. Kapatmak için o portu açan kuralı silin')
+        if not port:
+            raise FirewallError('invalid', 'Bir adresi tamamen engellemek için Engeller sekmesini kullanın')
+        if any(covers(probe, 'tcp', item) for item in guarded):
+            raise FirewallError('invalid', 'SSH ve panel portları buradan kapatılamaz. Tek bir adresi Engeller sekmesinden engelleyin')
+    if direction == 'in' and action == 'allow' and not peer and not payload.get('accept_risk'):
+        found = [PORTS.get(item, str(item)) for item in RISKY if covers(probe, 'tcp', item)]
+        if found:
+            raise FirewallError('risky', 'Bu kural şunları herkese açar: %s. Kaynak adres yazın ya da riski onaylayın' % ', '.join(found))
+    if direction == 'out' and not peer:
+        if action == 'allow':
+            raise FirewallError('invalid', 'Sunucudan çıkış zaten serbest; yalnız engel ya da adrese özel izin yazılabilir')
+        if covers(probe, 'udp', 53) or any(covers(probe, 'tcp', item) for item in (53, 80, 443)):
+            raise FirewallError('invalid', 'DNS ve web çıkışı kapatılamaz: güncelleme, SSL ve e-posta çalışmaz olur')
+    out = []
+    for one in (('tcp', 'udp') if proto == 'any' and re.search('[:,]', port) else (proto,)):
+        # Written the way `ufw show added` prints it, so ids stay the same.
+        args = [action] + (['out'] if direction == 'out' else [])
+        if not peer:
+            args.append(port + ('' if one == 'any' else '/' + one))
+        else:
+            args += ['from', peer] if direction == 'in' else ['to', peer]
+            if port:
+                args += (['port', port] if direction == 'out' else ['to', 'any', 'port', port])
+            args += [] if one == 'any' else ['proto', one]
+        out.append((args, bool(peer)))
+    return out, note
+
+
+def match_key(rule):
+    """What the rule applies to, without the action."""
+    return tuple(rule[key] for key in ('direction', 'iface', 'proto', 'source', 'target', 'port', 'sport'))
+
+
+def add_command(args, specific, note):
+    # First match wins: a rule about one address goes before the general ones.
+    return [UFW] + (['prepend'] if specific else []) + args + (['comment', note] if note else [])
+
+
+def restore_command(rule):
+    return add_command(rule['args'], bool(rule['source'] or rule['target']), rule['note'])
+
+
+def ufw_do(commands):
+    for command in commands:
+        out = run(command)
+        if out.returncode or b'ERROR' in out.stderr + out.stdout:
+            raise FirewallError('failed', 'Kural uygulanamadı: ' + (out.stderr or out.stdout).decode('utf-8', 'replace').strip()[-300:])
+
+
+def read_pending():
+    try:
+        data = json.loads(read_file(PENDING) or 'null')
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) and data.get('undo') else None
+
+
+def public_pending(data):
+    return data and {'token': data['token'], 'text': data['text'], 'seconds': max(0, round(data['until'] - time.time()))}
+
+
+def drop_pending():
+    run([SYSTEMCTL, 'stop', UNDO_UNIT + '.timer'])
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(PENDING)
+
+
+def roll_back(data, how):
+    ufw_do(data['undo'])
+    drop_pending()
+    actor = data.get('actor') or ''
+    if ACTOR_RE.match(actor):
+        meta = json.dumps({'rule': data['text'], 'how': how}).replace("'", "''")
+        with contextlib.suppress(FirewallError):       # the rule is back; the note about it is extra
+            psql("INSERT INTO auth_events(username,type,meta) VALUES('%s','firewall_rule_undone','%s'::jsonb);" % (actor, meta))
+
+
+def change(do, undo, text, risky, actor):
+    """Apply; a risky change is written down and timed before it happens."""
+    if not is_active():
+        raise FirewallError('invalid', 'Güvenlik duvarı kapalıyken kural değiştirilemez')
+    if not risky:
+        try:
+            ufw_do(do)
+        except FirewallError:
+            with contextlib.suppress(FirewallError):
+                ufw_do(undo)
+            raise
+        return {'status': 'ok', 'pending': None}
+    os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+    data = {'token': secrets.token_hex(8), 'until': time.time() + UNDO_SECONDS, 'undo': undo, 'text': text, 'actor': actor}
+    write_file(PENDING, json.dumps(data), 0o600)
+    run([SYSTEMCTL, 'stop', UNDO_UNIT + '.timer'])
+    try:
+        run(['/usr/bin/systemd-run', '--quiet', '--collect', '--unit', UNDO_UNIT, '--on-active=%ds' % UNDO_SECONDS,
+             '--timer-property=AccuracySec=1s', SELF, 'expire'], check=True)
+    except FirewallError:
+        drop_pending()
+        raise FirewallError('failed', 'Geri alma zamanlayıcısı kurulamadı; hiçbir şey değiştirilmedi') from None
+    try:
+        ufw_do(do)
+    except FirewallError:
+        ufw_do(undo)
+        drop_pending()
+        raise
+    return {'status': 'ok', 'pending': public_pending(data)}
+
+
+def settle():
+    """Before a new change: an overdue one is undone, an open one must be answered."""
+    data = read_pending()
+    if not data:
+        return
+    if data['until'] > time.time():
+        raise FirewallError('pending', 'Önceki değişiklik onay bekliyor: önce onu koruyun ya da geri alın')
+    roll_back(data, 'timeout')
+
+
+def find_rule(rules, rule_id, guarded):
+    rule = next((item for item in rules if item['id'] == rule_id), None) if RULE_ID_RE.match(str(rule_id or '')) else None
+    if rule is None or rule['note'].startswith('by Fail2Ban'):
+        raise FirewallError('missing', 'Kural bulunamadı; sayfayı yenileyin')
+    if lock_reason(rule, guarded):
+        raise FirewallError('invalid', 'Bu kural panelden değiştirilemez')
+    return rule
+
+
+def summary(rule):
+    port = rule['port'].replace(':', '-') or '*'
+    peer = rule['source'] or rule['target']
+    return port + ('' if rule['proto'] == 'any' else '/' + rule['proto']) + (' ' + peer if peer else '')
+
+
+def make_rules(payload, guarded, rules, replacing=None):
+    built, note = build(payload, guarded)
+    fresh = []
+    for args, specific in built:
+        rule = parse_rule(shlex.join(['ufw'] + args))
+        rule['note'] = note
+        for other in rules:
+            if other is not replacing and match_key(other) == match_key(rule):
+                raise FirewallError('conflict', 'Bu port ve adres için zaten bir kural var; onu düzenleyin')
+        fresh.append((rule, add_command(args, specific, note)))
+    return fresh
+
+
+def rule_add(payload):
+    guarded = ssh_ports() | PANEL_PORTS
+    with locked():
+        settle()
+        fresh = make_rules(payload, guarded, rules_now())
+        text = ', '.join(summary(rule) for rule, _command in fresh)
+        out = change([command for _rule, command in fresh], [[UFW, 'delete'] + rule['args'] for rule, _command in fresh], text,
+                     any(rule['action'] == 'deny' for rule, _command in fresh), payload.get('actor'))
+    return {**out, 'text': text}
+
+
+def rule_delete(payload):
+    guarded = ssh_ports() | PANEL_PORTS
+    with locked():
+        settle()
+        rule = find_rule(rules_now(), payload.get('id'), guarded)
+        out = change([[UFW, 'delete'] + rule['args']], [restore_command(rule)], summary(rule),
+                     rule['action'] == 'allow', payload.get('actor'))
+    return {**out, 'text': summary(rule)}
+
+
+def rule_edit(payload):
+    guarded = ssh_ports() | PANEL_PORTS
+    with locked():
+        settle()
+        rules = rules_now()
+        old = find_rule(rules, payload.get('id'), guarded)
+        fresh = make_rules(payload, guarded, rules, replacing=old)
+        text = summary(old) + ' → ' + ', '.join(summary(rule) for rule, _command in fresh)
+        gone = [[UFW, 'delete'] + old['args']]
+        same = len(fresh) == 1 and fresh[0][0]['id'] == old['id']
+        # A new note only: deleting and adding again is quick and cuts nobody off.
+        out = change(gone + [command for _rule, command in fresh],
+                     [[UFW, 'delete'] + rule['args'] for rule, _command in fresh] + [restore_command(old)],
+                     text, not same, payload.get('actor'))
+    return {**out, 'text': summary(old) if same else text}
+
+
+def answer(payload, keep):
+    with locked():
+        data = read_pending()
+        if not data or data['token'] != payload.get('token'):
+            raise FirewallError('missing', 'Süre dolmuş; değişiklik geri alındı')
+        if keep:
+            drop_pending()
+        else:
+            roll_back(data, 'user')
+    return {'status': 'ok', 'text': data['text']}
+
+
+def confirm(payload):
+    return answer(payload, True)
+
+
+def undo(payload):
+    return answer(payload, False)
+
+
+def expire(_payload=None):
+    with locked():
+        data = read_pending()
+        if data and data['until'] <= time.time() + 2:
+            roll_back(data, 'timeout')
+            return {'status': 'ok', 'undone': data['text']}
+    return {'status': 'ok', 'undone': None}
+
+
+def unban(payload):
+    jail = str(payload.get('jail') or '')
+    try:
+        ip = str(ipaddress.ip_address(str(payload.get('ip') or '')))
+    except ValueError:
+        raise FirewallError('invalid', 'Adres geçersiz') from None
+    if not JAIL_RE.match(jail):
+        raise FirewallError('invalid', 'Liste geçersiz')
+    run(['/usr/bin/fail2ban-client', 'set', jail, 'unbanip', ip], check=True)
+    return {'status': 'ok'}
+
+
+# -- blocked addresses ------------------------------------------------------
+
+def own_networks():
+    out = run(['/usr/sbin/ip', '-j', 'address']).stdout
+    return [ipaddress.ip_network(info['local']) for link in json.loads(out or b'[]')
+            for info in link.get('addr_info', []) if info.get('local')]
+
+
+def cloudflare():
+    lines = (line.split('#', 1)[0].strip() for line in read_file(CLOUDFLARE).splitlines())
+    return [net for net in (network(line) for line in lines if line) if net]
+
+
+def usable(addresses, protected):
+    nets = {4: [], 6: []}
+    for item in addresses:
+        net = ipaddress.ip_network(item)
+        if not any(net.version == other.version and net.overlaps(other) for other in protected):
+            nets[net.version].append(net)
+    return {version: list(ipaddress.collapse_addresses(found)) for version, found in nets.items()}
+
+
+def render(addresses, protected):
+    sets = usable(addresses, protected)
+    lines = ['table inet %s {}' % TABLE, 'delete table inet %s' % TABLE]
+    if not any(sets.values()):
+        return '\n'.join(lines) + '\n'
+    lines.append('table inet %s {' % TABLE)
+    for version, name in ((4, 'v4'), (6, 'v6')):
+        elements = ', '.join(str(net) for net in sets[version])
+        lines.append('  set %s { type ipv%d_addr; flags interval;%s }' % (
+            name, version, ' elements = { %s };' % elements if elements else ''))
+    lines += ['  chain in {', '    type filter hook prerouting priority -310; policy accept;', '    iifname "lo" accept']
+    for family, name in (('ip', 'v4'), ('ip6', 'v6')):
+        # A few lines a minute are enough to see who keeps trying.
+        lines.append('    %s saddr @%s limit rate 6/minute burst 10 packets log prefix "%s"' % (family, name, LOG_PREFIX))
+        lines.append('    %s saddr @%s counter drop' % (family, name))
+    return '\n'.join(lines + ['  }', '}']) + '\n'
+
+
+def render_nginx(addresses, protected):
+    sets = usable(addresses, protected)
+    return '\n'.join(['# Managed by cloudpanel-firewall; do not edit.']
+                     + ['deny %s;' % net for net in sets[4] + sets[6]]) + '\n'
+
+
+def panel_vhost():
+    """The one server block that proxies to the panel's API, or ''."""
+    for name in sorted(os.listdir(NGINX_SITES)) if os.path.isdir(NGINX_SITES) else ():
+        text = read_file(os.path.join(NGINX_SITES, name))
+        if 'proxy_pass http://127.0.0.1:18080;' in text and '# katman-panel-guard' in text:
+            return os.path.join(NGINX_SITES, name)
+    return ''
+
+
+def linked(conf):
+    """nginx.conf with our lists right after the real visitor address is known."""
+    lines = ['include %s;' % path for path in (NGINX_BLOCKS, NGINX_LISTS, NGINX_COUNTRY)]
+    conf = re.sub(r'(?m)^[ \t]*(?:%s)[ \t]*\n' % '|'.join(map(re.escape, lines)), '', conf)
+    return re.sub(r'(?m)^([ \t]*)include /etc/nginx/cloudflare-realip\.conf;[ \t]*$',
+                  lambda hit: '\n'.join([hit[0]] + [hit[1] + line for line in lines]), conf, count=1)
+
+
+def opened(vhost):
+    include = 'include %s;' % NGINX_OPEN
+    return vhost if include in vhost else re.sub(r'(?m)^([ \t]*)server_name [^;]+;[ \t]*$', lambda hit: hit[0] + '\n' + hit[1] + include, vhost, count=1)
+
+
+def nginx_sync(files):
+    """Write the lists and their includes; nginx reloads only when one changed."""
+    empty, panel = '# Managed by cloudpanel-firewall; do not edit.\n', panel_vhost()
+    wanted = {**files, NGINX_CONF: linked(read_file(NGINX_CONF)),
+              NGINX_OPEN: empty + 'include %s;\ninclude %s;\nallow all;\n' % (NGINX_BLOCKS, NGINX_LISTS)}
+    if panel:
+        wanted[panel] = opened(read_file(panel))
+    old = {path: read_file(path) for path in wanted}
+    changed = [path for path in wanted if wanted[path] != old[path]]
+    if not changed:
+        return False
+    for path in changed:
+        write_file(path, wanted[path], 0o644)
+    if run([NGINX, '-t', '-q']).returncode:
+        for path in changed:
+            write_file(path, old[path] or empty, 0o644)
+        raise FirewallError('failed', 'Engel listesi nginx ayarına yazılamadı')
+    run([SYSTEMCTL, 'reload', 'nginx'], check=True)
+    return True
+
+
+def block_sync(_payload=None):
+    expire()
+    settings = list_settings()
+    refresh(wanted_lists(settings))             # downloads: not while holding the lock
+    with locked():
+        psql('DELETE FROM ip_blocks WHERE expires_at <= now();')
+        rows = json.loads(psql("SELECT coalesce(json_agg(address::text ORDER BY address),'[]') FROM ip_blocks;") or '[]')
+        # Container interfaces come and go; their addresses are inside PROTECTED.
+        protected = PROTECTED + [net for net in own_networks() if not any(net.version == other.version and net.overlaps(other) for other in PROTECTED)] + cloudflare()
+        run(['/usr/sbin/nft', '-f', '-'], render(rows, protected).encode(), check=True)
+        files = {NGINX_BLOCKS: render_nginx(rows, protected)}
+        files.update(lists_sync(settings, protected))
+        nginx_sync(files)
+    db_remote()
+    return {'status': 'ok', 'blocked': len(rows)}
+
+
+# -- remote database access -------------------------------------------------
+
+def render_db(networks):
+    """Listed visitors of port 3306 are handed to MariaDB's inner address."""
+    lines = ['table inet %s {}' % DB_TABLE, 'delete table inet %s' % DB_TABLE]
+    if networks:
+        lines += ['table inet %s {' % DB_TABLE, '  chain in {',
+                  '    type nat hook prerouting priority dstnat; policy accept;',
+                  '    iifname != "lo" ip saddr { %s } tcp dport 3306 fib daddr type local dnat ip to %s' % (
+                      ', '.join(map(str, networks)), DB_ADDRESS), '  }', '}']
+    return '\n'.join(lines) + '\n'
+
+
+def db_remote(_payload=None):
+    """Port 3306 is open for exactly the networks listed in the panel."""
+    with locked():
+        rows = json.loads(psql("SELECT coalesce(json_agg(DISTINCT h.network::text),'[]') FROM database_remote_hosts h"
+                               " JOIN site_databases d ON d.id=h.database_id WHERE d.remote_enabled AND d.status IN ('ready','rotating');") or '[]')
+        networks = list(ipaddress.collapse_addresses(ipaddress.IPv4Network(row) for row in rows))
+        old = {network(rule['source'] or '0.0.0.0/0'): rule for rule in rules_now() if rule['note'] == DB_NOTE}
+        ufw_do([[UFW, 'delete'] + rule['args'] for net, rule in old.items() if net not in networks])
+        ufw_do([[UFW, 'allow', 'from', str(net), 'to', DB_ADDRESS, 'port', '3306', 'proto', 'tcp', 'comment', DB_NOTE]
+                for net in networks if net not in old])
+        run(['/usr/sbin/nft', '-f', '-'], render_db(networks).encode(), check=True)
+    return {'status': 'ok', 'networks': len(networks)}
+
+
+# -- countries and ready lists ----------------------------------------------
+
+def list_settings():
+    row = json.loads(psql('SELECT to_jsonb(s) FROM firewall_settings s;') or '{}')
+    try:
+        countries = firewall_rules.clean_countries(row.get('countries'))
+    except ValueError:
+        countries = firewall_rules.clean_countries({})
+    safe = json.loads(psql(
+        "SELECT coalesce(json_agg(a ORDER BY a),'[]') FROM (SELECT address::text a FROM firewall_allow UNION SELECT DISTINCT ip FROM auth_events"
+        " WHERE type IN ('ssh_login','login_success','2fa_verify_success') AND created_at > now()-interval '14 days' AND ip IS NOT NULL) x;") or '[]')
+    return {'lists': [key for key in firewall_rules.LISTS if key in (row.get('lists') or ())], 'countries': countries,
+            'safe': [str(net) for net in map(network, safe) if net]}
+
+
+def wanted_lists(settings):
+    """{file name: addresses to download}."""
+    keys = {key: SOURCES[key] for key in settings['lists']}
+    if settings['countries']['mode'] != 'off':
+        keys.update({'country-' + code.lower(): tuple(url % code.lower() for url in COUNTRY_SOURCES) for code in settings['countries']['list']})
+    if keys:
+        keys['crawlers'] = SOURCES['crawlers']
+    return keys
+
+
+def parse_list(text, widest):
+    """Networks of a downloaded list; nothing private and nothing absurdly wide."""
+    if text.lstrip().startswith('{'):
+        words = re.findall(r'"(?:cidr|ipv[46]Prefix)"\s*:\s*"([^"]+)"', text)
+    else:
+        words = [line.split()[0] for line in re.sub(r'[#;].*', '', text).splitlines() if line.strip()]
+    nets = {4: [], 6: []}
+    for net in filter(None, map(network, words)):
+        if net.prefixlen >= widest[net.version] and not any(net.version == other.version and net.overlaps(other) for other in PROTECTED):
+            nets[net.version].append(net)
+    return [str(net) for version in (4, 6) for net in ipaddress.collapse_addresses(nets[version])]
+
+
+def fetch(url):
+    """Text, or None when there is no such file."""
+    request = urllib.request.Request(url, headers={'User-Agent': 'curl/8.5.0', 'Accept': '*/*'})
+    try:
+        with urllib.request.urlopen(request, timeout=20) as answer:  # noqa: S310 - fixed https addresses
+            if not answer.geturl().startswith('https://'):
+                raise OSError('not https')
+            data = answer.read(LIST_BYTES + 1)
+    except urllib.error.HTTPError as error:
+        if error.code == 404:
+            return None
+        raise
+    if len(data) > LIST_BYTES:
+        raise OSError('too large')
+    return data.decode('utf-8', 'replace')
+
+
+def download(key, urls):
+    texts = [fetch(url) for url in urls]
+    country = key.startswith('country-')
+    if texts[0] is None or (None in texts and not country):
+        raise OSError('missing')
+    nets = parse_list('\n'.join(text for text in texts if text) if country else '\n'.join(texts), {4: 4 if country else 8, 6: 16})
+    if not nets:
+        raise OSError('empty')
+    write_file(os.path.join(LISTS_DIR, key), '\n'.join(nets) + '\n', 0o600)
+    return len(nets)
+
+
+def read_state():
+    try:
+        return json.loads(read_file(LISTS_STATE) or '{}')
+    except ValueError:
+        return {}
+
+
+def refresh(wanted, download=download):
+    """Download what is missing or a day old. A failure keeps the old copy."""
+    os.makedirs(LISTS_DIR, mode=0o700, exist_ok=True)
+    now, state = int(time.time()), {key: item for key, item in read_state().items() if key in wanted}
+    for name in os.listdir(LISTS_DIR):
+        if name not in wanted:
+            os.unlink(os.path.join(LISTS_DIR, name))
+
+    def due(key):
+        item = state.get(key, {})
+        have = os.path.exists(os.path.join(LISTS_DIR, key))
+        return (not have or now - item.get('at', 0) > LIST_AGE) and not (item.get('error') and now - item.get('tried', 0) < LIST_RETRY)
+
+    def one(key):
+        try:
+            return key, {'count': download(key, wanted[key]), 'at': now, 'tried': now, 'error': ''}
+        except Exception as error:  # noqa: BLE001 - the other lists go on
+            old = state.get(key, {})
+            return key, {'count': old.get('count', 0), 'at': old.get('at', 0), 'tried': now, 'error': type(error).__name__}
+
+    keys = [key for key in wanted if due(key)]
+    if keys:
+        with ThreadPoolExecutor(6) as pool:
+            state.update(pool.map(one, keys))
+    write_file(LISTS_STATE, json.dumps(state), 0o600)
+    return state
+
+
+def read_nets(keys):
+    return [net for key in keys for net in map(network, read_file(os.path.join(LISTS_DIR, key)).split()) if net]
+
+
+def by_version(nets):
+    return {version: [str(net) for net in ipaddress.collapse_addresses(net for net in nets if net.version == version)] for version in (4, 6)}
+
+
+def render_lists(safe, listed, country, rule):
+    """nftables text of the ready lists and of the country rule for the other ports."""
+    lines = ['table inet %s {}' % LIST_TABLE, 'delete table inet %s' % LIST_TABLE]
+    ports = rule['ports'] and any(country.values())
+    if not any(listed.values()) and not ports:
+        return '\n'.join(lines) + '\n'
+    lines.append('table inet %s {' % LIST_TABLE)
+    for name, nets in (('safe', safe), ('listed', listed), ('country', country if ports else {4: [], 6: []})):
+        for version in (4, 6):
+            lines.append('  set %s%d { type ipv%d_addr; flags interval;%s }' % (
+                name, version, version, ' elements = { %s };' % ', '.join(nets[version]) if nets[version] else ''))
+    # After connection tracking: answers to what the server itself opened pass.
+    lines += ['  chain in {', '    type filter hook prerouting priority -140; policy accept;', '    iifname "lo" accept', '    ct state != new accept',
+              '    ip saddr @safe4 accept', '    ip6 saddr @safe6 accept', '    meta l4proto != { tcp, udp } accept',
+              '    tcp dport { 25, 53 } accept', '    udp dport { 53, 68, 546 } accept']
+
+    def drop(test):
+        return ['    %s limit rate 6/minute burst 10 packets log prefix "%s"' % (test, LIST_PREFIX), '    %s counter drop' % test]
+
+    lines += drop('ip saddr @listed4') + drop('ip6 saddr @listed6')
+    if ports:
+        lines += ['    tcp dport { 80, 443 } accept', '    udp dport 443 accept']
+        sign = '!= ' if rule['mode'] == 'allow' else ''
+        lines += drop('ip saddr %s@country4' % sign) + drop('ip6 saddr %s@country6' % sign)
+    return '\n'.join(lines + ['  }', '}']) + '\n'
+
+
+def render_nginx_lists(safe, listed, country, rule):
+    """(lists, country) for the visitors nginx sees, Cloudflare's included."""
+    head, web = '# Managed by cloudpanel-firewall; do not edit.\n', rule['web'] and any(country.values())
+    word = lambda verb, nets: ''.join('%s %s;\n' % (verb, net) for version in (4, 6) for net in nets[version])  # noqa: E731
+    lists = word('allow', safe) + word('deny', listed) if web or any(listed.values()) else ''
+    rules = '' if not web else word('allow', country) + 'deny all;\n' if rule['mode'] == 'allow' else word('deny', country)
+    return head + lists, head + rules
+
+
+def lists_sync(settings, protected):
+    """Load the table when something changed; the texts nginx needs."""
+    keys, rule = wanted_lists(settings), settings['countries']
+    stamp = {key: os.path.getmtime(os.path.join(LISTS_DIR, key)) for key in keys if os.path.exists(os.path.join(LISTS_DIR, key))}
+    signature = hashlib.sha256(json.dumps([3, settings, stamp, sorted(map(str, protected))], sort_keys=True).encode()).hexdigest()
+    loaded = run(['/usr/sbin/nft', '-t', 'list', 'table', 'inet', LIST_TABLE]).returncode == 0
+    texts, mark = {path: read_file(path) for path in (NGINX_LISTS, NGINX_COUNTRY)}, STATE_DIR + '/lists.sum'
+    done = read_file(mark).split()
+    if done[:1] == [signature] and all(texts.values()) and loaded == (done[1:] == ['loaded']):
+        return texts
+    safe = by_version(protected + [net for net in map(network, settings['safe']) if net] + read_nets(['crawlers'] if 'crawlers' in keys else []))
+    listed = by_version(read_nets(settings['lists']))
+    chosen = [key for key in keys if key.startswith('country-')]
+    # "Only these countries" with one list missing would turn its people away.
+    whole = rule['mode'] != 'allow' or all(key in stamp for key in chosen)
+    country = by_version(read_nets(chosen) if whole else [])
+    text = render_lists(safe, listed, country, rule)
+    run(['/usr/sbin/nft', '-f', '-'], text.encode(), check=True)
+    write_file(mark, signature + (' loaded' if 'chain in' in text else ' empty'), 0o600)
+    lists, rules = render_nginx_lists(safe, listed, country, rule)
+    return {NGINX_LISTS: lists, NGINX_COUNTRY: rules}
+
+
+def logstats():
+    """The statistics job as a module: country lookup and safe log opening."""
+    loader = importlib.machinery.SourceFileLoader('logstats_job', LOGSTATS)
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+def countries(payload):
+    where = logstats().countries()
+    return {'status': 'ok', 'countries': {ip: where(ip) for ip in map(str, (payload.get('ips') or [])[:50])}}
+
+
+# -- log and lookup ---------------------------------------------------------
+
+def parse_drops(text):
+    """Kernel lines of ufw and of our table -> newest first."""
+    out = []
+    for line in text.splitlines():
+        found = re.match(r'\A(\d+)\.\d+ .*?\[(UFW BLOCK|KATMAN BLOCK|KATMAN LIST BLOCK)\] (.*)', line)
+        if not found:
+            continue
+        words = found[3].split()
+        data = dict(word.split('=', 1) for word in words if '=' in word)
+        proto = data.get('PROTO', '').lower()
+        if proto not in ('tcp', 'udp', 'icmp', 'icmpv6'):
+            continue
+        # Without SYN it is the tail of a connection that had already ended.
+        if proto == 'tcp' and 'SYN' not in words:
+            continue
+        kind = {'KATMAN BLOCK': 'blocked', 'KATMAN LIST BLOCK': 'listed'}.get(found[2]) or ( 'out' if not data.get('IN') else 'closed')
+        peer = data.get('DST' if kind == 'out' else 'SRC', '')
+        try:
+            address = ipaddress.ip_address(peer)
+        except ValueError:
+            continue
+        if kind == 'closed' and any(address in net for net in PROTECTED):
+            kind = 'inner'
+        port = data.get('DPT', '')
+        out.append({'at': int(found[1]), 'ip': str(address), 'proto': proto, 'port': int(port) if port.isdigit() else None, 'kind': kind})
+    return sorted(out, key=lambda row: -row['at'])
+
+
+def drops():
+    return parse_drops(text_of(['/usr/bin/journalctl', '_TRANSPORT=kernel', '--since', '-24 hours', '-o', 'short-unix', '-g',
+                                r'(UFW|KATMAN)( LIST)? BLOCK\]', '-n', '8000', '--no-pager']))
+
+
+def parse_bans(text, now):
+    out = []
+    for line in text.splitlines():
+        found = re.match(r'\A(\S+ \S+?),\d+ .*NOTICE\s+\[([a-z0-9-]+)\] Ban (\S+)', line)
+        if found:
+            try:
+                at = int(datetime.strptime(found[1], '%Y-%m-%d %H:%M:%S').timestamp())
+            except ValueError:
+                continue
+            if at > now - 86400:
+                out.append({'at': at, 'jail': found[2], 'ip': found[3]})
+    return out[::-1]
+
+
+def tail(path, size):
+    try:
+        with open(path, 'rb') as handle:
+            handle.seek(max(0, os.fstat(handle.fileno()).st_size - size))
+            return handle.read(size).decode('utf-8', 'replace')
+    except OSError:
+        return ''
+
+
+def log(_payload=None):
+    rows = drops()
+    outside = [row for row in rows if row['kind'] in ('closed', 'blocked', 'listed')]
+    ports = Counter((row['port'], row['proto']) for row in outside if row['port'])
+    addresses = Counter(row['ip'] for row in outside)
+    tried = {}
+    for row in outside:
+        tried.setdefault(row['ip'], set()).add(row['port'])
+    now, where, hours, places = int(time.time()), logstats().countries(), [0] * 24, {}
+    for row in outside:
+        hours[23 - min(23, max(0, (now - row['at']) // 3600))] += 1
+    for ip, count in addresses.items():
+        place = places.setdefault(where(ip), [0, 0])
+        place[0] += 1
+        place[1] += count
+    return {'status': 'ok', 'total': len(outside), 'addresses': len(addresses),
+            'ports': [{'port': port, 'proto': proto, 'label': PORTS.get(port, ''), 'count': count}
+                      for (port, proto), count in ports.most_common(8)],
+            'hours': hours, 'now': now,
+            'countries': [{'code': code, 'addresses': n, 'count': count} for code, (n, count) in sorted(places.items(), key=lambda item: -item[1][1])],
+            'top': [{'ip': ip, 'count': count, 'ports': len(tried[ip]), 'country': where(ip)} for ip, count in addresses.most_common(8)],
+            'recent': rows[:200], 'bans': parse_bans(tail(F2B_LOG, 2 << 20), time.time())[:50]}
+
+
+def parse_waf(text, ip, limit=8):
+    """Refused requests of one address in ModSecurity's audit log, newest first."""
+    out = []
+    for block in reversed(re.split(r'(?m)^---\w+---A--$', text)):
+        head = re.match(r'\s*\[([^\]]+)\] \S+ (\S+) ', block)
+        if not head or head[2] != ip or 'Access denied with code' not in block:
+            continue
+        request = re.search(r'(?m)^---\w+---B--\n(\S+) (\S+)', block)
+        host = re.search(r'(?mi)^host: (\S+)', block)
+        found = [(number, message) for number, message in re.findall(r'\[id "(\d+)"\].*?\[msg "([^"]*)"\]', block)
+                 if not number.startswith(('949', '959', '980'))]
+        try:
+            at = int(datetime.strptime(head[1], '%d/%b/%Y:%H:%M:%S %z').timestamp())
+        except ValueError:
+            at = None
+        out.append({'at': at, 'host': host[1][:253] if host else '',
+                    'path': request[2].split('?', 1)[0][:200] if request else '',
+                    'rule': found[0][0] if found else '', 'message': found[0][1][:200] if found else ''})
+        if len(out) >= limit:
+            break
+    return out
+
+
+def site_requests(job, ip, limit=15):
+    """What the address did on the sites, from the end of today's access logs."""
+    out, total, prefix = [], 0, (ip + ' ').encode()
+    for site in json.loads(psql("SELECT coalesce(json_agg(json_build_object('hostname',hostname,'site_id',site_id)),'[]') FROM logstats_domains;") or '[]'):
+        opened_log = job.open_access_log(site['hostname'], site['site_id'])
+        if not opened_log:
+            continue
+        fd, info = opened_log
+        try:
+            data = os.pread(fd, 4 << 20, max(0, info.st_size - (4 << 20)))
+        finally:
+            os.close(fd)
+        lines = [line for line in data.split(b'\n') if line.startswith(prefix)]
+        total += len(lines)
+        for line in lines[-limit:]:
+            entry = job.parse_line(line.decode('utf-8', 'replace'))
+            if entry:
+                out.append({'at': int(entry['stamp'].timestamp()), 'site': site['hostname'], 'method': entry['method'][:10],
+                            'path': entry['url'][:200], 'status': entry['status'], 'ua': entry['ua'][:160]})
+    return sorted(out, key=lambda row: -row['at'])[:limit], total
+
+
+def lookup(payload):
+    try:
+        ip = ipaddress.ip_address(str(payload.get('ip') or '').strip())
+    except ValueError:
+        raise FirewallError('invalid', 'Adres geçersiz') from None
+    guarded, rules = ssh_ports() | PANEL_PORTS, rules_now()
+    hits = [rule for rule in rules if rule['direction'] == 'in' and rule['source'] and not rule['note'].startswith('by Fail2Ban')
+            and (network(rule['source']) or [None]) and ip in (network(rule['source']) or ())]
+    tried = Counter((row['port'], row['proto'], row['kind']) for row in drops() if row['ip'] == str(ip))
+    job = logstats()
+    requests, total = site_requests(job, str(ip))
+    lists = [key for key in sorted(os.listdir(LISTS_DIR) if os.path.isdir(LISTS_DIR) else ()) if any(ip in net for net in read_nets([key]))]
+    return {'status': 'ok', 'ip': str(ip), 'country': job.countries()(str(ip)), 'lists': lists, 'requests': requests, 'request_count': total,
+            'cloudflare': any(ip in net for net in cloudflare()),
+            'inner': any(ip in net for net in PROTECTED + own_networks()),
+            'jails': [item['jail'] for item in banned() if item['ip'] == str(ip)],
+            'rules': describe(hits, {}, guarded)[0],
+            'tried': [{'port': port, 'proto': proto, 'kind': kind, 'label': PORTS.get(port, ''), 'count': count}
+                      for (port, proto, kind), count in tried.most_common(40)],
+            'waf': parse_waf(tail(AUDIT_LOG, 8 << 20), str(ip))}
+
+
+def outbound_apply(_payload=None):
+    """Load the closed destinations now; cloudpanel-outbound does it every minute."""
+    run(['/usr/local/sbin/cloudpanel-outbound', 'apply'], check=True, timeout=100)
+    return {'status': 'ok'}
+
+
+PLAIN = {'db-remote': db_remote, 'outbound-apply': outbound_apply, 'status': status, 'log': log, 'block-sync': block_sync, 'expire': expire}
+STDIN = {'lookup': lookup, 'countries': countries, 'rule-add': rule_add, 'rule-edit': rule_edit, 'rule-delete': rule_delete, 'confirm': confirm,
+         'undo': undo, 'unban': unban}
+
+
+def main(argv):
+    if len(argv) != 1 or argv[0] not in {**PLAIN, **STDIN}:
+        print(__doc__.strip())
+        return 2
+    try:
+        if os.geteuid() != 0:
+            raise FirewallError('not_root', 'must run as root')
+        if argv[0] in PLAIN:
+            result = PLAIN[argv[0]]()
+        else:
+            payload = json.loads(sys.stdin.buffer.read(4096) or b'{}')
+            result = STDIN[argv[0]](payload if isinstance(payload, dict) else {})
+    except FirewallError as error:
+        result = {'status': 'error', 'code': error.code, 'message': error.message}
+    except Exception as error:  # noqa: BLE001 - always one JSON line
+        result = {'status': 'error', 'code': 'internal', 'message': type(error).__name__}
+    print(json.dumps(result, sort_keys=True))
+    return 0 if result.get('status') == 'ok' else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

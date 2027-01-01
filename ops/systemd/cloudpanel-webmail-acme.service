@@ -1,0 +1,13 @@
+[Unit]
+Description=Renew Let's Encrypt certificates for webmail.<domain> vhosts (acme.sh HTTP-01)
+After=network-online.target nginx.service
+Wants=network-online.target
+ConditionPathExists=/var/lib/cloudpanel-mail/webmail-acme/config
+
+[Service]
+Type=oneshot
+ExecStart=/var/lib/cloudpanel-mail/acme/acme.sh --cron --home /var/lib/cloudpanel-mail/acme --config-home /var/lib/cloudpanel-mail/webmail-acme/config --cert-home /var/lib/cloudpanel-mail/webmail-acme/certs
+Nice=10
+MemoryMax=128M
+TimeoutStartSec=900
+UMask=0077

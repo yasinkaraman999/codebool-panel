@@ -1,0 +1,694 @@
+#!/usr/bin/python3 -I
+"""Change the type of an existing site: PHP, Node.js, Python, .NET (docs/site-type-plan.md).
+
+    cloudpanel-site-type switch <site id>    carry out the request the API wrote
+    cloudpanel-site-type docker <site id>    Docker was put on the address or taken off it
+    cloudpanel-site-type recover             take back a change a crash left half done
+
+The request is a ``running`` row of ``site_type_switches``. The site keeps its
+id, Linux user, folder, certificate, aliases, mail and databases; its FILES ARE
+NEVER TOUCHED (user decision 2026-12-25). What changes: the body of its nginx
+server, CloudPanel's own record of it (CloudPanel writes the vhost again when a
+certificate is renewed), PHP-FPM pool or PM2 unit, and the host part of its
+database accounts.
+
+Everything needed to go back is written to STATE before the first change. An
+error takes the site back; a crash is taken back by ``recover``, which runs
+before every ``cloudpanel-node sync``. The work itself runs in its own systemd
+unit, so a restart of the panel does not cut it in half.
+"""
+import datetime
+import fcntl
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+from pathlib import Path
+from uuid import UUID
+
+HERE = Path(__file__).resolve().parent
+
+
+def sibling(name):
+    loader = importlib.machinery.SourceFileLoader(name.replace('-', '_'), str(HERE / name))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    sys.dont_write_bytecode = True
+    loader.exec_module(module)
+    return module
+
+
+node = sibling('cloudpanel-node')
+web = sibling('cloudpanel-web-rules')
+TaskError, run, psql, write = node.TaskError, node.run, node.psql, node.write
+SYSTEMCTL = node.SYSTEMCTL
+
+SELF = '/usr/local/sbin/cloudpanel-site-type'
+SBIN = '/usr/local/sbin/'
+STATE = Path('/var/lib/katman-site-type')
+LOCK = '/run/lock/katman-site-type.lock'
+PROVISION = Path('/var/lib/cloudpanel-site-journals')
+PHP_ETC = Path('/etc/php')
+APPS = node.APPS
+KINDS = ('php', *APPS)
+RUNTIME = {'php': 'php-fpm', **{kind: kind for kind in APPS}}                   # sites.runtime
+CP_COLUMNS = ('type', 'application', 'reverse_proxy_url', 'php_settings_id', 'varnish_cache', 'vhost_template')
+PHP_VERSION_RE = re.compile(r'\A[78]\.[0-9]\Z')
+
+# -- nginx ------------------------------------------------------------------
+# The two bodies are CloudPanel's own: `Generic` (PHP) and the reverse proxy.
+# Everything above them (listen, certificate, names, HSTS, logs, the redirect
+# to HTTPS and its ACME exception) belongs to the site and stays as it is.
+TAILS = {
+    'php': '''  location ~ /.well-known {
+    auth_basic off;
+    allow all;
+  }
+
+  {{settings}}
+
+  location / {
+    {{varnish_proxy_pass}}
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_hide_header X-Varnish;
+    proxy_redirect off;
+    proxy_max_temp_file_size 0;
+    proxy_connect_timeout      720;
+    proxy_send_timeout         720;
+    proxy_read_timeout         720;
+    proxy_buffer_size          128k;
+    proxy_buffers              4 256k;
+    proxy_busy_buffers_size    256k;
+    proxy_temp_file_write_size 256k;
+  }
+
+  location ~* ^.+\\.(css|js|jpg|jpeg|gif|png|ico|gz|svg|svgz|ttf|otf|woff|woff2|eot|mp4|ogg|ogv|webm|webp|avif|zip|swf|map|mjs)$ {
+    add_header Access-Control-Allow-Origin "*";
+    add_header alt-svc 'h3=":443"; ma=86400';
+    expires max;
+    access_log off;
+  }
+
+  location ~ /\\.(ht|svn|git) {
+    deny all;
+  }
+
+  if (-f $request_filename) {
+    break;
+  }
+''',
+    'node': '''  location @reverse_proxy {
+    proxy_pass {{reverse_proxy_url}};
+    proxy_http_version 1.1;
+    proxy_set_header X-Forwarded-Host $host;
+    proxy_set_header X-Forwarded-Server $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header Host $host;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "Upgrade";
+    proxy_ssl_server_name on;
+    proxy_ssl_name $host;
+    proxy_pass_request_headers on;
+    proxy_max_temp_file_size 0;
+    proxy_connect_timeout 900;
+    proxy_send_timeout 900;
+    proxy_read_timeout 900;
+    proxy_buffer_size 128k;
+    proxy_buffers 4 256k;
+    proxy_busy_buffers_size 256k;
+    proxy_temp_file_write_size 256k;
+  }
+
+  {{settings}}
+
+  include /etc/nginx/global_settings;
+
+  add_header Cache-Control no-transform;
+
+  index index.html;
+
+  location ^~ /.well-known {
+    auth_basic off;
+    allow all;
+    try_files $uri @reverse_proxy;
+  }
+
+  location / {
+    try_files $uri @reverse_proxy;
+  }
+'''}
+BACKEND = '''server {
+  listen 8080;
+  listen [::]:8080;
+  {{names}}
+  {{root}}
+
+  include /etc/nginx/global_settings;
+
+  try_files $uri $uri/ /index.php?$args;
+  index index.php index.html;
+
+  location ~ \\.php$ {
+    include fastcgi_params;
+    fastcgi_intercept_errors on;
+    fastcgi_index index.php;
+    fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+    try_files $uri =404;
+    fastcgi_read_timeout 3600;
+    fastcgi_send_timeout 3600;
+    fastcgi_param HTTPS "on";
+    fastcgi_param SERVER_PORT 443;
+    fastcgi_pass 127.0.0.1:{{php_fpm_port}};
+    fastcgi_param PHP_VALUE "{{php_settings}}";
+  }
+
+  if (-f $request_filename) {
+    break;
+  }
+}
+'''
+TAIL_RE = re.compile(r'(?m)^[ \t]*location (?:~ /\\?\.well-known|@reverse_proxy) \{')
+GUARD_RE = re.compile(r'(?m)^[ \t]*# katman-php-guard begin[^\n]*\n(?:.*\n)*?[ \t]*# katman-php-guard end[ \t]*\n?')
+WAF_RE = re.compile(r'(?ms)^[ \t]*# BEGIN CLOUDPANEL WAF \(managed[^\n]*\n.*?^[ \t]*# END CLOUDPANEL WAF[ \t]*\n')
+NAMES_RE = re.compile(r'(?m)^[ \t]*(server_name[ \t]+[^;]+;)')
+BACK_LISTEN_RE = re.compile(r'(?m)^\s*listen\s+(?:127\.0\.0\.1:)?8080\s*;')
+
+
+def convert(text, host, kind):
+    """The site's vhost (or CloudPanel's template of it) with the body of
+    another type. Placeholders stay for the caller."""
+    text = web.strip_managed(text)
+    for pattern in (GUARD_RE, node.DOWN_RE, node.SLEEP_RE, node.py.STATIC_RE):
+        text = pattern.sub('', text)
+    for start, end in reversed(web.server_spans(text)):     # the PHP server behind the front one
+        names = ' '.join(re.findall(r'(?m)^\s*server_name\s+([^;]+);', text[start:end])).split()
+        if host in names and BACK_LISTEN_RE.search(text[start:end]):
+            opening = text.rindex('server', 0, start)
+            text = text[:opening].rstrip() + '\n' + text[end + 1:].lstrip('\n')
+    front = web.front_spans(text, host)
+    if len(front) != 1:
+        raise TaskError('vhost', 'Sitenin nginx ayarı beklenen yapıda değil; tür değiştirilemiyor')
+    start, end = front[0]
+    body = text[start:end]
+    tail, names = TAIL_RE.search(body), NAMES_RE.search(body)
+    if not tail or not names:
+        raise TaskError('vhost', 'Sitenin nginx ayarı elle değiştirilmiş; tür değiştirilemiyor')
+    firewall = WAF_RE.search(body)
+    body = body[:tail.start()].rstrip() + '\n\n' + TAILS['php' if kind == 'php' else 'node'] + (firewall[0] if firewall else '')
+    after = text[end + 1:].strip('\n')
+    text = text[:start] + body + '}\n' + (('\n' + after + '\n') if after else '')
+    if kind == 'php':
+        text += '\n' + BACKEND.replace('{{names}}', names[1])
+    return text
+
+
+def live_vhost(text, site, kind, port):
+    """The file nginx reads. The guard, WAF and web rules of the new type are
+    written by their own helpers afterwards."""
+    folder = '/home/%s/htdocs/%s' % (site['user'], site['domain'])
+    text = convert(text, site['domain'], kind)
+    text = web.ROOT_LINE.sub(lambda match: match[1] + folder + ';', text)
+    text = re.sub(r'(?m)^[ \t]*\{\{settings\}\}\n\n?', '', text)
+    if kind != 'php':
+        return node.render_web(text, 'http://127.0.0.1:%d' % port)
+    text = re.sub(r'(?m)^.*\{\{php_settings\}\}.*\n', '', text)
+    for key, value in (('{{varnish_proxy_pass}}', 'proxy_pass http://127.0.0.1:8080;'), ('{{root}}', 'root %s;' % folder),
+                       ('{{php_fpm_port}}', str(port)), ('listen 8080;', 'listen 127.0.0.1:8080;'), ('listen [::]:8080;', 'listen [::1]:8080;')):
+        text = text.replace(key, value)
+    if '{{' in text:
+        raise TaskError('vhost', 'Sitenin nginx ayarı doldurulamadı')
+    return text
+
+
+def template(text, host, kind):
+    text = convert(text, host, kind)
+    return node.render_web(text, '{{reverse_proxy_url}}') if kind != 'php' else text
+
+
+def put_vhost(domain, text):
+    """Written, checked and loaded; the old file is back when nginx refuses it."""
+    path = node.VHOSTS / (domain + '.conf')
+    old, mode = path.read_text(), path.stat().st_mode & 0o777
+    if text == old:
+        return
+    write(path, text.encode())
+    os.chmod(path, mode)
+    if run(['/usr/sbin/nginx', '-t'], check=False).returncode:
+        write(path, old.encode())
+        os.chmod(path, mode)
+        raise TaskError('vhost', 'nginx yeni ayarı kabul etmedi; eski ayar duruyor')
+    run([SYSTEMCTL, 'reload', 'nginx'])
+
+
+# -- CloudPanel's record ----------------------------------------------------
+
+def cloudpanel(site):
+    with sqlite3.connect(node.CPDB, timeout=15) as db:
+        db.row_factory = sqlite3.Row
+        row = db.execute('SELECT * FROM site WHERE domain_name=? AND user=?', (site['domain'], site['user'])).fetchone()
+        if not row or row['type'] not in ('php', 'reverse-proxy'):
+            raise TaskError('vhost', 'Site CloudPanel kayıtlarında yok')
+        if row['basic_auth_id'] or row['allow_traffic_from_cloudflare_only'] or row['page_speed_enabled']:
+            raise TaskError('vhost', 'Bu sitede doğrudan CloudPanel\'den açılmış bir ayar var (parola, yalnız Cloudflare ya da '
+                                     'PageSpeed); önce orada kapatın')
+        php = db.execute('SELECT * FROM php_settings WHERE site_id=?', (row['id'],)).fetchone()
+        return {'id': row['id'], 'site': {key: row[key] for key in CP_COLUMNS}, 'php': dict(php) if php else None}
+
+
+def put_cloudpanel(record_id, values, php):
+    """values: CP_COLUMNS of the site; php: its php_settings row or None."""
+    with sqlite3.connect(node.CPDB, timeout=15) as db:
+        db.execute('DELETE FROM php_settings WHERE site_id=?', (record_id,))
+        if php:
+            columns = [key for key in php if key != 'id' or php['id']]
+            made = db.execute('INSERT INTO php_settings(%s) VALUES(%s)' % (','.join(columns), ','.join('?' * len(columns))),
+                              [php[key] for key in columns]).lastrowid
+            values = dict(values, php_settings_id=made)
+        done = db.execute('UPDATE site SET %s WHERE id=?' % ','.join(key + '=?' for key in CP_COLUMNS),
+                          [values[key] for key in CP_COLUMNS] + [record_id])
+        if done.rowcount != 1:
+            raise TaskError('vhost', 'Site CloudPanel kayıtlarında yok')
+
+
+# -- PHP-FPM pool -----------------------------------------------------------
+
+def pools(domain):
+    return {str(path): path.read_text() for path in sorted(PHP_ETC.glob('*/fpm/pool.d/%s.conf' % domain))
+            if path.is_file() and not path.is_symlink()}
+
+
+def pool_port(version):
+    """The next free port of this PHP version, as CloudPanel would pick it."""
+    listen = re.compile(r'(?m)^\s*listen\s*=\s*127\.0\.0\.1:(\d+)')
+    used = {number for number, _, _ in node.listeners()}
+    for path in PHP_ETC.glob('*/fpm/pool.d/*.conf'):
+        used.update(int(port) for port in listen.findall(path.read_text()))
+    with sqlite3.connect(node.CPDB, timeout=15) as db:
+        used.update(row[0] for row in db.execute('SELECT pool_port FROM php_settings'))
+    base = listen.search((PHP_ETC / version / 'fpm/pool.d/default.conf').read_text())
+    if base:
+        for port in range(int(base[1]) + 1, int(base[1]) + 1000):
+            if port not in used:
+                return port
+    raise TaskError('no_port', 'PHP %s için boş port bulunamadı' % version)
+
+
+# -- registry ---------------------------------------------------------------
+
+def lit(value):
+    return 'NULL' if value is None else "'" + str(value).replace("'", "''") + "'"
+
+
+def request(site_id):
+    """The running request with the facts about its site, or None."""
+    raw = psql("SELECT json_build_object('id',w.id,'site',s.id,'domain',s.domain,'from',w.from_kind,'to',w.to_kind,"
+               "'version',w.version,'kind',s.kind,'state',s.state,'active',(%s),"
+               "'php',(SELECT p.php_version FROM site_php_settings p WHERE p.site_id=s.id),"
+               "'docker',EXISTS(SELECT 1 FROM docker_apps a JOIN domains d ON d.id=a.domain_id WHERE d.site_id::text=s.id)"
+               ") FROM site_type_switches w JOIN sites s ON s.id=w.site_id LEFT JOIN subscriptions sub ON sub.id=s.subscription_id"
+               " WHERE w.status='running' AND s.id='%s';" % (node.ACTIVE, UUID(site_id)))
+    if not raw:
+        return None
+    row = json.loads(raw)
+    return dict(row, user='ks' + UUID(row['site']).hex[:18], domain=web.valid_host(row['domain']))
+
+
+def kept_now(site):
+    """What the new type cannot use: remembered, then switched off."""
+    return json.loads(psql(
+        "SELECT json_build_object('release',s.active_release,"
+        "'workdir',coalesce(r.workdir,''),'rewrite',coalesce(r.rewrite,''),"
+        "'cron',(SELECT coalesce(json_agg(j.id),'[]') FROM site_cron_jobs j WHERE j.site_id=s.id AND j.enabled),"
+        "'workers',(SELECT coalesce(json_agg(w.id),'[]') FROM site_workers w WHERE w.site_id=s.id AND w.enabled),"
+        "'wordpress',EXISTS(SELECT 1 FROM site_wordpress p WHERE p.site_id=s.id AND p.detected))"
+        " FROM sites s LEFT JOIN domains d ON d.site_id::text=s.id AND d.hostname=s.domain AND d.status<>'deleted'"
+        " LEFT JOIN domain_web_rules r ON r.domain_id=d.id WHERE s.id='%s' LIMIT 1;" % site['site']))
+
+
+def set_rules(site, workdir, rewrite):
+    return ("UPDATE domain_web_rules r SET workdir=%s,rewrite=%s FROM domains d WHERE d.id=r.domain_id"
+            " AND d.site_id::text='%s' AND d.hostname=%s AND d.status<>'deleted';"
+            % (lit(workdir), lit(rewrite), site['site'], lit(site['domain'])))
+
+
+def turn(site, kind):
+    """Registry side of the change, one transaction."""
+    psql("BEGIN; UPDATE sites SET kind='%s',runtime='%s',active_release=NULL WHERE id='%s';" % (kind, RUNTIME[kind], site['site'])
+         + set_rules(site, '', '')
+         + " UPDATE site_cron_jobs SET enabled=false WHERE site_id='%s' AND enabled;" % site['site']
+         + " UPDATE site_workers SET enabled=false WHERE site_id='%s' AND enabled;" % site['site']
+         + " UPDATE site_wordpress SET detected=false WHERE site_id='%s' AND detected; COMMIT;" % site['site'])
+
+
+def turn_back(site, kind, kept):
+    ids = lambda name: ','.join(lit(item) for item in kept[name])  # noqa: E731
+    psql("BEGIN; UPDATE sites SET kind='%s',runtime='%s',active_release=%s WHERE id='%s';"
+         % (kind, RUNTIME[kind], lit(kept['release']), site['site'])
+         + set_rules(site, kept['workdir'], kept['rewrite'])
+         + (" UPDATE site_cron_jobs SET enabled=true WHERE id IN (%s);" % ids('cron') if kept['cron'] else '')
+         + (" UPDATE site_workers SET enabled=true WHERE id IN (%s);" % ids('workers') if kept['workers'] else '')
+         + (" UPDATE site_wordpress SET detected=true WHERE site_id='%s';" % site['site'] if kept['wordpress'] else '')
+         + ' COMMIT;')
+
+
+def bring_back_rules(site):
+    """Working directory and rewrite rules this type had before it was left."""
+    raw = psql("SELECT kept FROM site_type_switches WHERE site_id='%s' AND from_kind='%s' AND status='done' ORDER BY id DESC LIMIT 1;"
+               % (site['site'], site['to']))
+    old = json.loads(raw) if raw else {}
+    workdir, rewrite = old.get('workdir') or '', old.get('rewrite') or ''
+    if workdir:
+        try:
+            os.close(web.open_folder('/home/%s/htdocs/%s' % (site['user'], site['domain']), workdir))
+        except OSError:
+            workdir = ''
+    if workdir or rewrite:
+        psql(set_rules(site, workdir, rewrite))
+
+
+def close_request(site_id, status, kept=None, message=''):
+    psql("BEGIN; UPDATE site_type_switches SET status='%s',finished_at=now(),message=%s%s WHERE site_id='%s' AND status='running';"
+         " UPDATE jobs SET status='%s',updated_at=now(),result=%s WHERE site_id='%s' AND operation='switch-site-type' AND status='running';"
+         " COMMIT;" % (status, lit(message[:600]), ',kept=%s::jsonb' % lit(json.dumps(kept)) if kept else '', UUID(site_id),
+                       'succeeded' if status == 'done' else 'failed', lit(json.dumps({'error': message[:600]} if message else {})),
+                       UUID(site_id)))
+
+
+# -- the change -------------------------------------------------------------
+
+def helper(name, *args, stdin=None):
+    out = run([SBIN + name, *args], stdin=stdin, check=False, timeout=240)
+    if out.returncode:
+        text = (out.stdout or out.stderr).decode('utf-8', 'replace').strip().splitlines()
+        raise TaskError('failed', '%s: %s' % (name, text[-1][:300] if text else out.returncode))
+
+
+def saved_env(site, kind):
+    return STATE / ('%s.%s.env' % (site['site'], kind))
+
+
+def app_row(site, kind):
+    """Settings of the application this site had, or has, as that type."""
+    if kind not in APPS:
+        return None
+    table, version = APPS[kind]
+    raw = psql("SELECT json_build_object('version',%s,'port',port,'enabled',enabled) FROM %s WHERE site_id='%s';" % (version, table, site['site']))
+    return json.loads(raw) if raw else None
+
+
+def snapshot(site):
+    vhost = node.VHOSTS / (site['domain'] + '.conf')
+    provision = PROVISION / (site['site'] + '.json')
+    env = node.ETC / (site['user'] + '.env')
+    return {'site': site, 'kept': kept_now(site), 'app': app_row(site, site['to']), 'cloudpanel': cloudpanel(site),
+            'vhost': vhost.read_text(), 'pools': pools(site['domain']),
+            'provision': provision.read_text() if provision.is_file() else None, 'env': env.read_text() if env.is_file() else None}
+
+
+def leave_php(site):
+    helper('cloudpanel-php-hardening', 'cleanup', site['site'])
+    for path in pools(site['domain']):
+        os.unlink(path)
+
+
+def enter_php(site, record):
+    version = site['php'] or ''
+    if not PHP_VERSION_RE.match(version) or not (PHP_ETC / version / 'fpm/pool.d/default.conf').is_file():
+        raise TaskError('no_version', 'PHP %s sunucuda kurulu değil' % (version or '?'))
+    run([SBIN + 'cloudpanel-php-versions', 'ensure', version], check=False, timeout=120)
+    port = pool_port(version)
+    pool = PHP_ETC / version / 'fpm/pool.d' / (site['domain'] + '.conf')
+    # cloudpanel-php-hardening writes the real pool; it only takes the port from here.
+    node.put(pool, '[{0}]\nlisten = 127.0.0.1:{1}\nuser = {2}\ngroup = {2}\npm = ondemand\npm.max_children = 4\n'.format(
+        site['domain'], port, site['user']), 0o644)
+    now = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
+    put_cloudpanel(record['id'], {
+        'type': 'php', 'application': 'Generic', 'reverse_proxy_url': None, 'php_settings_id': None, 'varnish_cache': 1,
+        'vhost_template': template(record['site']['vhost_template'], site['domain'], 'php')}, {
+        'site_id': record['id'], 'created_at': now, 'updated_at': now, 'php_version': version, 'pool_port': port,
+        'memory_limit': '512M', 'max_execution_time': '60', 'max_input_time': '60', 'max_input_vars': '10000',
+        'post_max_size': '64M', 'upload_max_file_size': '64M',
+        'additional_configuration': 'date.timezone=UTC;\ndisplay_errors=off;'})
+    put_vhost(site['domain'], live_vhost((node.VHOSTS / (site['domain'] + '.conf')).read_text(), site, 'php', port))
+    helper('cloudpanel-php-hardening', 'apply', site['site'])
+
+
+def can_start(app):
+    """Are the files this application starts with still in place?"""
+    if app['runtime'] == 'dotnet':
+        try:
+            node.runnable(app)
+            return True
+        except TaskError:
+            return False
+    info, by_file = node.package(app), app['kind'] == 'file'
+    if by_file and not node.as_site(app, lambda: os.path.isfile('%s%s/%s' % (app['project'], app['folder'], app['value']))):
+        return False
+    return info['installed'] or not info['needs'] if info else by_file
+
+
+def enter_app(site, record):
+    """The application starts by itself only when it ran here before and its
+    project is still in place; a new one waits for the files and packages."""
+    kind = site['to']
+    table, version = APPS[kind]
+    fresh = node.load_row(site['site'])['major'] is None
+    if fresh:
+        node.first_settings(site['site'], kind)
+    if site['version']:
+        psql("UPDATE %s SET %s=%s WHERE site_id='%s';" % (table, version, lit(site['version']), site['site']))
+    app = node.complete(node.load_row(site['site']))
+    node.runtime_bin(app)                                   # raises when that version is not installed
+    if node.port_problem(app['port'], app['site'], app['uid']):
+        app['port'] = node.free_port(app['site'])
+    app['enabled'] = bool(app['enabled'] and not fresh)
+    if app['enabled']:
+        app = node.settle_start(app)
+        app['enabled'] = can_start(app)
+    psql("UPDATE %s SET port=%d,enabled=%s,updated_at=now() WHERE site_id='%s';" % (table, app['port'], app['enabled'], app['site']))
+    if saved_env(site, kind).is_file():
+        node.ETC.mkdir(mode=0o711, exist_ok=True)
+        node.put(node.ETC / (site['user'] + '.env'), saved_env(site, kind).read_text(), 0o600)
+    put_cloudpanel(record['id'], {
+        'type': 'reverse-proxy', 'application': 'ReverseProxy', 'reverse_proxy_url': 'http://127.0.0.1:%d' % app['port'],
+        'php_settings_id': None, 'varnish_cache': 0,
+        'vhost_template': template(record['site']['vhost_template'], site['domain'], kind)}, None)
+    put_vhost(site['domain'], live_vhost((node.VHOSTS / (site['domain'] + '.conf')).read_text(), site, kind, app['port']))
+    ports = json.loads(node.PORTS.read_text()) if node.PORTS.is_file() else {}
+    # Leaving PHP removes the slice both types use, with all that runs in it:
+    # then the application starts after that (start_app).
+    node.apply_site(dict(app, active=True, enabled=app['enabled'] and site['from'] != 'php'))
+    node.publish_ports({**ports, app['user']: app['port']})
+
+
+def start_app(site):
+    node.apply_site(dict(node.complete(node.load_row(site['site'])), active=True))
+
+
+def leave_app(site):
+    env = node.ETC / (site['user'] + '.env')
+    if env.is_file():                                       # comes back with the type
+        node.put(saved_env(site, site['from']), env.read_text(), 0o600)
+    else:
+        saved_env(site, site['from']).unlink(missing_ok=True)
+    node.forget(site['user'])
+    ports = json.loads(node.PORTS.read_text()) if node.PORTS.is_file() else {}
+    ports.pop(site['user'], None)
+    node.publish_ports(ports)
+
+
+def common(site):
+    """What follows the type: WAF block, web rules, database accounts, cron, workers."""
+    helper('cloudpanel-waf-nginx', 'apply', '--domain', site['domain'])
+    helper('cloudpanel-web-rules', 'apply', stdin=json.dumps({'domain': site['domain']}).encode())
+    helper('cloudpanel-db-helper', 'rehost', site['site'])
+    run([SBIN + 'cloudpanel-cron', 'sync'], check=False, timeout=120)
+    run([SYSTEMCTL, 'start', 'cloudpanel-tasks-sync.service'], check=False, timeout=180)
+
+
+def take_back(old):
+    """Every step is tried: a failing one must not keep the next from running."""
+    site, failed = old['site'], []
+
+    def step(name, work):
+        try:
+            work()
+        except Exception as error:  # noqa: BLE001 - reported below
+            failed.append('%s (%s)' % (name, str(error)[:120]))
+
+    def files():
+        for path in pools(site['domain']):
+            if path not in old['pools']:
+                os.unlink(path)
+        for path, text in old['pools'].items():
+            node.put(Path(path), text, 0o644)
+        if old['provision'] is not None:
+            node.put(PROVISION / (site['site'] + '.json'), old['provision'], 0o600)
+        if old['env'] is not None:
+            node.put(node.ETC / (site['user'] + '.env'), old['env'], 0o600)
+        else:                                               # the other application's variables
+            (node.ETC / (site['user'] + '.env')).unlink(missing_ok=True)
+
+    app = old['app']
+    step('kayıt', lambda: turn_back(site, site['from'], old['kept']))
+    if site['to'] in APPS:
+        table, version = APPS[site['to']]
+        step('uygulama ayarı', lambda: psql(
+            "UPDATE %s SET %s=%s,port=%d,enabled=%s WHERE site_id='%s';"
+            % (table, version, lit(app['version']), app['port'], app['enabled'], site['site']) if app
+            else "DELETE FROM %s WHERE site_id='%s';" % (table, site['site'])))
+    step('CloudPanel', lambda: put_cloudpanel(old['cloudpanel']['id'], old['cloudpanel']['site'], old['cloudpanel']['php']))
+    if site['to'] == 'php':
+        step('PHP', lambda: helper('cloudpanel-php-hardening', 'cleanup', site['site']))
+    step('dosyalar', files)
+    step('nginx', lambda: put_vhost(site['domain'], old['vhost']))
+    # Before PHP: clearing the application away stops the slice both types use.
+    step('uygulama', lambda: node.locked(node.sync))
+    if site['from'] == 'php':
+        step('PHP', lambda: helper('cloudpanel-php-hardening', 'apply', site['site']))
+    step('veritabanı', lambda: helper('cloudpanel-db-helper', 'rehost', site['site']))
+    step('görevler', lambda: run([SBIN + 'cloudpanel-cron', 'sync'], check=False, timeout=120))
+    return failed
+
+
+def journal(site_id):
+    return STATE / (str(UUID(site_id)) + '.json')
+
+
+def switch(site_id):
+    site = request(site_id)
+    if not site:
+        raise TaskError('not_available', 'Bekleyen bir tür değişikliği yok')
+    old = None
+    try:
+        if site['kind'] != site['from'] or site['state'] != 'ready' or site['to'] not in KINDS:
+            raise TaskError('not_available', 'Sitenin türü bu sırada değişmiş; sayfayı yenileyin')
+        if not site['active']:
+            raise TaskError('not_available', 'Site askıda; önce askıdan alın')
+        if site['docker']:
+            raise TaskError('not_available', 'Bu adrese bir Docker uygulaması bağlı; önce bağlantıyı kaldırın')
+        if node.unit_active('katman-noderun-%s.service' % site['user']):
+            raise TaskError('busy', 'Sitede bir kurulum ya da komut çalışıyor; bitince yeniden deneyin')
+        old = snapshot(site)
+        node.put(journal(site['site']), json.dumps(old), 0o600)
+        if site['to'] in APPS:
+            # Under the lock from the start: a sync that met an application site
+            # without settings would set it up as a new one, with a first page.
+            def enter():
+                turn(site, site['to'])
+                if site['from'] in APPS:
+                    leave_app(site)
+                enter_app(site, old['cloudpanel'])
+            node.locked(enter)
+            if site['from'] == 'php':
+                leave_php(site)
+                node.locked(lambda: start_app(site))
+        else:
+            turn(site, 'php')
+            node.locked(lambda: leave_app(site))
+            enter_php(site, old['cloudpanel'])
+        bring_back_rules(site)
+        common(site)
+        if old['provision'] is not None:                    # a later upload compares the type with it
+            data = json.loads(old['provision'])
+            data = {'manifest': dict(data['manifest'], kind=site['to']), 'stage': 'ready'}
+            node.put(PROVISION / (site['site'] + '.json'), json.dumps(data), 0o600)
+        psql("DELETE FROM git_connections WHERE site_id='%s';" % site['site'])
+        close_request(site['site'], 'done', old['kept'])
+        journal(site['site']).unlink(missing_ok=True)
+        return {'status': 'ok', 'runtime': site['to'], 'domain': site['domain']}
+    except Exception as error:  # noqa: BLE001 - the site goes back whatever happened
+        message = getattr(error, 'message', None) or '%s: %s' % (type(error).__name__, str(error)[:300])
+        failed = take_back(old) if old else []
+        if failed:
+            message += ' · Geri alınamayan: ' + ', '.join(failed)
+        close_request(site['site'], 'failed', message=message)
+        journal(site['site']).unlink(missing_ok=True)
+        raise TaskError(getattr(error, 'code', None) or 'failed', message) from None
+
+
+def docker(site_id):
+    """domains.docker_mode or the bound application changed: the address first,
+    then the site's own application and workers, which rest below Docker."""
+    helper('cloudpanel-apps', 'vhosts')
+    node.locked(node.sync)
+    run([SYSTEMCTL, 'start', 'cloudpanel-tasks-sync.service'], check=False, timeout=180)
+    return {'status': 'ok', 'site': str(UUID(site_id))}
+
+
+def recover():
+    """After a crash: journals of unfinished changes, requests nobody started,
+    settings of sites that are gone."""
+    done = []
+    known = set(json.loads(psql("SELECT coalesce(json_agg(id),'[]') FROM sites;")))
+    for path in sorted(STATE.glob('*')) if STATE.is_dir() else []:
+        site_id = path.name.split('.')[0]
+        if site_id not in known:
+            path.unlink(missing_ok=True)
+        elif path.name == site_id + '.json':
+            failed = take_back(json.loads(path.read_text()))
+            close_request(site_id, 'failed', message='Tür değişikliği yarıda kaldı, site eski haline döndürüldü'
+                          + (' · Geri alınamayan: ' + ', '.join(failed) if failed else ''))
+            path.unlink(missing_ok=True)
+            done.append(site_id)
+    for site_id in json.loads(psql("SELECT coalesce(json_agg(site_id),'[]') FROM site_type_switches"
+                                   " WHERE status='running' AND created_at<now()-interval '1 minute';")):
+        close_request(site_id, 'failed', message='Tür değişikliği başlatılamadı')
+        done.append(site_id)
+    return {'status': 'ok', 'recovered': done}
+
+
+def locked(work, wait):
+    """None when another change is running and wait is false."""
+    fd = os.open(LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        except BlockingIOError:
+            return None
+        STATE.mkdir(mode=0o700, exist_ok=True)
+        return work()
+    finally:
+        os.close(fd)
+
+
+def main(argv):
+    try:
+        if os.geteuid() != 0:
+            raise TaskError('not_root', 'must run as root')
+        if argv == ['recover']:
+            result = locked(recover, wait=False) or {'status': 'ok', 'recovered': [], 'busy': True}
+        elif len(argv) == 2 and argv[0] in ('switch', 'docker'):
+            site_id = str(UUID(argv[1]))
+            # Its own unit: a panel restart ends this process, not the work.
+            return subprocess.run(['/usr/bin/systemd-run', '--quiet', '--wait', '--pipe', '--collect',
+                                   '--unit=katman-site-type-' + UUID(site_id).hex, SELF, {'switch': 'run', 'docker': 'run-docker'}[argv[0]], site_id],
+                                  stdin=subprocess.DEVNULL, check=False).returncode
+        elif len(argv) == 2 and argv[0] == 'run':
+            result = locked(lambda: switch(argv[1]), wait=True)
+        elif len(argv) == 2 and argv[0] == 'run-docker':
+            result = locked(lambda: docker(argv[1]), wait=True)
+        else:
+            print(__doc__.strip())
+            return 2
+    except TaskError as error:
+        result = {'status': 'error', 'code': error.code, 'message': error.message}
+    except Exception as error:  # noqa: BLE001 - always one JSON line
+        result = {'status': 'error', 'code': 'internal', 'message': type(error).__name__ + ': ' + str(error)[:200]}
+    try:
+        print(json.dumps(result, sort_keys=True), flush=True)
+    except BrokenPipeError:                                 # the panel is gone; the registry has the result
+        os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
+    return 0 if result.get('status') == 'ok' else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

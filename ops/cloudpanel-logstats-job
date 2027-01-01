@@ -1,0 +1,948 @@
+#!/opt/cloudpanel-control/venv/bin/python3
+"""Incremental nginx access-log aggregation for the panel Statistics tab.
+
+One systemd oneshot every five minutes:
+
+    cloudpanel-logstats-job [--domain UUID] [--rebuild]
+                            [--max-lines 100000] [--max-seconds 20]
+
+Design (4 GB RAM host):
+
+* The job streams one file from a persisted byte offset and stops at a line
+  cap or a wall-clock deadline. It never reads a whole log into memory and
+  never keeps per-request state beyond the current aggregate.
+* State (byte offset + inode) is committed in the same transaction as the
+  hourly buckets. A crash therefore re-reads only bytes that were not counted.
+* Rotation/truncation is detected from inode change or a shrunken file; the
+  offset restarts at zero. The unread end of a renamed log is counted first.
+* Buckets are UPSERTed, so re-running the job is idempotent for the same
+  input window. Top lists merge with counts and are trimmed to 20.
+* Latency is only parsed when the log format carries a trailing $request_time.
+  p95 is derived from a bounded histogram (ms buckets) stored per hour; it is
+  documented as an approximation.
+* Rows older than 90 days are deleted on every run.
+* People and bots: a request whose browser text names a bot, a library or a
+  monitor is a bot. A visitor is a hash of site, address and browser that
+  opened at least one page; only the hash is stored, for 31 days. The country
+  comes from the local GeoIP files, so no address ever leaves the server.
+"""
+from __future__ import annotations
+
+import argparse
+import bisect
+import contextlib
+import ctypes
+import fcntl
+import functools
+import glob
+import hashlib
+import ipaddress
+import json
+import os
+import pwd
+import re
+import stat
+import sys
+import time
+from collections import Counter
+from datetime import datetime, timedelta, timezone
+
+RETENTION_DAYS = 90
+HIST_EDGES_MS = (5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000)
+MAX_TOP = 200
+TOP_OUT = 20
+# Longest stored text per top list, in UTF-8 bytes. domain_stats_hourly.top may
+# take 32768 bytes; with 20 rows per list and at most 40 bytes of jsonb overhead
+# per row these limits stay below 26 KB, whatever the log contains.
+TOP_TEXT_BYTES = {'urls': 512, 'ips': 64, 'uas': 512, 'statuses': 8, 'bots': 48}
+VISITOR_DAYS = 31
+# Rows one site may add per day; a flood of fake browsers stops counting here.
+VISITORS_PER_DAY = 50000
+GEOIP_FILES = ('/usr/share/GeoIP/GeoIP.dat', '/usr/share/GeoIP/GeoIPv6.dat')
+# GeoIP codes that are not countries: Europe/Asia "somewhere", proxies, unknown.
+NO_COUNTRY = frozenset(('EU', 'AP', 'A1', 'A2', 'O1'))
+BOT_RE = re.compile(
+    r'bot\b|bot[/_;:. -]|crawl|spider|slurp|scrap|curl/|wget/|python|httpx|aiohttp|go-http|okhttp'
+    r'|java/|libwww|perl/|ruby|php/|guzzle|axios|node-fetch|undici|headless|phantomjs|lighthouse'
+    r'|uptime|monitor|pingdom|statuscake|facebookexternalhit|whatsapp|telegram|embedly|preview'
+    r'|wordpress/|zgrab|masscan|nmap|nuclei|censys|expanse|feedfetcher|mediapartners|archiver', re.I)
+BOT_NAME_RE = re.compile(r'[A-Za-z0-9.-]*(?:bot|crawler|spider)[A-Za-z0-9-]*', re.I)
+STATIC_RE = re.compile(
+    r'\.(?:css|js|mjs|map|json|xml|txt|png|jpe?g|gif|svg|webp|avif|ico|bmp|woff2?|ttf|otf|eot'
+    r'|mp[34]|webm|ogg|wav|m4a|mov|pdf|zip|gz|rar|7z|tar|webmanifest|wasm)\Z', re.I)
+NOT_PAGE_RE = re.compile(r'\A/(?:wp-json|wp-cron\.php|wp-admin/admin-ajax\.php|xmlrpc\.php|\.well-known|api)(?:/|\Z)')
+NGINX_DIR = '/etc/nginx/sites-enabled'
+HOME_ROOT = '/home'
+LOCK_DIR = '/run/cloudpanel-logstats'
+LOCK_TIMEOUT = 25.0
+HOST_RE = re.compile(r'^[a-z0-9](?:[a-z0-9.-]{1,251})[a-z0-9]$')
+UUID_RE = re.compile(
+    r'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-'
+    r'[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$')
+LEGACY_ID_RE = re.compile(r'^[a-z0-9][a-z0-9-]{0,63}$')
+ACCESS_RE = re.compile(
+    r'^(?P<ip>\S+) \S+ \S+ \[(?P<time>[^\]]+)\] "(?P<req>[^"]*)" '
+    r'(?P<status>\d{3}) (?P<bytes>\S+)'
+    r'(?: "(?P<ref>[^"]*)")?(?: "(?P<ua>[^"]*)")?'
+    r'(?: "(?P<xff>[^"]*)")?(?: (?P<lat>[0-9.]+))?\s*$')
+
+
+def _uncomment(text):
+    return '\n'.join(line.split('#', 1)[0] for line in text.splitlines())
+
+
+def _server_names(text):
+    names = []
+    for match in re.finditer(
+            r'(?<![A-Za-z0-9_$-])server_name\s+([^;]+);', _uncomment(text)):
+        names.extend(match.group(1).split())
+    return names
+
+
+def site_user(site_id):
+    """Site account for a UUID site id (mirrors ``site_helper.provision``)."""
+    return 'ks' + str(site_id).replace('-', '')[:18]
+
+
+def _account(name):
+    try:
+        entry = pwd.getpwnam(name)
+    except KeyError:
+        return None
+    return entry.pw_uid, entry.pw_gid
+
+
+def expected_site(hostname, site_id, home_root=None):
+    """Account/home for a database domain; fail closed on any mismatch.
+
+    Same model as ``cloudpanel-logreader``: the identity comes from the stored
+    site id (or, for legacy slug ids, from the unique owner of the docroot),
+    never from the vhost path.
+    """
+    if not HOST_RE.match(str(hostname or '')) or not site_id:
+        return None
+    root = home_root or HOME_ROOT
+    if UUID_RE.match(str(site_id)):
+        user = site_user(site_id)
+        account = _account(user)
+    elif LEGACY_ID_RE.match(str(site_id)):
+        account, user = None, None
+        for name in os.listdir(root) if os.path.isdir(root) else ():
+            if not LEGACY_ID_RE.match(name) or name in ('clp', 'panel', 'mysql'):
+                continue
+            doc = os.path.join(root, name, 'htdocs', hostname)
+            try:
+                info = os.lstat(doc)
+            except OSError:
+                continue
+            if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode):
+                continue
+            found = _account(name)
+            if found and info.st_uid == found[0]:
+                if user is not None:
+                    return None          # ambiguous: fail closed
+                account, user = found, name
+    else:
+        return None
+    if not account:
+        return None
+    uid, gid = account
+    home = os.path.join(root, user)
+    try:
+        info = os.lstat(home)
+        doc = os.lstat(os.path.join(home, 'htdocs', hostname))
+    except OSError:
+        return None
+    if (stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode)
+            or info.st_uid != uid):
+        return None
+    # Release-managed docroots are root:<site group> 0755 (site_helper
+    # trusted()); a site-owned docroot is the classic layout. Both bind the
+    # hostname to this account; a world-writable docroot never does.
+    if (not stat.S_ISDIR(doc.st_mode) or stat.S_ISLNK(doc.st_mode)
+            or doc.st_mode & 0o002
+            or not (doc.st_uid == uid or (doc.st_uid == 0 and doc.st_gid == gid))):
+        return None
+    return {'user': user, 'uid': uid, 'gid': gid, 'home': home}
+
+
+def _open_below(home, parts):
+    """Open ``home/parts...`` with O_NOFOLLOW at every component."""
+    flags = (os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0)
+             | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0))
+    fd = os.open(home, flags)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISDIR(info.st_mode) or info.st_mode & 0o002:
+            raise OSError('unsafe home')
+        for part in parts:
+            nfd = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = nfd
+            info = os.fstat(fd)
+            if not stat.S_ISDIR(info.st_mode) or info.st_mode & 0o002:
+                raise OSError('unsafe log directory')
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def open_access_log(hostname, site_id, home_root=None, nginx_dir=None):
+    """Return ``(fd, info)`` for the canonical access log, or ``None``.
+
+    The vhost is only a consistency check: the canonical
+    ``<home>/logs/nginx/access.log`` under the database-derived account is the
+    only file that can ever be opened, and it is opened component by component
+    without following a symlink.
+    """
+    identity = expected_site(hostname, site_id, home_root)
+    if not identity:
+        return None
+    directory = nginx_dir or NGINX_DIR
+    declared = None
+    matched = False
+    for path in sorted(glob.glob(os.path.join(directory, '*.conf'))):
+        try:
+            with open(path, 'rb') as handle:
+                text = handle.read(2 * 1024 * 1024).decode('utf-8', 'replace')
+        except OSError:
+            continue
+        if hostname not in _server_names(text):
+            continue
+        matched = True
+        for candidate in re.finditer(
+                r'(?<![A-Za-z0-9_$-])access_log\s+(\S+)(?:\s+\S+)?\s*;',
+                _uncomment(text)):
+            if candidate.group(1).startswith('/'):
+                declared = candidate.group(1)
+                break
+        break
+    if not matched:
+        return None
+    canonical = os.path.join(identity['home'], 'logs', 'nginx', 'access.log')
+    if declared and os.path.normpath(declared) != canonical:
+        return None
+    try:
+        dirfd = _open_below(identity['home'], ('logs', 'nginx'))
+    except OSError:
+        return None
+    try:
+        fd = os.open('access.log',
+                     os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+                     | getattr(os, 'O_CLOEXEC', 0), dir_fd=dirfd)
+    except OSError:
+        return None
+    finally:
+        os.close(dirfd)
+    try:
+        info = _trusted_log(fd, identity)
+    except OSError:
+        os.close(fd)
+        return None
+    return fd, info
+
+
+def _trusted_log(fd, identity):
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise OSError('not a regular log')
+    if info.st_mode & 0o002:
+        raise OSError('world writable log')
+    if not (info.st_uid == identity['uid']
+            or (info.st_uid == 0 and info.st_gid == identity['gid'])):
+        raise OSError('foreign owner')
+    return info
+
+
+def open_rotated_log(hostname, site_id, inode, home_root=None):
+    """``(fd, info)`` of the log that was ``access.log`` on the last run.
+
+    logrotate renames it (``access.log.1``), so its inode identifies it. None
+    when it is gone or already compressed.
+    """
+    identity = expected_site(hostname, site_id, home_root)
+    if not identity:
+        return None
+    try:
+        dirfd = _open_below(identity['home'], ('logs', 'nginx'))
+    except OSError:
+        return None
+    try:
+        for name in sorted(os.listdir(dirfd)):
+            if not name.startswith('access.log') or name == 'access.log':
+                continue
+            entry = os.stat(name, dir_fd=dirfd, follow_symlinks=False)
+            if entry.st_ino != inode or not stat.S_ISREG(entry.st_mode):
+                continue
+            fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK
+                         | getattr(os, 'O_NOFOLLOW', 0)
+                         | getattr(os, 'O_CLOEXEC', 0), dir_fd=dirfd)
+            try:
+                info = _trusted_log(fd, identity)
+                if info.st_ino != inode:
+                    raise OSError('replaced')
+            except OSError:
+                os.close(fd)
+                return None
+            return fd, info
+    except OSError:
+        return None
+    finally:
+        os.close(dirfd)
+    return None
+
+
+def discover_access_log(hostname, site_id=None, nginx_dir=None, home_root=None):
+    """Path of the allow-listed access log, or None (compatibility wrapper)."""
+    opened = open_access_log(hostname, site_id, home_root=home_root,
+                             nginx_dir=nginx_dir)
+    if not opened:
+        return None
+    fd, _info = opened
+    os.close(fd)
+    identity = expected_site(hostname, site_id, home_root=home_root)
+    return os.path.join(identity['home'], 'logs', 'nginx', 'access.log')
+
+
+def _bucket_index(ms):
+    return bisect.bisect_left(HIST_EDGES_MS, ms)
+
+
+@functools.lru_cache(maxsize=4096)
+def bot_name(ua):
+    """Short name of a program that is not a person's browser, else None."""
+    # CUBOT is a phone brand.
+    text = re.sub(r'\bcubot\b', 'phone', (ua or '').strip(), flags=re.I)
+    if text in ('', '-'):
+        return '-'
+    if not BOT_RE.search(text):
+        return None
+    match = BOT_NAME_RE.search(text)
+    if match:
+        return match.group(0).strip('.-') or 'bot'
+    if text.startswith('Mozilla/'):
+        return BOT_RE.search(text).group(0).strip('/_;:. -')
+    return re.split(r'[/ ;(]', text, maxsplit=1)[0] or 'bot'
+
+
+def is_page(entry):
+    """A page someone opened, not a picture, script or a failed guess."""
+    status = entry['status']
+    return entry['method'] == 'GET' and (200 <= status < 300 or status == 304) \
+        and not STATIC_RE.search(entry['url']) and not NOT_PAGE_RE.match(entry['url'])
+
+
+class Countries:
+    """Country of an address from the distribution's GeoIP files."""
+
+    def __init__(self, files=GEOIP_FILES):
+        self.lib, self.open = None, {}
+        try:
+            lib = ctypes.CDLL('libGeoIP.so.1')
+            lib.GeoIP_open.restype = ctypes.c_void_p
+            lib.GeoIP_open.argtypes = [ctypes.c_char_p, ctypes.c_int]
+            for version, path in zip((4, 6), files):
+                if os.path.isfile(path):
+                    handle = lib.GeoIP_open(path.encode(), 1)
+                    if handle:
+                        call = (lib.GeoIP_country_code_by_addr if version == 4
+                                else lib.GeoIP_country_code_by_addr_v6)
+                        call.restype = ctypes.c_char_p
+                        call.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+                        self.open[version] = (call, handle)
+            self.lib = lib
+        except (OSError, AttributeError):
+            self.open = {}
+
+    def __call__(self, address):
+        try:
+            version = ipaddress.ip_address(address).version
+        except ValueError:
+            return ''
+        if version not in self.open:
+            return ''
+        call, handle = self.open[version]
+        code = (call(handle, address.encode('ascii')) or b'').decode('ascii', 'ignore')
+        return code if re.fullmatch('[A-Z]{2}', code) and code not in NO_COUNTRY else ''
+
+
+@functools.lru_cache(maxsize=1)
+def countries():
+    return Countries()
+
+
+def new_aggregate():
+    return {'requests': 0, 'bytes': 0,
+            'statuses': {'2xx': 0, '3xx': 0, '4xx': 0, '5xx': 0},
+            'urls': Counter(), 'ips': Counter(), 'uas': Counter(),
+            'codes': Counter(), 'bots': Counter(),
+            'pageviews': 0, 'bot_requests': 0, 'visitors': {},
+            'latency': {'count': 0, 'sum': 0.0, 'max': 0.0,
+                        'hist': [0] * (len(HIST_EDGES_MS) + 1)}}
+
+
+def parse_line(line):
+    # A host that loses power leaves a run of NUL bytes where the page cache
+    # was not flushed, glued to the next line. PostgreSQL jsonb rejects U+0000.
+    match = ACCESS_RE.match(line.replace('\x00', ''))
+    if not match:
+        return None
+    try:
+        stamp = datetime.strptime(match.group('time'),
+                                  '%d/%b/%Y:%H:%M:%S %z')
+    except ValueError:
+        return None
+    hour = stamp.astimezone(timezone.utc).replace(
+        minute=0, second=0, microsecond=0)
+    status = int(match.group('status'))
+    try:
+        size = int(match.group('bytes'))
+    except (TypeError, ValueError):
+        size = 0
+    request = match.group('req') or ''
+    parts = request.split()
+    url = (parts[1] if len(parts) > 1 else '').split('?', 1)[0][:2048]
+    ip = match.group('ip')
+    if ip in ('-', ''):
+        ip = None
+    ua = match.group('ua') or ''
+    latency = None
+    if match.group('lat') not in (None, ''):
+        try:
+            value = float(match.group('lat'))
+            if 0 <= value < 3600:
+                latency = value * 1000.0
+        except ValueError:
+            latency = None
+    return {'hour': hour, 'stamp': stamp, 'status': status, 'bytes': max(0, size),
+            'method': parts[0] if parts else '', 'url': url, 'ip': ip, 'ua': ua[:512], 'latency_ms': latency}
+
+
+def clip(value, key):
+    """Bound one top-list text; clipping a clipped text changes nothing."""
+    limit = TOP_TEXT_BYTES[key]
+    raw = value.encode('utf-8', 'replace')
+    if len(raw) <= limit:
+        return raw.decode('utf-8')
+    return raw[:limit - 3].decode('utf-8', 'ignore') + '…'
+
+
+def add(aggregate, entry):
+    if not entry or not entry.get('hour'):
+        return False
+    aggregate['requests'] += 1
+    aggregate['bytes'] += int(entry.get('bytes') or 0)
+    klass = str(entry['status'] // 100) + 'xx'
+    if klass not in aggregate['statuses']:
+        aggregate['statuses'][klass] = 0
+    aggregate['statuses'][klass] += 1
+    aggregate['codes'][str(entry['status'])] += 1
+    if entry.get('url'):
+        aggregate['urls'][clip(entry['url'], 'urls')] += 1
+    if entry.get('ip'):
+        aggregate['ips'][clip(entry['ip'], 'ips')] += 1
+    if entry.get('ua'):
+        aggregate['uas'][clip(entry['ua'], 'uas')] += 1
+    bot = bot_name(entry.get('ua') or '')
+    if bot:
+        aggregate['bot_requests'] += 1
+        aggregate['bots'][clip(bot, 'bots')] += 1
+    elif is_page(entry):
+        aggregate['pageviews'] += 1
+        if entry.get('ip'):
+            key = (entry['ip'], entry['ua'])
+            seen = aggregate['visitors'].get(key)
+            if seen or len(aggregate['visitors']) < VISITORS_PER_DAY:
+                aggregate['visitors'][key] = (
+                    (seen[0] if seen else 0) + 1,
+                    max(seen[1], entry['stamp']) if seen else entry['stamp'])
+    latency = entry.get('latency_ms')
+    if latency is not None:
+        lat = aggregate['latency']
+        lat['count'] += 1
+        lat['sum'] += latency
+        lat['max'] = max(lat['max'], latency)
+        lat['hist'][_bucket_index(latency)] += 1
+    return True
+
+
+def feed(lines):
+    """Aggregate an iterable of text lines into {hour: aggregate}."""
+    buckets = {}
+    for line in lines:
+        entry = parse_line(line)
+        if not entry:
+            continue
+        bucket = buckets.get(entry['hour'])
+        if bucket is None:
+            bucket = buckets[entry['hour']] = new_aggregate()
+        add(bucket, entry)
+    return buckets
+
+
+def _top(counter, key_name):
+    ordered = sorted(counter.items(), key=lambda item: (-item[1], item[0]))
+    return [[value, int(count)] for value, count in ordered[:TOP_OUT]]
+
+
+def _merge_counter(left, right, limit=MAX_TOP):
+    merged = Counter(left or {})
+    for key, count in (right or {}).items():
+        merged[str(key)] += int(count)
+    if len(merged) > limit:
+        merged = Counter(dict(merged.most_common(limit)))
+    return merged
+
+
+def serialise(aggregate):
+    top = {
+        'urls': _top(aggregate.get('urls') or Counter(), 'url'),
+        'ips': _top(aggregate.get('ips') or Counter(), 'ip'),
+        'uas': _top(aggregate.get('uas') or Counter(), 'ua'),
+        'statuses': _top(aggregate.get('codes') or Counter(), 'status'),
+        'bots': _top(aggregate.get('bots') or Counter(), 'bot'),
+    }
+    latency = aggregate.get('latency') or {}
+    return {
+        'requests': int(aggregate.get('requests') or 0),
+        'bytes': int(aggregate.get('bytes') or 0),
+        'pageviews': int(aggregate.get('pageviews') or 0),
+        'bot_requests': int(aggregate.get('bot_requests') or 0),
+        'statuses': {str(key): int(value)
+                     for key, value in (aggregate.get('statuses') or {}).items()},
+        'top': top,
+        'latency': {'count': int(latency.get('count') or 0),
+                    'sum': float(latency.get('sum') or 0.0),
+                    'max': float(latency.get('max') or 0.0),
+                    'hist': [int(v) for v in (latency.get('hist') or
+                                              [0] * (len(HIST_EDGES_MS) + 1))]},
+    }
+
+
+def p95_ms(hist):
+    """Approximate p95 (upper edge of the containing histogram bucket)."""
+    total = sum(hist)
+    if not total:
+        return None
+    target = total * 0.95
+    seen = 0
+    for index, count in enumerate(hist):
+        seen += count
+        if seen >= target:
+            if index < len(HIST_EDGES_MS):
+                return float(HIST_EDGES_MS[index])
+            return float(HIST_EDGES_MS[-1])
+    return float(HIST_EDGES_MS[-1])
+
+
+def _merge_hist(left, right):
+    size = len(HIST_EDGES_MS) + 1
+    left = list(left or [0] * size)
+    right = list(right or [0] * size)
+    if len(left) != size:
+        left = (left + [0] * size)[:size]
+    if len(right) != size:
+        right = (right + [0] * size)[:size]
+    return [int(a) + int(b) for a, b in zip(left, right)]
+
+
+def merge_stored(existing, new):
+    """Merge a stored hourly row with a new in-memory aggregate."""
+    statuses = dict(existing.get('statuses') or {})
+    for key, value in (new.get('statuses') or {}).items():
+        statuses[key] = int(statuses.get(key) or 0) + int(value)
+    old_top = existing.get('top') or {}
+    old_lat = existing.get('latency') or {}
+    top = {}
+    for key in ('urls', 'ips', 'uas', 'statuses', 'bots'):
+        left = Counter()
+        for item in old_top.get(key) or []:
+            if isinstance(item, (list, tuple)) and len(item) == 2:
+                left[clip(str(item[0]), key)] += int(item[1])
+        right = {str(item[0]): int(item[1])
+                 for item in (new.get('top') or {}).get(key) or []}
+        merged = _merge_counter(left, right)
+        top[key] = [[value, count] for value, count in
+                    sorted(merged.items(), key=lambda item: (-item[1], item[0]))[:TOP_OUT]]
+    latency = {
+        'count': int(old_lat.get('count') or 0) + int((new.get('latency') or {}).get('count') or 0),
+        'sum': float(old_lat.get('sum') or 0.0) + float((new.get('latency') or {}).get('sum') or 0.0),
+        'max': max(float(old_lat.get('max') or 0.0),
+                   float((new.get('latency') or {}).get('max') or 0.0)),
+        'hist': _merge_hist(old_lat.get('hist'),
+                            (new.get('latency') or {}).get('hist')),
+    }
+    return {
+        'requests': int(existing.get('requests') or 0) + int(new.get('requests') or 0),
+        'bytes': int(existing.get('bytes') or 0) + int(new.get('bytes') or 0),
+        'pageviews': int(existing.get('pageviews') or 0) + int(new.get('pageviews') or 0),
+        'bot_requests': int(existing.get('bot_requests') or 0)
+        + int(new.get('bot_requests') or 0),
+        'statuses': statuses,
+        'top': top,
+        'latency': latency,
+    }
+
+
+MAX_LINE_BYTES = 1024 * 1024
+JUNK_CHUNK = 64 * 1024
+
+
+def _read_bounded(handle, limit=MAX_LINE_BYTES):
+    """Read one line without ever buffering more than ``limit`` bytes.
+
+    Returns ``(bytes, complete, oversize)``. ``complete`` is False for a
+    partial line at EOF; ``oversize`` marks a line longer than ``limit`` whose
+    remainder has been discarded up to (and including) the next newline.
+    """
+    raw = handle.readline(limit)
+    if not raw or raw.endswith(b'\n'):
+        return raw, bool(raw), False
+    probe = handle.read(1)
+    if not probe:
+        return raw, False, False          # partial final line
+    if probe == b'\n':
+        return raw, True, True            # terminated exactly at the limit
+    while True:                           # discard up to the next newline
+        chunk = handle.read(JUNK_CHUNK)
+        if not chunk:
+            break
+        index = chunk.find(b'\n')
+        if index >= 0:
+            # Rewind the bytes that belong to the following line.
+            handle.seek(index + 1 - len(chunk), os.SEEK_CUR)
+            break
+    return raw, True, True
+
+
+def consume(path, offset, max_lines=100000, max_seconds=20.0,
+            clock=time.monotonic, fd=None):
+    """Stream complete lines from ``offset``.
+
+    Returns ``(buckets, next_offset, lines_read)``. Only newline-terminated
+    lines advance the offset, so a line that a writer is still appending is
+    retried on the next run instead of being counted once and lost. A shrunken
+    file or an inode change since the last run restarts at zero. When ``fd`` is
+    given the caller owns it and it is read as-is (no path is re-opened).
+    """
+    buckets = {}
+    deadline = clock() + max(0.1, float(max_seconds))
+    read = 0
+    next_offset = max(0, int(offset or 0))
+    handle = None
+    try:
+        handle = (os.fdopen(fd, 'rb', closefd=False) if fd is not None
+                  else open(path, 'rb'))
+        info = os.fstat(handle.fileno())
+        if info.st_size < next_offset:
+            next_offset = 0
+        handle.seek(next_offset)
+        while True:
+            raw, complete, oversize = _read_bounded(handle)
+            if not raw or not complete:
+                break
+            next_offset = handle.tell()
+            read += 1
+            if not oversize:
+                line = raw.decode('utf-8', 'replace').rstrip('\r\n')
+                entry = parse_line(line)
+                if entry:
+                    bucket = buckets.get(entry['hour'])
+                    if bucket is None:
+                        bucket = buckets[entry['hour']] = new_aggregate()
+                    add(bucket, entry)
+            if read >= max_lines or clock() >= deadline:
+                break
+    except OSError:
+        return buckets, max(0, int(offset or 0)), 0
+    finally:
+        if handle is not None and fd is None:
+            handle.close()
+    return buckets, next_offset, read
+
+
+# ------------------------------------------------------------------ database
+
+def database_dsn():
+    """Root-only DSN.
+
+    The periodic timer and the API rebuild both run this job as root. Peer
+    authentication cannot map an arbitrary OS user to a DB role, so deploy
+    provisions a least-privilege ``cloudpanel_logstats`` role (DML on the two
+    stats tables, read on domains/subscriptions) and writes its DSN to a
+    0600 root file. Environment still wins for tests and one-off runs.
+    """
+    value = os.environ.get('CONTROL_DATABASE_URL')
+    if value:
+        return value
+    candidates = (os.environ.get('CLOUDPANEL_LOGSTATS_DSN_FILE')
+                  or '/etc/cloudpanel-control/logstats.dsn',
+                  '/etc/cloudpanel-control/database')
+    for path in candidates:
+        try:
+            with open(path, encoding='utf-8') as handle:
+                text = handle.read().strip()
+        except FileNotFoundError:
+            continue
+        if text:
+            return text
+    raise RuntimeError('logstats database DSN is not configured')
+
+
+def connect_db(dsn=None):
+    import psycopg
+    from psycopg.rows import dict_row
+    # autocommit keeps the discovery SELECT from opening an implicit
+    # transaction: without it the later ``with db.transaction()`` becomes a
+    # savepoint and closing the connection rolls every bucket back.
+    return psycopg.connect(dsn or database_dsn(), row_factory=dict_row,
+                           connect_timeout=5, autocommit=True)
+
+
+def _jsonb(value):
+    return json.dumps(value, ensure_ascii=True, separators=(',', ':'))
+
+
+def store_bucket(db, domain_id, hour, aggregate):
+    payload = serialise(aggregate)
+    row = db.execute(
+        'SELECT requests,bytes,pageviews,bot_requests,statuses,top,latency FROM domain_stats_hourly'
+        ' WHERE domain_id=%s AND hour=%s FOR UPDATE',
+        (str(domain_id), hour)).fetchone()
+    if row:
+        merged = merge_stored(row, payload)
+        db.execute(
+            'UPDATE domain_stats_hourly SET requests=%s,bytes=%s,pageviews=%s,bot_requests=%s,statuses=%s::jsonb,'
+            ' top=%s::jsonb,latency=%s::jsonb,updated_at=now()'
+            ' WHERE domain_id=%s AND hour=%s',
+            (merged['requests'], merged['bytes'], merged['pageviews'],
+             merged['bot_requests'], _jsonb(merged['statuses']),
+             _jsonb(merged['top']), _jsonb(merged['latency']),
+             str(domain_id), hour))
+    else:
+        db.execute(
+            'INSERT INTO domain_stats_hourly(domain_id,hour,requests,bytes,'
+            ' pageviews,bot_requests,statuses,top,latency) VALUES(%s,%s,%s,%s,%s,%s,%s::jsonb,%s::jsonb,%s::jsonb)',
+            (str(domain_id), hour, payload['requests'], payload['bytes'],
+             payload['pageviews'], payload['bot_requests'],
+             _jsonb(payload['statuses']), _jsonb(payload['top']),
+             _jsonb(payload['latency'])))
+
+
+def visitor_key(domain_id, ip, ua):
+    raw = '\n'.join((str(domain_id), ip, ua)).encode('utf-8', 'replace')
+    return hashlib.sha256(raw).digest()[:12]
+
+
+def store_visitors(db, domain_id, buckets):
+    days = {}
+    for hour, aggregate in buckets.items():
+        people = days.setdefault(hour.date(), {})
+        for key, (views, seen) in aggregate['visitors'].items():
+            old = people.get(key)
+            people[key] = (views + (old[0] if old else 0), max(seen, old[1]) if old else seen)
+    oldest = datetime.now(timezone.utc).date() - timedelta(days=VISITOR_DAYS)
+    for day, people in days.items():
+        if not people or day < oldest:
+            continue
+        room = VISITORS_PER_DAY - db.execute(
+            'SELECT count(*) AS n FROM domain_visitors WHERE domain_id=%s AND day=%s',
+            (str(domain_id), day)).fetchone()['n']
+        rows = [(str(domain_id), day, visitor_key(domain_id, ip, ua), countries()(ip), views, seen)
+                for (ip, ua), (views, seen) in list(people.items())[:max(0, room)]]
+        if rows:
+            with db.cursor() as cursor:
+                cursor.executemany(
+                    'INSERT INTO domain_visitors AS v(domain_id,day,visitor,country,views,last_seen)'
+                    ' VALUES(%s,%s,%s,%s,%s,%s) ON CONFLICT (domain_id,day,visitor) DO UPDATE SET'
+                    ' views=v.views+EXCLUDED.views,'
+                    ' last_seen=greatest(v.last_seen,EXCLUDED.last_seen)', rows)
+
+
+def store_state(db, domain_id, offset, inode, size):
+    db.execute(
+        'INSERT INTO domain_stats_state(domain_id,source,byte_offset,inode,'
+        " file_size,updated_at) VALUES(%s,'access',%s,%s,%s,now())"
+        ' ON CONFLICT (domain_id,source) DO UPDATE SET'
+        ' byte_offset=EXCLUDED.byte_offset, inode=EXCLUDED.inode,'
+        ' file_size=EXCLUDED.file_size,updated_at=now()',
+        (str(domain_id), int(offset), int(inode or 0), int(size or 0)))
+
+
+@contextlib.contextmanager
+def domain_lock(domain_id, lock_dir=None, timeout=LOCK_TIMEOUT):
+    """Cross-process lock so the timer and an API rebuild never overlap.
+
+    ``flock`` on a per-domain file serialises processes; the caller may still
+    add a database advisory lock inside its transaction so a second host would
+    serialise too. Released automatically if the job dies.
+    """
+    directory = lock_dir or LOCK_DIR
+    name = re.sub(r'[^0-9a-zA-Z-]', '', str(domain_id)) or 'default'
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    path = os.path.join(directory, name[:80] + '.lock')
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, 'O_NOFOLLOW', 0),
+                 0o600)
+    deadline = time.monotonic() + max(0.1, float(timeout))
+    try:
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError('logstats lock timeout') from None
+                time.sleep(0.05)
+        yield path
+    finally:
+        with contextlib.suppress(OSError):
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def run(args, connect_db=connect_db, clock=time.monotonic, nginx_dir=None,
+        lock_dir=None):
+    db = connect_db()
+    summary = {'status': 'ok', 'domains': 0, 'lines': 0, 'buckets': 0,
+               'errors': [], 'retention_days': RETENTION_DAYS,
+               'max_lines': args.max_lines, 'max_seconds': args.max_seconds}
+    try:
+        # One read-only view (see deploy): the role has no access to the
+        # domains, subscriptions, users or session tables themselves.
+        query = 'SELECT id,hostname,site_id FROM logstats_domains'
+        params = ()
+        if args.domain:
+            query += ' WHERE id=%s'
+            params = (args.domain,)
+        rows = db.execute(query + ' ORDER BY hostname', params).fetchall()
+        for row in rows:
+            try:
+                result = _run_domain(db, row, args, clock, nginx_dir, lock_dir)
+            except RuntimeError:
+                summary['errors'].append({'domain': row['hostname'],
+                                          'code': 'locked'})
+                continue
+            except Exception as exc:  # noqa: BLE001 - one domain never stops the rest
+                if getattr(db, 'closed', False):
+                    raise
+                # Its transaction rolled back, so the next run retries it.
+                summary['status'] = 'error'
+                summary.setdefault('code', type(exc).__name__)
+                summary['errors'].append({'domain': row['hostname'],
+                                          'code': type(exc).__name__})
+                continue
+            if result is None:
+                summary['errors'].append({'domain': row['hostname'],
+                                          'code': 'log_missing'})
+                continue
+            summary['domains'] += 1
+            summary['lines'] += result['lines']
+            summary['buckets'] += result['buckets']
+        with db.transaction():
+            deleted = db.execute(
+                'DELETE FROM domain_stats_hourly WHERE hour < now() - (%s * '
+                "interval '1 day')", (RETENTION_DAYS,)).rowcount
+            db.execute("DELETE FROM domain_visitors WHERE day < (now() AT TIME ZONE 'UTC')::date - %s::int",
+                       (VISITOR_DAYS,))
+        summary['retained'] = max(0, int(deleted or 0))
+    finally:
+        db.close()
+    return summary
+
+
+def _run_domain(db, row, args, clock, nginx_dir, lock_dir):
+    """Serialise, then read and store one domain. Returns None if no log.
+
+    The whole read/delete/insert sequence of a domain happens under its lock
+    and in one transaction, so four parallel rebuilds cannot each re-read the
+    same file and inflate the counters.
+    """
+    with domain_lock(row['id'], lock_dir):
+        try:
+            opened = open_access_log(row['hostname'], row.get('site_id'),
+                                     nginx_dir=nginx_dir)
+        except OSError:
+            return None
+        if not opened:
+            return None
+        fd, _info = opened
+        try:
+            with db.transaction():
+                # Second layer: serialise across processes/hosts on the row
+                # itself for the duration of the transaction.
+                db.execute('SELECT pg_advisory_xact_lock(hashtext(%s))',
+                           (str(row['id']),))
+                if args.rebuild:
+                    db.execute('DELETE FROM domain_stats_hourly WHERE domain_id=%s',
+                               (str(row['id']),))
+                    db.execute('DELETE FROM domain_visitors WHERE domain_id=%s',
+                               (str(row['id']),))
+                    db.execute('DELETE FROM domain_stats_state WHERE domain_id=%s',
+                               (str(row['id']),))
+                    state = None
+                else:
+                    state = db.execute(
+                        "SELECT byte_offset,inode FROM domain_stats_state"
+                        " WHERE domain_id=%s AND source='access'",
+                        (str(row['id']),)).fetchone()
+                offset = int((state or {}).get('byte_offset') or 0)
+                old_inode = int((state or {}).get('inode') or 0)
+                info = os.fstat(fd)
+                rest_lines = rest_buckets = 0
+                if old_inode and info.st_ino != old_inode:
+                    # Lines written after the last run went into the file that
+                    # logrotate has renamed since.
+                    rest = open_rotated_log(row['hostname'], row.get('site_id'), old_inode)
+                    if rest:
+                        try:
+                            if rest[1].st_size > offset:
+                                buckets, next_offset, rest_lines = consume(
+                                    None, offset, args.max_lines, args.max_seconds, clock,
+                                    fd=rest[0])
+                                rest_buckets = len(buckets)
+                                for hour, aggregate in buckets.items():
+                                    store_bucket(db, row['id'], hour, aggregate)
+                                store_visitors(db, row['id'], buckets)
+                                if rest_lines and next_offset < rest[1].st_size:
+                                    # Hit a cap: continue there on the next run.
+                                    store_state(db, row['id'], next_offset, old_inode,
+                                                rest[1].st_size)
+                                    return {'lines': rest_lines, 'buckets': rest_buckets}
+                        finally:
+                            os.close(rest[0])
+                    offset = 0
+                buckets, next_offset, read = consume(
+                    None, offset, args.max_lines, args.max_seconds, clock, fd=fd)
+                for hour, aggregate in buckets.items():
+                    store_bucket(db, row['id'], hour, aggregate)
+                store_visitors(db, row['id'], buckets)
+                store_state(db, row['id'], next_offset, info.st_ino,
+                            info.st_size)
+            return {'lines': read + rest_lines, 'buckets': len(buckets) + rest_buckets}
+        finally:
+            os.close(fd)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--domain')
+    parser.add_argument('--rebuild', action='store_true')
+    parser.add_argument('--max-lines', type=int, default=100000)
+    parser.add_argument('--max-seconds', type=float, default=20.0)
+    args = parser.parse_args(argv)
+    args.max_lines = max(1, min(int(args.max_lines), 500000))
+    args.max_seconds = max(0.5, min(float(args.max_seconds), 120.0))
+    try:
+        summary = run(args)
+    except Exception as exc:  # noqa: BLE001 - one-shot job prints a stable code
+        sys.stdout.write(json.dumps({'status': 'error',
+                                     'code': type(exc).__name__}))
+        return 1
+    sys.stdout.write(json.dumps(summary, ensure_ascii=True))
+    # A failed domain still fails the unit, so the panel raises its alert.
+    return 0 if summary['status'] == 'ok' else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

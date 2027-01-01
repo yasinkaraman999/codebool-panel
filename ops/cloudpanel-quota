@@ -1,0 +1,219 @@
+#!/usr/bin/env python3
+"""Per-subscription hard disk quota (ext4 project quota) on the root FS.
+
+Every site home of one subscription carries the subscription's project id, so
+all its sites share one kernel-enforced limit (the plan's disk pool). Writes
+over the hard limit fail with EDQUOT for site users; root is exempt, so panel
+helpers (restore, deploy) never fail on quota but are still counted.
+
+Usage: cloudpanel-quota <verb>   (JSON object on stdin, JSON object on stdout)
+  status  {}                                        -> {"active": bool}
+  assign  {"project": N, "paths": [...]}            tag trees with project N
+  limit   {"project": N, "hard_mb": M, "inodes": I} hard limits, 0 = unlimited
+  clear   {"project": N}                            limits back to unlimited
+  report  {}                                        usage of every project
+
+When the root FS has no active project quota the write verbs answer
+{"status": "inactive"} and change nothing: the panel then keeps its soft
+behaviour. Enabling the feature is ops/quota/enable-prjquota.sh (one reboot).
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+
+MOUNT = '/'
+PROJECT_MIN, PROJECT_MAX = 10000, 2**31 - 1
+MAX_MB = 1 << 30            # 1 PiB, sanity cap
+MAX_INODES = 1 << 31
+PATH_RULES = (
+    re.compile(r'^/home/ks[0-9a-f]{18}$'),
+    re.compile(r'^/opt/cloudpanel-sites/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'),
+    re.compile(r'^/var/lib/katman-apps/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'),
+    re.compile(r'^/opt/cloudpanel-releases/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'),
+)
+ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LC_ALL': 'C'}
+
+
+class Failure(Exception):
+    pass
+
+
+def run(argv, timeout=600):
+    return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, env=ENV, check=False)
+
+
+def active():
+    """prjquota mounted on / and enforcement on."""
+    try:
+        with open('/proc/mounts') as handle:
+            for line in handle:
+                fields = line.split()
+                if len(fields) >= 4 and fields[1] == MOUNT:
+                    options = fields[3].split(',')
+        if 'prjquota' not in options:
+            return False
+    except (OSError, UnboundLocalError):
+        return False
+    probe = run(['quotaon', '-Pp', MOUNT], timeout=30)
+    return 'is on' in (probe.stdout + probe.stderr)
+
+
+def project(payload):
+    value = payload.get('project')
+    if not isinstance(value, int) or isinstance(value, bool) or not PROJECT_MIN <= value <= PROJECT_MAX:
+        raise Failure('invalid project id')
+    return value
+
+
+def bounded(payload, key, cap):
+    value = payload.get(key, 0)
+    if not isinstance(value, int) or isinstance(value, bool) or not 0 <= value <= cap:
+        raise Failure('invalid %s' % key)
+    return value
+
+
+def checked_path(path):
+    if not isinstance(path, str) or not any(rule.match(path) for rule in PATH_RULES):
+        raise Failure('path refused')
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        raise Failure('path refused')
+    return path
+
+
+def tag(path, pid):
+    """Project id on every inode, inherit flag on every directory.
+
+    The top directory gets +P first so files created during the walk already
+    land in the project. Symlinks are never followed (os.walk default and
+    chattr -R skip them); chattr warnings on special files are counted, not fatal.
+    """
+    warnings = 0
+    top = run(['chattr', '-p', str(pid), '+P', path])
+    if top.returncode:
+        raise Failure('chattr failed on %s' % path)
+    for root, dirs, files in os.walk(path, followlinks=False):
+        dir_paths = [os.path.join(root, d) for d in dirs if not os.path.islink(os.path.join(root, d))]
+        file_paths = [os.path.join(root, f) for f in files]
+        for chunk_start in range(0, len(dir_paths), 200):
+            chunk = dir_paths[chunk_start:chunk_start + 200]
+            if run(['chattr', '-p', str(pid), '+P', *chunk]).returncode:
+                warnings += 1
+        regular = []
+        for item in file_paths:
+            try:
+                mode = os.lstat(item).st_mode
+            except OSError:
+                continue
+            if stat.S_ISREG(mode) or stat.S_ISDIR(mode):
+                regular.append(item)
+        for chunk_start in range(0, len(regular), 200):
+            chunk = regular[chunk_start:chunk_start + 200]
+            if run(['chattr', '-p', str(pid), *chunk]).returncode:
+                warnings += 1
+    return warnings
+
+
+def do_status(_payload):
+    return {'status': 'ok', 'active': active()}
+
+
+def do_assign(payload):
+    pid = project(payload)
+    paths = payload.get('paths')
+    if not isinstance(paths, list) or not 1 <= len(paths) <= 64:
+        raise Failure('invalid paths')
+    checked = [checked_path(path) for path in paths]
+    if not active():
+        return {'status': 'inactive'}
+    tagged, skipped, warnings = [], [], 0
+    for path in checked:
+        if path is None:
+            continue
+        warnings += tag(path, pid)
+        tagged.append(path)
+    skipped = [p for p, c in zip(paths, checked) if c is None]
+    return {'status': 'ok', 'tagged': tagged, 'skipped': skipped, 'warnings': warnings}
+
+
+def set_limit(pid, hard_mb, inodes):
+    result = run(['setquota', '-P', str(pid), '0', str(hard_mb * 1024), '0', str(inodes), MOUNT], timeout=60)
+    if result.returncode:
+        raise Failure('setquota failed')
+
+
+def do_limit(payload):
+    pid = project(payload)
+    hard_mb = bounded(payload, 'hard_mb', MAX_MB)
+    inodes = bounded(payload, 'inodes', MAX_INODES)
+    if not active():
+        return {'status': 'inactive'}
+    set_limit(pid, hard_mb, inodes)
+    return {'status': 'ok', 'project': pid, 'hard_mb': hard_mb, 'inodes': inodes}
+
+
+def do_clear(payload):
+    pid = project(payload)
+    if not active():
+        return {'status': 'inactive'}
+    set_limit(pid, 0, 0)
+    return {'status': 'ok', 'project': pid}
+
+
+LINE = re.compile(r'^#(\d+)\s+[-+]{2}\s+(\d+)\s+(\d+)\s+(\d+)\s+(?:\S+\s+)?(\d+)\s+(\d+)\s+(\d+)')
+
+
+def do_report(_payload):
+    if not active():
+        return {'status': 'ok', 'active': False, 'projects': {}}
+    result = run(['repquota', '-Pnp', MOUNT], timeout=60)
+    if result.returncode:
+        raise Failure('repquota failed')
+    projects = {}
+    for line in result.stdout.splitlines():
+        match = LINE.match(line.strip())
+        if not match:
+            continue
+        pid = int(match.group(1))
+        if pid < PROJECT_MIN:
+            continue
+        used_kb, _soft, hard_kb, files, _isoft, ihard = (int(match.group(i)) for i in range(2, 8))
+        projects[str(pid)] = {'used_bytes': used_kb * 1024, 'hard_bytes': hard_kb * 1024,
+                              'files': files, 'inode_hard': ihard}
+    return {'status': 'ok', 'active': True, 'projects': projects}
+
+
+VERBS = {'status': do_status, 'assign': do_assign, 'limit': do_limit,
+         'clear': do_clear, 'report': do_report}
+
+
+def main(argv):
+    if len(argv) != 2 or argv[1] not in VERBS:
+        print(json.dumps({'status': 'failed', 'error': 'usage: cloudpanel-quota ' + '|'.join(VERBS)}))
+        return 2
+    try:
+        raw = sys.stdin.read(65536) if not sys.stdin.isatty() else ''
+        payload = json.loads(raw) if raw.strip() else {}
+        if not isinstance(payload, dict):
+            raise Failure('payload must be an object')
+        out = VERBS[argv[1]](payload)
+    except (Failure, ValueError) as error:
+        print(json.dumps({'status': 'failed', 'error': str(error)}))
+        return 1
+    except subprocess.TimeoutExpired:
+        print(json.dumps({'status': 'failed', 'error': 'timeout'}))
+        return 1
+    print(json.dumps(out))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv))

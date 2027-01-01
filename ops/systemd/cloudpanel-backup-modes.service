@@ -1,0 +1,17 @@
+[Unit]
+Description=Keep CloudPanel own snapshots owner-only (0700/0600)
+ConditionPathExists=/home/clp/backups
+
+[Service]
+Type=oneshot
+User=root
+ExecStart=/usr/local/sbin/cloudpanel-harden-clp-backups
+Nice=10
+IOSchedulingClass=idle
+MemoryMax=128M
+TimeoutStartSec=600
+UMask=0077
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=read-only
+ReadWritePaths=/home/clp/backups

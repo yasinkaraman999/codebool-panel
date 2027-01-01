@@ -1,0 +1,2068 @@
+#!/usr/bin/python3 -I
+"""Root boundary for the Docker applications of a subscription (docs/docker-apps.md).
+
+Users may run any public image. What the image gets is decided here and cannot
+be widened by a request: no privileged mode, host network, host path, device or
+Docker socket; dropped capabilities, no-new-privileges, memory/CPU/pid limits,
+one bridge per subscription, nft rules, storage inside the subscription's disk
+quota. Settings are read from PostgreSQL (table docker_apps) and validated
+again; only environment values and one-off commands arrive on stdin.
+
+Usage: cloudpanel-apps <verb> [<uuid>]   (JSON object on stdin, one JSON line out)
+  deploy <app>       {"env": {K: value|null}, "pull": bool}  null = keep the stored value
+  start|stop|restart <app>
+  remove <app>       {"files": bool}  true = also the folder in the site's storage
+  logs <app>         {"lines": N, "since", "until": UTC time, "search": text}
+  inspect <app>      readable settings of the container; own variables by name only
+  exec <app>         {"script": "..."}   one-off /bin/sh script, 30 s, output bounded
+  list <sub>         live state of every application of the subscription
+  volumes <sub>      persistent folders with their size
+  volume-remove <app>  {"dir": "..."}  a folder no setting refers to any more
+  registry <sub>     {"action": "list|add|remove", "host", "username", "password"}
+  destroy-sub <sub>  containers, network, folders and environment files
+  reconcile          suspension, disk guards, nginx blocks (timer)
+  firewall           load the saved nft rules (boot, before Docker)
+  paths <sub>        {"action": look|create|fill|image|moved} folders in a site's storage
+  stack <sub>        {"action": get|put} the compose file exactly as it was written
+  mounts             bind the persistent folders again (boot, before Docker)
+Exit codes: 0 ok, 1 failed, 2 invalid request, 3 unknown, 4 conflict.
+"""
+import base64
+import fcntl
+import functools
+import hashlib
+import importlib.machinery
+import importlib.util
+import ipaddress
+import json
+import os
+import pwd
+import re
+import shutil
+import socket
+import stat
+import subprocess
+import sys
+import tarfile
+import io
+import tempfile
+import threading
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+DOCKER = '/usr/bin/docker'
+NFT = '/usr/sbin/nft'
+RUNUSER = '/usr/sbin/runuser'
+PSQL = '/usr/bin/psql'
+QUOTA = '/usr/local/sbin/cloudpanel-quota'
+WEB_RULES = '/usr/local/sbin/cloudpanel-web-rules'
+ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C.UTF-8', 'HOME': '/root'}
+DATA = Path('/var/lib/katman-apps')
+CONF = Path('/etc/cloudpanel-apps')
+RUN = Path('/run/cloudpanel-apps')
+RULES = CONF / 'firewall.nft'
+STATE = CONF / 'state.json'          # {"pulled": {ref: image id}, "private": {ref: [sub]}, "held": [app ids]}
+PLACES = CONF / 'mounts'              # <app>.json: which storage folder is bound where
+MOUNTS = RUN / 'data'                # id-mapped binds, source of every container mount
+HOME = Path('/home')
+MOUNT, UMOUNT = '/usr/bin/mount', '/usr/bin/umount'
+ACCESS = CONF / 'site-access.json'    # {site user: [host ports]}, read by cloudpanel-egress
+EGRESS = '/usr/local/sbin/cloudpanel-egress'
+WAF_HOSTS = Path('/etc/nginx/modsecurity/docker-apps.conf')   # included by global-before.conf
+AUTH = CONF / 'registry'             # one Docker client configuration per subscription
+HUB = 'docker.io'
+HUB_KEY = 'https://index.docker.io/v1/'
+ADMIN_NETWORKS = 32                  # bridges kapa1..32 of cloudpanel-docker-admin
+
+UUID_RE = re.compile(r'\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z')
+NAME_RE = re.compile(r'\A[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?\Z')
+KEY_RE = re.compile(r'\A[A-Za-z_][A-Za-z0-9_.-]{0,127}\Z')
+MOUNT_RE = re.compile(r'\A(?:/[A-Za-z0-9._@+-]+){1,12}\Z')
+# Folder below the storage directory of a site; its own PHP folders stay out of reach.
+REL_RE = re.compile(r'\A[A-Za-z0-9_][A-Za-z0-9._-]{0,63}(?:/[A-Za-z0-9_][A-Za-z0-9._-]{0,63}){0,5}\Z')
+REL_DENY = ('sessions', 'tmp', 'cache')
+# On disk the image's main user is the site user; every other container user
+# gets an id nobody has on the server (cloudpanel-files-helper knows the range).
+ID_BASE = 0x70000000
+MOUNT_DENY = ('/proc', '/sys', '/dev', '/run/secrets')
+IMAGE_RE = re.compile(
+    # Docker reads a first part with a dot (or localhost) as a registry address.
+    r'\A(?:(?P<host>[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?\.[a-z]{2,63})/|(?!localhost/|[^/:@]*\.[^/:@]*/))'
+    r'(?P<path>[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*(?:/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*){0,5})'
+    r'(?::(?P<tag>[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}))?(?:@(?P<digest>sha256:[0-9a-f]{64}))?\Z')
+# What ordinary images need to start as root and drop to their own user.
+CAPABILITIES = ('CHOWN', 'DAC_OVERRIDE', 'FOWNER', 'FSETID', 'KILL', 'SETGID', 'SETUID',
+                'NET_BIND_SERVICE')
+PORT_RANGE = (30000, 32767)
+# Host ports a user may name. 11000-29999 belong to PHP pools and site runtimes
+# (a sleeping site's port must not be taken over); the rest is the server's own.
+# Same rule in docker_apps_api.py and cloudpanel-egress (a test compares them).
+PORT_BANDS = ((1024, 10999), (30000, 65535))
+PORT_NEVER = (1053, 4190, 5335)      # open to the internet for the panel's own services
+PORT_DENY = (1053, 3306, 4190, 5335, 5432, 6379, 8080, 8081, 8443, 8888)
+STACKS = CONF / 'stacks'              # <sub>/<project>.json: compose file and .env as written
+SLICES = CONF / 'slices.json'         # {sub: "memory cpu"} as last applied
+LIMITS = '/opt/cloudpanel-control/api/limits_core.py'
+PRIVATE_V4 = ('0.0.0.0/8', '10.0.0.0/8', '100.64.0.0/10', '169.254.0.0/16',
+              '172.16.0.0/12', '192.168.0.0/16', '224.0.0.0/4', '240.0.0.0/4')
+PRIVATE_V6 = ('::/128', '::ffff:0:0/96', '64:ff9b::/96', 'fc00::/7', 'fe80::/10', 'ff00::/8')
+HOST_TCP = (80, 443, 465, 587, 993)
+TIME_RE = re.compile(r'\A(?:[0-9]{1,4}[mh]|20[0-9]{2}-[01][0-9]-[0-3][0-9]T[0-2][0-9]:[0-5][0-9]:[0-5][0-9]Z)\Z')
+MIB = 1048576
+MAX_PULL_MB = 1536          # compressed size of one image
+MIN_FREE_MB = 2048          # always left on the root file system
+LAYER_MAX_MB = 1024         # non persistent (writable) layer of one container
+WRITE_BPS = 40 * MIB
+SETTLE_SECONDS = 6
+PULL_TIMEOUT = 900
+OUTPUT_MAX = 131072
+MAX_STDIN = 262144
+
+BLOCK_BEGIN = '# BEGIN KATMAN DOCKER APP (managed; do not edit)'
+BLOCK_END = '# END KATMAN DOCKER APP'
+WAITING = 0                                     # in place of a port: no application yet
+BLOCK_RE = re.compile(r'(?ms)^# BEGIN KATMAN DOCKER APP[^\n]*\n.*?^# END KATMAN DOCKER APP[ \t]*\n?')
+CODES = {'invalid': 2, 'not_found': 3, 'busy': 4, 'conflict': 4}
+
+
+class AppError(Exception):
+    def __init__(self, code, message, **extra):
+        super().__init__(message)
+        self.code, self.message, self.extra = code, message, extra
+
+
+# -- processes ---------------------------------------------------------------
+
+def run(argv, timeout=60, stdin=None):
+    try:
+        return subprocess.run(argv, input=stdin, capture_output=True, timeout=timeout,
+                              env=ENV, cwd='/', check=False)
+    except subprocess.TimeoutExpired:
+        raise AppError('timeout', '%s zaman aşımına uğradı' % os.path.basename(argv[0])) from None
+    except OSError:
+        raise AppError('internal', '%s çalıştırılamadı' % os.path.basename(argv[0])) from None
+
+
+def clean(raw, limit=400):
+    text = raw.decode('utf-8', 'replace') if isinstance(raw, bytes) else str(raw)
+    text = re.sub(r'\x1b\[[0-9;?]*[A-Za-z]', '', text)
+    text = ''.join(c for c in text if c in '\n\t' or ord(c) >= 32)
+    return text[-limit:] if len(text) > limit else text
+
+
+def docker(*argv, timeout=60, check=True):
+    result = run([DOCKER, *argv], timeout=timeout)
+    if check and result.returncode:
+        raise AppError('docker_failed', clean(result.stderr).strip() or 'docker komutu başarısız')
+    return result
+
+
+def bounded(argv, timeout, stdin=None, limit=OUTPUT_MAX, keep=None):
+    """(exit code|None, last `limit` bytes of stdout+stderr); never buffers more.
+    `keep`: lower case bytes; only lines that contain them are collected."""
+    process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, env=ENV, cwd='/')
+    tail = bytearray()
+
+    def read():
+        while True:
+            chunk = process.stdout.readline(65536) if keep else process.stdout.read1(65536)
+            if not chunk:
+                return
+            if keep and keep not in chunk.lower():
+                continue
+            tail.extend(chunk)
+            if len(tail) > limit:
+                del tail[:len(tail) - limit]
+
+    reader = threading.Thread(target=read, daemon=True)
+    reader.start()
+    try:
+        if stdin:
+            process.stdin.write(stdin)
+        process.stdin.close()
+    except OSError:
+        pass
+    try:
+        code = process.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+        code = None
+    reader.join(timeout=2)
+    return code, bytes(tail)
+
+
+def psql(query, **params):
+    argv = [RUNUSER, '-u', 'postgres', '--', PSQL, '-X', '-A', '-t', '-q', '-v', 'ON_ERROR_STOP=1',
+            '-d', 'cloudpanel_control']
+    for key, value in params.items():
+        argv += ['-v', '%s=%s' % (key, value)]
+    result = run(argv, timeout=30, stdin=query.encode())
+    if result.returncode:
+        raise AppError('internal', 'veritabanı okunamadı')
+    return result.stdout.decode('utf-8', 'replace').strip()
+
+
+# -- state -------------------------------------------------------------------
+
+@contextmanager
+def lock(name, timeout=15, blocking=True):
+    RUN.mkdir(mode=0o700, exist_ok=True)
+    fd = os.open(RUN / (name + '.lock'), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if not blocking or time.monotonic() > deadline:
+                    raise AppError('busy', 'Bu uygulamada başka bir işlem sürüyor') from None
+                time.sleep(0.1)
+        yield
+    finally:
+        os.close(fd)
+
+
+def write_private(path, text):
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(dir=str(path.parent), prefix='.tmp-')
+    try:
+        with os.fdopen(fd, 'w') as handle:
+            handle.write(text)
+        os.chmod(name, 0o600)
+        os.replace(name, path)
+    except BaseException:
+        Path(name).unlink(missing_ok=True)
+        raise
+
+
+def read_state():
+    try:
+        data = json.loads(STATE.read_text())
+    except (OSError, ValueError):
+        data = {}
+    return {'pulled': dict(data.get('pulled') or {}), 'private': dict(data.get('private') or {}),
+            'held': list(data.get('held') or [])}
+
+
+@contextmanager
+def state():
+    with lock('state'):
+        data = read_state()
+        yield data
+        write_private(STATE, json.dumps(data, sort_keys=True))
+
+
+APP_SQL = ("json_build_object('id',a.id,'sub',a.subscription_id,'name',a.name,'image',a.image,"
+           "'data_site',a.data_site,'data_dir',a.data_dir,'folders',a.folders,'opts',a.mount_opts,'stack',a.stack,"
+           "'command',a.command,'entrypoint',a.entrypoint,'env_keys',a.env_keys,'ports',a.ports,'volumes',a.volumes,"
+           "'memory_mb',a.memory_mb,'cpu_millis',a.cpu_millis,'restart',a.restart_policy,"
+           "'state',a.state,'desired',a.desired,'sub_status',s.status,'limits',s.limits,'addons',s.addon_limits,'project',s.quota_project,"
+           "'net_index',n.net_index,'web_port',a.web_port,'host',CASE WHEN d.status<>'deleted'"
+           " AND d.site_id IS NOT NULL THEN d.hostname END)")
+APP_FROM = (' FROM docker_apps a JOIN subscriptions s ON s.id=a.subscription_id'
+            ' LEFT JOIN docker_app_networks n ON n.subscription_id=a.subscription_id'
+            ' LEFT JOIN domains d ON d.id=a.domain_id')
+
+
+def with_pool(app):
+    app['pool'] = limits_core().limit_value(
+        limits_core().effective_limits(app.pop('limits', None), app.pop('addons', None)), 'max_docker_ram_mb')
+    return app
+
+
+def load_app(app_id):
+    raw = psql('SELECT ' + APP_SQL + APP_FROM + " WHERE a.id=:'id'::uuid;\n", id=app_id)
+    if not raw:
+        raise AppError('not_found', 'Uygulama bulunamadı')
+    return validate(with_pool(json.loads(raw)))
+
+
+def load_all():
+    rows = json.loads(psql("SELECT coalesce(json_agg(" + APP_SQL + "),'[]')" + APP_FROM + ';\n') or '[]')
+    return [with_pool(row) for row in rows]
+
+
+@functools.lru_cache(maxsize=1)
+def limits_core():
+    return load_module('katman_limits_core', LIMITS)
+
+
+def load_module(name, path):
+    loader = importlib.machinery.SourceFileLoader(name, path)
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    sys.dont_write_bytecode = True
+    loader.exec_module(module)
+    return module
+
+
+def validate(app):
+    """The API validates as well; nothing from the row is trusted here."""
+    def bad(what):
+        raise AppError('invalid', 'Geçersiz ayar: ' + what)
+    if not UUID_RE.match(str(app['id'])) or not UUID_RE.match(str(app['sub'])):
+        bad('kimlik')
+    if not NAME_RE.match(str(app['name'])):
+        bad('ad')
+    parse_image(app['image'])
+    if not isinstance(app['net_index'], int) or not 1 <= app['net_index'] <= 4094:
+        bad('ağ')
+    for words in (app['command'], app.get('entrypoint') or []):
+        if len(words) > 64 or any(not isinstance(c, str) or '\0' in c or len(c) > 4096 for c in words):
+            bad('komut')
+    if any(not KEY_RE.match(str(key)) for key in app['env_keys']):
+        bad('ortam değişkeni')
+    for port in app['ports']:
+        if (not isinstance(port.get('container'), int) or not 1 <= port['container'] <= 65535
+                or not isinstance(port.get('host'), int)
+                or not valid_host_port(port['host']) or not valid_outer(port)
+                or port.get('proto') not in ('tcp', 'udp')):
+            bad('port')
+    for path in app['volumes']:
+        if not valid_mount(path):
+            bad('klasör')
+    if app.get('data_site'):
+        if not UUID_RE.match(str(app['data_site'])) or not valid_rel(app.get('data_dir')):
+            bad('dosya yeri')
+        if not all(valid_rel(folder(app, path)) for path in app['volumes']):
+            bad('dosya yeri')
+    memory, cpu = app['memory_mb'], app['cpu_millis']                 # None = no limit of its own
+    if (memory is not None and not 64 <= int(memory) <= 16384) or (cpu is not None and not 100 <= int(cpu) <= 8000):
+        bad('kaynak')
+    if app['restart'] not in ('unless-stopped', 'on-failure', 'no'):
+        bad('yeniden başlatma')
+    return app
+
+
+def valid_host_port(port):
+    return any(low <= port <= high for low, high in PORT_BANDS) and port not in PORT_DENY
+
+
+def valid_outer(port):
+    """A public port the server itself uses only on 127.0.0.1 (8080, 3306 ...):
+    opened on the server's address, next to a closed port for sites and vhosts."""
+    return 'outer' not in port or (port.get('public') is True and type(port['outer']) is int
+                                   and any(low <= port['outer'] <= high for low, high in PORT_BANDS)
+                                   and port['outer'] not in PORT_NEVER)
+
+
+def outer_address():
+    """The server's own address on the network (no packet is sent)."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        probe.connect(('192.0.2.1', 9))
+        return probe.getsockname()[0]
+
+
+def option(app, path, name):
+    return ((app.get('opts') or {}).get(path) or {}).get(name) is True
+
+
+def valid_mount(path):
+    return (isinstance(path, str) and bool(MOUNT_RE.match(path)) and len(path) <= 200
+            and not any(part in ('.', '..') for part in path.split('/'))
+            and not any(path == deny or path.startswith(deny + '/') for deny in MOUNT_DENY))
+
+
+def valid_rel(rel):
+    return (isinstance(rel, str) and bool(REL_RE.match(rel)) and len(rel) <= 200
+            and rel != 'docker' and rel.split('/')[0] not in REL_DENY)
+
+
+def parse_image(image):
+    match = IMAGE_RE.match(str(image or ''))
+    if not match or len(image) > 255:
+        raise AppError('invalid', 'İmaj adı geçersiz (örnek: redis:7 ya da ghcr.io/ad/imaj:1.0)')
+    return match
+
+
+def container_name(app_id):
+    return 'kapp-' + app_id.replace('-', '')
+
+
+def network_name(sub_id):
+    return 'kapp-net-' + sub_id.replace('-', '')[:12]
+
+
+def bridge_name(net_index):
+    return 'kap%d' % net_index
+
+
+def subnet(net_index):
+    return '10.%d.%d.0/24' % (208 + net_index // 256, net_index % 256)
+
+
+def app_dir(app):
+    return DATA / app['sub'] / app['id']
+
+
+def volume_dir(app, path):
+    slug = re.sub(r'[^a-z0-9]+', '-', path.lower()).strip('-')[:40] or 'veri'
+    return app_dir(app) / (slug + '-' + hashlib.sha256(path.encode()).hexdigest()[:8])
+
+
+# -- folders in the site's storage -------------------------------------------
+#
+# <home>/storage/<folder>  --id-mapped, nosuid, nodev-->  MOUNTS/<app>/<name>  -->  container
+#
+# Without the id map a container root could leave a set-uid root program in a
+# directory the site user reaches, which is root on the whole server.
+
+def folder(app, path):
+    """Storage folder of one container path: the chosen one or a stable default."""
+    chosen = (app.get('folders') or {}).get(path)
+    if chosen:
+        return chosen
+    slug = re.sub(r'[^A-Za-z0-9_]+', '-', path).strip('-')[:40] or 'veri'
+    if '/' + slug.replace('-', '/') != path:                    # /a-b and /a/b stay apart
+        slug += '-' + hashlib.sha256(path.encode()).hexdigest()[:6]
+    return app['data_dir'] + '/' + slug
+
+
+def mount_point(app_id, site, path, rel):
+    return MOUNTS / app_id / hashlib.sha256('\0'.join((site, path, rel)).encode()).hexdigest()[:16]
+
+
+def walk(site, parts, create):
+    """(fd, uid, gid) of a folder below <home>/storage. Every step is opened
+    without following links, so a link planted by the site leads nowhere."""
+    user = 'ks' + site.replace('-', '')[:18]
+    if not UUID_RE.match(site):
+        raise AppError('invalid', 'Site geçersiz')
+    try:
+        account = pwd.getpwnam(user)
+    except KeyError:
+        raise AppError('not_found', 'Dosyaların durduğu site bulunamadı') from None
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    fd = os.open(HOME, flags)
+    try:
+        for index, part in enumerate([user, 'storage', *parts]):
+            try:
+                step = os.open(part, flags, dir_fd=fd)
+            except FileNotFoundError:
+                if index < 2 or not create:
+                    raise AppError('not_found', 'Klasör bulunamadı: ' + '/'.join(parts)) from None
+                os.mkdir(part, 0o750, dir_fd=fd)
+                step = os.open(part, flags, dir_fd=fd)
+                os.fchown(step, account.pw_uid, account.pw_gid)
+                os.fchmod(step, 0o755 if index == len(parts) + 1 else 0o750)
+            except OSError:
+                raise AppError('conflict', 'Depolama içinde “%s” bir klasör değil' % part) from None
+            os.close(fd)
+            fd = step
+            check_owner(os.fstat(fd), account.pw_uid, part, index >= 2)
+        return fd, account.pw_uid, account.pw_gid
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def check_owner(info, uid, name, containers=True):
+    if info.st_uid != uid and not (containers and ID_BASE <= info.st_uid < ID_BASE + 65536):
+        raise AppError('conflict', '“%s” bu siteye ait değil' % name)
+
+
+def open_folder(site, rel, create=True):
+    if not valid_rel(rel):
+        raise AppError('invalid', 'Klasör adı geçersiz')
+    return walk(site, rel.split('/'), create)
+
+
+def parent_of(site, rel, create=False):
+    """(fd of the folder that holds `rel`, last name, uid, gid)."""
+    if not valid_rel(rel):
+        raise AppError('invalid', 'Klasör adı geçersiz')
+    *parts, leaf = rel.split('/')
+    fd, uid, gid = walk(site, parts, create)
+    return fd, leaf, uid, gid
+
+
+def open_file(site, rel):
+    fd, leaf, uid, gid = parent_of(site, rel)
+    try:
+        # Docker would silently make a folder with this name instead.
+        item = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=fd)
+    except OSError:
+        raise AppError('not_found', '“%s” dosyası yok; önce oluşturun' % rel) from None
+    finally:
+        os.close(fd)
+    try:
+        info = os.fstat(item)
+        if not stat.S_ISREG(info.st_mode):
+            raise AppError('conflict', '“%s” bir dosya değil' % rel)
+        check_owner(info, uid, leaf)
+        return item, uid, gid
+    except BaseException:
+        os.close(item)
+        raise
+
+
+def id_map(uid, gid, inner_uid, inner_gid):
+    def part(kind, disk, inner):
+        rows = ['%s:%d:%d:1' % (kind, disk, inner)]
+        if inner:
+            rows.append('%s:%d:0:%d' % (kind, ID_BASE, inner))
+        if inner < 65535:
+            rows.append('%s:%d:%d:%d' % (kind, ID_BASE + inner + 1, inner + 1, 65535 - inner))
+        return rows
+    return ' '.join(part('u', uid, inner_uid) + part('g', gid, inner_gid))
+
+
+def mount_options(target):
+    """Options of the mount on `target`, None when there is none."""
+    found = None
+    for line in Path('/proc/self/mountinfo').read_text().splitlines():
+        field = line.split()
+        if field[4] == str(target):
+            found = field[5].split(',')
+    return found
+
+
+def same_folder(target, fd):
+    a, b = os.stat(target), os.fstat(fd)
+    return (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
+
+
+def attach(app_id, place):
+    """Bind every folder of `place`; returns {container path: mount point}."""
+    out = {}
+    for path, rel in place['folders'].items():
+        target = mount_point(app_id, place['site'], path, rel)
+        single = path in place.get('files', ())
+        fd, uid, gid = open_file(place['site'], rel) if single else open_folder(place['site'], rel)
+        try:
+            if mount_options(target) is not None:
+                if same_folder(target, fd):
+                    out[path] = target
+                    continue
+                run([UMOUNT, '--lazy', str(target)])            # folder was deleted and made again
+            drop_point(target)
+            target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            target.touch(mode=0o600) if single else target.mkdir(mode=0o700)
+            result = run([MOUNT, '--no-canonicalize', '--bind', '-o',
+                          'nosuid,nodev,X-mount.idmap=' + id_map(uid, gid, *place['ids']),
+                          '/proc/%d/fd/%d' % (os.getpid(), fd), str(target)])
+            options = mount_options(target) or []
+            if (result.returncode or not {'nosuid', 'nodev', 'idmapped'} <= set(options)
+                    or not same_folder(target, fd)):
+                if options:
+                    run([UMOUNT, '--lazy', str(target)])
+                drop_point(target)                              # Docker must not bind an empty stand-in
+                raise AppError('mount', 'Klasör bağlanamadı: %s %s' % (rel, clean(result.stderr, 200).strip()))
+            out[path] = target
+        finally:
+            os.close(fd)
+    return out
+
+
+def drop_point(target):
+    """Remove an unmounted (always empty) mount point."""
+    if target.is_dir():
+        target.rmdir()
+    else:
+        target.unlink(missing_ok=True)
+
+
+def detach(app_id, keep=()):
+    base = MOUNTS / app_id
+    if not base.is_dir():
+        return
+    for target in base.iterdir():
+        if target in keep:
+            continue
+        while mount_options(target) is not None:
+            if run([UMOUNT, '--lazy', str(target)]).returncode:
+                raise AppError('mount', 'Klasör ayrılamadı')
+        drop_point(target)
+    if not any(base.iterdir()):
+        base.rmdir()
+
+
+def read_place(app_id):
+    try:
+        return json.loads((PLACES / (app_id + '.json')).read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def save_place(app_id, place):
+    if place:
+        write_private(PLACES / (app_id + '.json'), json.dumps(place, sort_keys=True))
+    else:
+        (PLACES / (app_id + '.json')).unlink(missing_ok=True)
+        unfinished(app_id).unlink(missing_ok=True)
+
+
+def image_ids(app, image):
+    """(uid, gid) the image starts with."""
+    user, _, group = str((image.get('Config') or {}).get('User') or '0').partition(':')
+    if user in ('0', 'root'):
+        return 0, 0
+    lines = []
+    name = 'kapp-seed-%s-user' % app['id'].replace('-', '')
+    try:
+        docker('create', '--name', name, '--network', 'none', '--entrypoint', '/x', app['image'], timeout=120)
+        raw = docker('cp', name + ':/etc/passwd', '-', check=False).stdout
+        with tarfile.open(fileobj=io.BytesIO(raw)) as archive:
+            member = archive.next()
+            lines = archive.extractfile(member).read(65536).decode('utf-8', 'replace').splitlines()
+    except (AppError, tarfile.TarError, AttributeError, OSError):
+        pass
+    finally:
+        docker('rm', '--force', '--volumes', name, check=False)
+    row = next((x.split(':') for x in lines if x.count(':') >= 6 and user in x.split(':')[0:3:2]), None)
+    uid = int(row[2]) if row else int(user) if user.isdigit() else 0
+    gid = int(group) if group.isdigit() else int(row[3]) if row else 0
+    if not (0 <= uid <= 65535 and 0 <= gid <= 65535):
+        raise AppError('invalid', 'İmajın kullanıcı numarası desteklenmiyor')
+    return uid, gid
+
+
+def seed(app, index, source, path):
+    """Docker itself copies the image's content and ownership into an empty
+    volume; a throw-away container and a bind-backed volume do that once."""
+    name = 'kapp-seed-%s-%d' % (app['id'].replace('-', ''), index)
+    try:
+        docker('volume', 'create', '--driver', 'local', '--opt', 'type=none', '--opt', 'o=bind',
+               '--opt', 'device=' + str(source), name)
+        docker('create', '--name', name, '--network', 'none', '--volume', name + ':' + path,
+               app['image'], *(app['command'] or ['true']), timeout=300)
+    finally:
+        docker('rm', '--force', '--volumes', name, check=False)
+        docker('volume', 'rm', '--force', name, check=False)
+
+
+def prepare_storage(app, volumes, image, start_empty=False):
+    """(place, {path: mount point}, [(old folder, mount point)] still to copy)."""
+    before = read_place(app['id'])
+    ids = before['ids'] if before else list(image_ids(app, image))
+    place = {'site': app['data_site'], 'ids': ids, 'folders': {path: folder(app, path) for path in volumes},
+             'files': [path for path in volumes if option(app, path, 'file')]}
+    if before and not start_empty:
+        for old, rel in left_behind(before, place):
+            raise AppError('conflict', 'Yeni yer boş. Önce uygulamayı durdurup “%s” klasörünü oraya “%s” '
+                                       'adıyla taşıyın, sonra yeniden deneyin.' % (old, rel))
+    points, copies = attach(app['id'], place), []
+    clear_unfinished(app['id'], points)
+    for index, path in enumerate(volumes):
+        if path in place['files'] or any(points[path].iterdir()):
+            continue
+        old = volume_dir(app, path)
+        if not before and old.is_dir() and any(old.iterdir()):
+            copies.append((old, points[path]))
+            continue
+        if option(app, path, 'bind'):
+            continue                            # named by the user: starts as it is, like in Docker
+        seed(app, index, points[path], path)
+        info = points[path].stat()
+        if ids[0] and info.st_uid == 0 and not any(points[path].iterdir()):
+            os.chown(points[path], *ids)
+    return place, points, copies
+
+
+def left_behind(before, place):
+    """[(old, new)] folders whose files the new place does not have. The user
+    moves the files; an empty new place must not look like a data loss."""
+    out = []
+    for path, rel in place['folders'].items():
+        old = before['folders'].get(path)
+        if (old and path not in before.get('files', ()) and path not in place.get('files', ())
+                and (before['site'], old) != (place['site'], rel)
+                and has_files(before['site'], old) and not has_files(place['site'], rel)):
+            out.append((old, rel))
+    return out
+
+
+def has_files(site, rel):
+    try:
+        fd, _, _ = open_folder(site, rel, create=False)
+    except AppError:
+        return False
+    try:
+        return bool(os.listdir(fd))
+    finally:
+        os.close(fd)
+
+
+def unfinished(app_id):
+    return PLACES / (app_id + '.copying')
+
+
+def clear_unfinished(app_id, points):
+    """Empty the folders a broken copy left behind; the originals still exist."""
+    mark = unfinished(app_id)
+    if not mark.exists():
+        return
+    names = json.loads(mark.read_text())
+    for target in points.values():
+        if target.name in names:
+            for entry in target.iterdir():
+                shutil.rmtree(entry) if entry.is_dir() and not entry.is_symlink() else entry.unlink()
+    mark.unlink()
+
+
+def copy_old(app_id, copies):
+    """Copy into the new place while the application is stopped; the old folder
+    stays and is listed as unused. The mark goes when the deployment is done."""
+    if copies:
+        write_private(unfinished(app_id), json.dumps([target.name for _, target in copies]))
+    for old, target in copies:
+        result = run(['/usr/bin/cp', '--archive', '--', str(old) + '/.', str(target)], timeout=1200)
+        if result.returncode:
+            return 'Dosyalar yeni yerine kopyalanamadı: ' + clean(result.stderr, 200).strip()
+    return None
+
+
+def remove_storage(app):
+    """The application's own folder, and the project folder with the last
+    service of a compose project. Folders chosen elsewhere are never touched,
+    nor is one another application still uses."""
+    others = [item for item in load_all() if item['id'] != app['id'] and item.get('data_site') == app['data_site']]
+    wanted = [app['data_dir']]
+    project = app['data_dir'].rpartition('/')[0]
+    if app.get('stack') and project not in ('', 'docker') and not any(
+            item['sub'] == app['sub'] and item.get('stack') == app['stack'] for item in others):
+        wanted.append(project)
+    used = [rel for item in others for rel in (item['data_dir'], *(item.get('folders') or {}).values())]
+    for rel in wanted:
+        if any((other + '/').startswith(rel + '/') for other in used):
+            continue
+        try:
+            fd, leaf, _, _ = parent_of(app['data_site'], rel)
+        except AppError:
+            continue
+        try:
+            shutil.rmtree(leaf, dir_fd=fd)
+        except FileNotFoundError:
+            pass
+        finally:
+            os.close(fd)
+
+
+# -- helpers of the forms: what is there, make it, take it from the image ----
+
+def site_of_sub(sub_id, site):
+    if not UUID_RE.match(site) or psql("SELECT count(*) FROM domains WHERE subscription_id=:'sub'::uuid AND"
+                                       " site_id::text=:'site' AND status<>'deleted';\n", sub=sub_id, site=site) == '0':
+        raise AppError('not_found', 'Site bulunamadı')
+
+
+def look(site, rel):
+    try:
+        fd, leaf, _, _ = parent_of(site, rel)
+    except AppError as error:
+        return {'state': 'new'} if error.code == 'not_found' else {'state': 'error', 'message': error.message}
+    try:
+        info = os.stat(leaf, dir_fd=fd, follow_symlinks=False)
+        if stat.S_ISREG(info.st_mode):
+            return {'state': 'file', 'files': 1}
+        if not stat.S_ISDIR(info.st_mode):
+            return {'state': 'error', 'message': '“%s” bir bağlantı (link); klasör ya da dosya olmalı' % leaf}
+        step = os.open(leaf, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+        try:
+            return {'state': 'dir', 'files': len(os.listdir(step))}
+        finally:
+            os.close(step)
+    except FileNotFoundError:
+        return {'state': 'new'}
+    except OSError:
+        return {'state': 'error', 'message': '“%s” okunamadı' % leaf}
+    finally:
+        os.close(fd)
+
+
+def make_file(site, rel, content=b''):
+    fd, leaf, uid, gid = parent_of(site, rel, create=True)
+    try:
+        item = os.open(leaf, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=fd)
+    except FileExistsError:
+        raise AppError('conflict', '“%s” zaten var' % rel) from None
+    finally:
+        os.close(fd)
+    with os.fdopen(item, 'wb') as handle:
+        handle.write(content)
+        os.fchown(item, uid, gid)
+        os.fchmod(item, 0o644)
+
+
+def fill(sub_id, site, rel, single, image, path):
+    """Copy what the image has at `path` into the storage folder."""
+    if not valid_mount(path):
+        raise AppError('invalid', 'Konteynerdeki yol geçersiz')
+    ensure_image(image, False, sub_id)
+    if not single and look(site, rel).get('files'):
+        raise AppError('conflict', '“%s” boş değil; içindekilerin üstüne yazılmaz' % rel)
+    name = 'kapp-seed-fill-' + os.urandom(6).hex()
+    try:
+        docker('create', '--name', name, '--network', 'none', '--entrypoint', '/x', image, timeout=120)
+        if single:
+            code, raw = bounded([DOCKER, 'cp', '--follow-link', name + ':' + path, '-'], 60, limit=4 * MIB)
+            try:
+                with tarfile.open(fileobj=io.BytesIO(raw)) as archive:
+                    member = archive.next()
+                    data = archive.extractfile(member).read() if code == 0 and member.isreg() else None
+            except (tarfile.TarError, AttributeError, OSError):
+                data = None
+            if data is None:
+                raise AppError('not_found', 'İmajda böyle bir dosya yok: ' + path)
+            make_file(site, rel, data)
+            return
+        fd, uid, gid = open_folder(site, rel)
+        try:
+            source = subprocess.Popen([DOCKER, 'cp', name + ':' + path, '-'], stdin=subprocess.DEVNULL,
+                                      stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=ENV, cwd='/')
+            # As the site user: a link in the image or a race cannot lead out.
+            result = subprocess.run(['/usr/bin/tar', '--extract', '--no-same-owner', '--strip-components=1',
+                                     '--directory', '/proc/self/fd/%d' % fd], stdin=source.stdout, pass_fds=(fd,),
+                                    user=uid, group=gid, extra_groups=[], umask=0o022, capture_output=True,
+                                    timeout=300, env=ENV, cwd='/', check=False)
+            source.stdout.close()
+            if source.wait(timeout=30):
+                raise AppError('not_found', 'İmajda böyle bir klasör yok: ' + path)
+            if result.returncode:
+                raise AppError('internal', 'Dosyalar kopyalanamadı: ' + clean(result.stderr, 200).strip())
+        except subprocess.TimeoutExpired:
+            source.kill()
+            raise AppError('timeout', 'Kopyalama zaman aşımına uğradı') from None
+        finally:
+            os.close(fd)
+    finally:
+        docker('rm', '--force', '--volumes', name, check=False)
+
+
+def image_facts(sub_id, image):
+    """Ports and folders an image declares, without downloading it."""
+    parse_image(image)
+    local = inspect_image(image) if image in read_state()['pulled'] and image not in read_state()['private'] else None
+    config = (local or {}).get('Config')
+    if config is None:
+        check_registry(image)
+        result = docker(*client(auth_dir(sub_id), image), 'buildx', 'imagetools', 'inspect', '--format',
+                        '{{json .Image}}', image, timeout=40, check=False)
+        if result.returncode:
+            raise AppError('image', pull_error(clean(result.stderr)))
+        try:
+            data = json.loads(result.stdout)
+            config = ((data.get('linux/amd64') or data).get('config')) or {}
+        except (ValueError, AttributeError):
+            raise AppError('image', 'İmaj bilgisi okunamadı') from None
+    ports = []
+    for item in sorted(config.get('ExposedPorts') or {})[:10]:
+        port, _, proto = str(item).partition('/')
+        if port.isdigit() and proto in ('', 'tcp', 'udp'):
+            ports.append({'container': int(port), 'proto': proto or 'tcp'})
+    return {'ports': ports, 'volumes': [path.rstrip('/') for path in sorted(config.get('Volumes') or {})
+                                        if valid_mount(path.rstrip('/'))][:10]}
+
+
+def paths(sub_id, payload):
+    action, site = payload.get('action'), str(payload.get('site') or '')
+    if action == 'image':
+        return image_facts(sub_id, str(payload.get('image') or ''))
+    site_of_sub(sub_id, site)
+    if action == 'look':
+        return {'items': [look(site, str(rel)) for rel in (payload.get('rels') or [])[:200]]}
+    if action == 'moved':
+        app = load_app(str(payload.get('app') or ''))
+        before = read_place(app['id'])
+        if app['sub'] != sub_id or not before:
+            return {'left': []}
+        after = {**app, **{key: payload[key] for key in ('data_dir', 'folders', 'volumes') if key in payload}}
+        folders = {path: folder(after, path) for path in {*before['folders'], *after['volumes']}
+                   if path in after['volumes'] or path not in app['volumes']}
+        return {'left': left_behind(before, {'site': site, 'folders': folders})}
+    rel, single = str(payload.get('rel') or ''), payload.get('kind') == 'file'
+    if action == 'create' and single:
+        make_file(site, rel)
+    elif action == 'create':
+        os.close(open_folder(site, rel)[0])
+    elif action == 'fill':
+        fill(sub_id, site, rel, single, str(payload.get('image') or ''), str(payload.get('path') or ''))
+    else:
+        raise AppError('invalid', 'bilinmeyen işlem')
+    return look(site, rel)
+
+
+def stack_file(sub_id, name):
+    if not NAME_RE.match(str(name or '')):
+        raise AppError('invalid', 'Proje adı geçersiz')
+    return STACKS / sub_id / (name + '.json')
+
+
+def stack(sub_id, payload):
+    """The file may hold passwords: root only, never in the database."""
+    path = stack_file(sub_id, payload.get('name'))
+    if payload.get('action') == 'put':
+        write_private(path, json.dumps({key: str(payload.get(key) or '') for key in ('yaml', 'env')}))
+        if payload.get('previous') and payload['previous'] != payload['name']:
+            stack_file(sub_id, payload['previous']).unlink(missing_ok=True)
+        return {}
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {'yaml': None}
+
+
+# -- shared limit of applications without their own --------------------------
+
+def slice_name(sub_id):
+    return 'kapp-%s.slice' % sub_id.replace('-', '')[:12]
+
+
+def in_slice(app):
+    return app['memory_mb'] is None or app['cpu_millis'] is None
+
+
+def sync_slices(apps=None):
+    """Applications without a limit share what the plan's Docker memory pool
+    has left; the kernel holds the group to it."""
+    apps = load_all() if apps is None else apps
+    wanted = {}
+    for sub in {app['sub'] for app in apps if in_slice(app)}:
+        pool = next(app['pool'] for app in apps if app['sub'] == sub)
+        if not pool:                                                # unlimited plan: half of the server
+            pool = os.sysconf('SC_PHYS_PAGES') * os.sysconf('SC_PAGE_SIZE') // MIB // 2
+        own = sum(app['memory_mb'] for app in apps if app['sub'] == sub and not in_slice(app))
+        wanted[sub] = '%d %d' % (max(64, pool - own), max(100, 50 * (os.cpu_count() or 2)))
+    try:
+        current = json.loads(SLICES.read_text())
+    except (OSError, ValueError):
+        current = {}
+    if wanted == current:
+        return
+    for sub, text in wanted.items():
+        if current.get(sub) != text:
+            memory, cpu = text.split()
+            result = run(['/usr/bin/systemctl', 'set-property', slice_name(sub), 'MemoryMax=%sM' % memory,
+                          'MemorySwapMax=0', 'CPUQuota=%s%%' % cpu], timeout=30)
+            if result.returncode:
+                raise AppError('internal', 'Aboneliğin ortak RAM sınırı kurulamadı')
+    for sub in set(current) - set(wanted):
+        run(['/usr/bin/systemctl', 'stop', slice_name(sub)], timeout=30)
+        run(['/usr/bin/systemctl', 'revert', slice_name(sub)], timeout=30)
+    write_private(SLICES, json.dumps(wanted, sort_keys=True))
+
+
+def restore_mounts():
+    """Boot: works without the database, before Docker starts any container."""
+    errors = []
+    for path in sorted(PLACES.glob('*.json')) if PLACES.is_dir() else []:
+        place = read_place(path.stem)
+        if place and UUID_RE.match(path.stem):
+            try:
+                attach(path.stem, place)
+            except AppError as error:
+                errors.append(path.stem + ': ' + error.message[:200])
+    return {'errors': errors}
+
+
+def join_host_mounts():
+    """The control API runs in a private mount namespace; a bind made there
+    would be invisible to Docker."""
+    if os.readlink('/proc/self/ns/mnt') != os.readlink('/proc/1/ns/mnt'):
+        fd = os.open('/proc/1/ns/mnt', os.O_RDONLY | os.O_CLOEXEC)
+        os.setns(fd, os.CLONE_NEWNS)
+        os.close(fd)
+        os.chdir('/')
+
+
+def env_file(app_id):
+    return CONF / (app_id + '.env')
+
+
+def read_env(path):
+    values = {}
+    try:
+        lines = path.read_text().split('\n')
+    except OSError:
+        return values
+    for line in lines:
+        key, sep, value = line.partition('=')
+        if sep:
+            values[key] = value
+    return values
+
+
+def merge_env(app, incoming):
+    """Exactly env_keys; null or missing keeps the stored value."""
+    stored = read_env(env_file(app['id']))
+    incoming = incoming if isinstance(incoming, dict) else {}
+    out = {}
+    for key in app['env_keys']:
+        value = incoming.get(key)
+        if value is None:
+            value = stored.get(key, '')
+        if not isinstance(value, str) or re.search(r'[\r\n\0]', value) or len(value) > 8192:
+            raise AppError('invalid', 'Ortam değişkeni tek satır olmalı: ' + key)
+        out[key] = value
+    return out
+
+
+# -- images ------------------------------------------------------------------
+
+def free_mb():
+    info = os.statvfs('/var/lib/docker' if os.path.isdir('/var/lib/docker') else '/')
+    return info.f_bavail * info.f_frsize // MIB
+
+
+def check_registry(image):
+    """Never let dockerd open a connection to an internal address."""
+    host = parse_image(image).group('host')
+    if not host:
+        return
+    try:
+        found = {item[4][0] for item in socket.getaddrinfo(host, 443, proto=socket.IPPROTO_TCP)}
+    except OSError:
+        raise AppError('invalid', 'Kayıt defteri bulunamadı: ' + host) from None
+    if not found or any(not ipaddress.ip_address(a.split('%')[0]).is_global for a in found):
+        raise AppError('invalid', 'Bu kayıt defteri adresine izin verilmiyor: ' + host)
+
+
+def auth_dir(sub_id):
+    return AUTH / sub_id
+
+
+def read_auth(directory):
+    """{registry host: user name} stored by `docker login`."""
+    try:
+        auths = json.loads((directory / 'config.json').read_text()).get('auths') or {}
+    except (OSError, ValueError):
+        return {}
+    out = {}
+    for key, item in auths.items():
+        try:
+            user = base64.b64decode(item.get('auth') or '').decode().split(':', 1)[0]
+        except ValueError:
+            user = ''
+        out[HUB if key == HUB_KEY else key] = user
+    return out
+
+
+def registry_login(directory, host, username, password):
+    if host != HUB:
+        check_registry(str(host) + '/x')
+    if not re.match(r'\A[A-Za-z0-9_$][A-Za-z0-9_.@$+-]{0,127}\Z', str(username or '')):
+        raise AppError('invalid', 'Kullanıcı adı geçersiz')
+    if not isinstance(password, str) or not 1 <= len(password) <= 4096 or re.search(r'[\r\n\0]', password):
+        raise AppError('invalid', 'Parola ya da erişim anahtarı geçersiz')
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    result = run([DOCKER, '--config', str(directory), 'login', '--username', username, '--password-stdin',
+                  HUB_KEY if host == HUB else host], timeout=60, stdin=password.encode())
+    if result.returncode:
+        raise AppError('invalid', 'Depoya giriş yapılamadı. Adresi, kullanıcı adını ve parolayı denetleyin.')
+
+
+def registry_logout(directory, host):
+    if host not in read_auth(directory):
+        raise AppError('not_found', 'Depo kaydı bulunamadı')
+    docker('--config', str(directory), 'logout', HUB_KEY if host == HUB else host)
+
+
+def registry(sub_id, payload):
+    directory, action = auth_dir(sub_id), payload.get('action')
+    if action == 'add':
+        if len(read_auth(directory)) >= 10:
+            raise AppError('conflict', 'En çok 10 depo eklenebilir')
+        registry_login(directory, payload.get('host'), payload.get('username'), payload.get('password'))
+    elif action == 'remove':
+        registry_logout(directory, payload.get('host'))
+        # A private image needs its login again from now on.
+        with state() as saved:
+            saved['private'] = {ref: [s for s in subs if s != sub_id] for ref, subs in saved['private'].items()}
+    elif action != 'list':
+        raise AppError('invalid', 'bilinmeyen işlem')
+    return {'registries': [{'host': h, 'username': u} for h, u in sorted(read_auth(directory).items())]}
+
+
+def client(directory, image):
+    """Docker client options with the login for the registry of this image."""
+    host = parse_image(image).group('host') or HUB
+    return ['--config', str(directory)] if directory and host in read_auth(directory) else []
+
+
+def pull_error(text):
+    low = text.lower()
+    if 'toomanyrequests' in low or 'rate limit' in low:
+        return 'Docker Hub indirme sınırına ulaşıldı; bir süre sonra yeniden deneyin.'
+    if any(k in low for k in ('denied', 'unauthorized', 'not found', 'manifest unknown', 'no such manifest')):
+        return 'İmaj bulunamadı ya da herkese açık değil. Adı ve etiketi denetleyin.'
+    return 'İmaj alınamadı: ' + text.strip()[-200:]
+
+
+def image_size(image, options=()):
+    """Compressed bytes of the amd64 image from its manifest."""
+    def manifest(reference):
+        result = docker(*options, 'manifest', 'inspect', reference, timeout=60, check=False)
+        if result.returncode:
+            raise AppError('image', pull_error(clean(result.stderr)))
+        try:
+            return json.loads(result.stdout)
+        except ValueError:
+            raise AppError('image', 'İmaj bilgisi okunamadı') from None
+    data = manifest(image)
+    if 'layers' not in data:
+        for item in data.get('manifests') or []:
+            platform = item.get('platform') or {}
+            if platform.get('os') == 'linux' and platform.get('architecture') == 'amd64':
+                match = parse_image(image)
+                base = ((match.group('host') + '/') if match.group('host') else '') + match.group('path')
+                data = manifest(base + '@' + str(item.get('digest')))
+                break
+        else:
+            raise AppError('image', 'İmajın bu sunucuya uygun (linux/amd64) sürümü yok')
+    return sum(int(layer.get('size') or 0) for layer in data.get('layers') or [])
+
+
+def inspect_image(image):
+    result = docker('image', 'inspect', image, check=False)
+    if result.returncode:
+        return None
+    data = json.loads(result.stdout)
+    return data[0] if data else None
+
+
+def pull_image(image, options=()):
+    """`docker pull`, stopped before it can fill the disk."""
+    RUN.mkdir(mode=0o700, exist_ok=True)
+    with tempfile.TemporaryFile(dir=str(RUN)) as err:
+        process = subprocess.Popen([DOCKER, *options, 'pull', '--quiet', '--platform', 'linux/amd64', image],
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err,
+                                   env=ENV, cwd='/')
+        deadline = time.monotonic() + PULL_TIMEOUT
+        reason = None
+        while process.poll() is None:
+            if time.monotonic() > deadline:
+                reason = 'İmaj indirme zaman aşımına uğradı'
+            elif free_mb() < MIN_FREE_MB // 2:
+                reason = 'Disk dolmak üzere; imaj indirme durduruldu'
+            if reason:
+                process.kill()
+                process.wait()
+                raise AppError('image', reason)
+            time.sleep(0.5)
+        if process.returncode:
+            err.seek(0)
+            raise AppError('image', pull_error(clean(err.read(4096))))
+
+
+def ensure_image(image, force, sub_id=None):
+    """Local image metadata, pulling when needed. Images a site runtime uses
+    are never recorded as ours, so cleanup cannot remove them. An image pulled
+    with a login is not lent to other subscriptions: they must pass the
+    registry's own check first."""
+    local, saved_state = inspect_image(image), read_state()
+    owners = saved_state['private'].get(image)
+    if local and not force and image in saved_state['pulled'] and (owners is None or sub_id in owners):
+        return local
+    check_registry(image)
+    options = client(auth_dir(sub_id) if sub_id else None, image)
+    size = image_size(image, options)
+    if size > MAX_PULL_MB * MIB:
+        raise AppError('image', 'İmaj çok büyük (%d MB sıkıştırılmış; sınır %d MB)' % (size // MIB, MAX_PULL_MB))
+    if free_mb() - 4 * size // MIB < MIN_FREE_MB and not local:
+        raise AppError('disk', 'Sunucuda bu imaj için yeterli boş disk yok')
+    with lock('pull', timeout=PULL_TIMEOUT):
+        before = {line for line in docker('image', 'ls', '-aq', '--no-trunc').stdout.decode().split()}
+        pull_image(image, options)
+    data = inspect_image(image)
+    if not data:
+        raise AppError('image', 'İmaj indirildi ama okunamadı')
+    with state() as saved:
+        owned = {value for value in saved['pulled'].values() if value}
+        if data['Id'] not in before or data['Id'] in owned:
+            saved['pulled'][image] = data['Id']
+            if local and local['Id'] != data['Id'] and local['Id'] in owned:
+                saved['pulled'].setdefault('old:' + local['Id'], local['Id'])
+        elif image not in saved['pulled']:
+            saved['pulled'][image] = ''     # shared with the panel: usable, never removed
+        if options:
+            saved['private'][image] = sorted(set(saved['private'].get(image) or []) | {sub_id})
+        else:
+            saved['private'].pop(image, None)     # anybody can pull it
+    return data
+
+
+def cleanup_images(gone=None):
+    """Remove images this feature pulled that no application refers to. `gone`:
+    the application or subscription being deleted; its rows still exist."""
+    wanted = {item['image'] for item in load_all() if gone not in (item['id'], item['sub'])}
+    with state() as saved:
+        for ref, image_id in list(saved['pulled'].items()):
+            if ref in wanted:
+                continue
+            if image_id and image_id not in {v for k, v in saved['pulled'].items() if k in wanted}:
+                # Without -f Docker refuses while any container still uses it.
+                target = image_id if ref.startswith('old:') else ref
+                result = docker('image', 'rm', target, timeout=120, check=False)
+                if result.returncode and b'No such image' not in result.stderr:
+                    continue
+            del saved['pulled'][ref]
+            saved['private'].pop(ref, None)
+
+
+# -- network -----------------------------------------------------------------
+
+def render_firewall(indexes):
+    lines = ['table inet katman_apps {}', 'delete table inet katman_apps', 'table inet katman_apps {',
+             '  set private4 { type ipv4_addr; flags interval; elements = { %s } }' % ', '.join(PRIVATE_V4),
+             '  set private6 { type ipv6_addr; flags interval; elements = { %s } }' % ', '.join(PRIVATE_V6),
+             '  chain forward {',
+             '    type filter hook forward priority filter - 2; policy accept;',
+             '    iifname != "kap*" accept',
+             '    ct state established,related accept']
+    for index in sorted(set(indexes)):
+        lines.append('    iifname "%s" oifname "%s" accept' % (bridge_name(index), bridge_name(index)))
+    # The administrator's own networks (cloudpanel-docker-admin), same rules.
+    for index in range(1, ADMIN_NETWORKS + 1):
+        lines.append('    iifname "kapa%d" oifname "kapa%d" accept' % (index, index))
+    lines += ['    ip daddr @private4 counter reject',
+              '    ip6 daddr @private6 counter reject',
+              '    tcp dport 25 counter reject with tcp reset',
+              '  }',
+              '  chain input {',
+              '    type filter hook input priority filter - 2; policy accept;',
+              '    iifname != "kap*" accept',
+              '    ct state established,related accept',
+              '    tcp dport { %s } accept' % ', '.join(str(p) for p in HOST_TCP),
+              '    counter drop',
+              '  }', '}']
+    return '\n'.join(lines) + '\n'
+
+
+def load_firewall():
+    result = run([NFT, '-f', str(RULES)], timeout=30)
+    if result.returncode:
+        raise AppError('firewall', 'Ağ kuralları yüklenemedi: ' + clean(result.stderr).strip()[:200])
+
+
+def sync_firewall():
+    raw = psql("SELECT coalesce(json_agg(net_index),'[]') FROM docker_app_networks;\n")
+    text = render_firewall(json.loads(raw or '[]'))
+    with lock('firewall'):
+        current = RULES.read_text() if RULES.exists() else ''
+        live = run([NFT, 'list', 'table', 'inet', 'katman_apps'], timeout=30).returncode == 0
+        if text != current:
+            write_private(RULES, text)
+        if text != current or not live:
+            load_firewall()
+
+
+def sync_access():
+    """Tell the egress wall which 127.0.0.1 ports each site user may use: those
+    of the applications in its own subscription. Without this a PHP site could
+    not reach the Redis its owner installed next to it."""
+    rows = json.loads(psql(
+        "SELECT coalesce(json_agg(json_build_object('site',d.site_id,'ports',a.ports)),'[]')"
+        " FROM docker_apps a JOIN subscriptions s ON s.id=a.subscription_id AND s.status='active'"
+        " JOIN (SELECT DISTINCT subscription_id,site_id FROM domains WHERE status<>'deleted' AND site_id IS NOT NULL) d"
+        " ON d.subscription_id=a.subscription_id WHERE a.state<>'removing';\n") or '[]')
+    wanted = {}
+    for row in rows:
+        if UUID_RE.match(str(row['site'])):
+            ports = wanted.setdefault('ks' + row['site'].replace('-', '')[:18], set())
+            ports |= {int(p['host']) for p in row['ports'] if p['proto'] == 'tcp'}
+    text = json.dumps({user: sorted(ports) for user, ports in sorted(wanted.items()) if ports}, sort_keys=True)
+    with lock('access'):
+        if text == (ACCESS.read_text() if ACCESS.exists() else '{}'):
+            return
+        write_private(ACCESS, text)
+        if run([EGRESS, 'sync'], timeout=60).returncode not in (0, 3):
+            ACCESS.unlink(missing_ok=True)           # differs again: the next run retries
+            raise AppError('internal', 'Site erişim kuralları yüklenemedi')
+
+
+def ensure_network(app):
+    sync_firewall()                      # rules first: never an unfiltered bridge
+    name = network_name(app['sub'])
+    if docker('network', 'inspect', name, check=False).returncode == 0:
+        return name
+    docker('network', 'create', '--driver', 'bridge', '--subnet', subnet(app['net_index']),
+           '--opt', 'com.docker.network.bridge.name=' + bridge_name(app['net_index']),
+           '--label', 'katman.sub=' + app['sub'], name)
+    return name
+
+
+# -- containers --------------------------------------------------------------
+
+def inspect(name, size=False):
+    result = docker('container', 'inspect', *(['--size'] if size else []), name, check=False)
+    if result.returncode:
+        return None
+    data = json.loads(result.stdout)
+    return data[0] if data else None
+
+
+def root_device():
+    """Whole-disk device of the Docker file system (cgroup io limits need it)."""
+    try:
+        device = os.stat('/var/lib/docker').st_dev
+        node = Path('/sys/dev/block/%d:%d' % (os.major(device), os.minor(device))).resolve()
+        if (node / 'partition').exists():
+            node = node.parent
+        path = '/dev/' + node.name
+        return path if os.path.exists(path) else None
+    except OSError:
+        return None
+
+
+def create_argv(app, name, network, env_path, volumes, device=None, points=None):
+    argv = ['create', '--name', name, '--hostname', app['name'],
+            '--network', network, '--network-alias', app['name'],
+            '--dns', '1.1.1.1', '--dns', '8.8.8.8',
+            '--restart', 'on-failure:5' if app['restart'] == 'on-failure' else app['restart'],
+            '--pids-limit', '512', '--cap-drop', 'ALL']
+    if app['memory_mb'] is not None:
+        memory = '%dm' % int(app['memory_mb'])
+        argv += ['--memory', memory, '--memory-swap', memory]
+    if app['cpu_millis'] is not None:
+        argv += ['--cpus', '%.3f' % (int(app['cpu_millis']) / 1000)]
+    if in_slice(app):
+        argv += ['--cgroup-parent', slice_name(app['sub'])]
+    for capability in CAPABILITIES:
+        argv += ['--cap-add', capability]
+    argv += ['--security-opt', 'no-new-privileges',
+             '--log-driver', 'json-file', '--log-opt', 'max-size=2m', '--log-opt', 'max-file=2',
+             '--label', 'katman.app=' + app['id'], '--label', 'katman.sub=' + app['sub'],
+             '--env-file', str(env_path)]
+    if device:
+        argv += ['--device-write-bps', '%s:%d' % (device, WRITE_BPS)]
+    for port in app['ports']:
+        address = '0.0.0.0' if port.get('public') is True and 'outer' not in port else '127.0.0.1'
+        if 'outer' in port:
+            argv += ['--publish', '%s:%d:%d/%s' % (outer_address(), port['outer'], port['container'], port['proto'])]
+        argv += ['--publish', '%s:%d:%d/%s' % (address, port['host'], port['container'], port['proto'])]
+    for path in volumes:
+        argv += ['--mount', 'type=bind,source=%s,target=%s%s' % (
+            (points or {}).get(path) or volume_dir(app, path), path, ',readonly' if option(app, path, 'ro') else '')]
+    entry = app.get('entrypoint') or []
+    if entry:
+        argv += ['--entrypoint', entry[0]]
+    return argv + [app['image'], *entry[1:], *app['command']]
+
+
+def all_volumes(app, image):
+    """User folders plus every VOLUME of the image, so nothing persistent lands
+    in an anonymous Docker volume outside the quota."""
+    paths = list(app['volumes'])
+    auto = []
+    for path in sorted(((image.get('Config') or {}).get('Volumes') or {})):
+        path = path.rstrip('/')
+        if path not in paths and valid_mount(path):
+            auto.append(path)
+    return paths + auto, auto
+
+
+def prepare_volumes(app, volumes, image):
+    base = DATA / app['sub']
+    DATA.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(DATA, 0o700)
+    fresh_base = not base.exists()
+    base.mkdir(mode=0o700, exist_ok=True)
+    if fresh_base and app.get('project'):
+        # Before any file exists: everything below inherits the quota project.
+        result = run([QUOTA, 'assign'], stdin=json.dumps(
+            {'project': int(app['project']), 'paths': [str(base)]}).encode())
+        if result.returncode:
+            raise AppError('quota', 'Disk kotası uygulanamadı')
+    app_dir(app).mkdir(mode=0o700, exist_ok=True)
+    user = str((image.get('Config') or {}).get('User') or '').split(':')[0]
+    for index, path in enumerate(volumes):
+        target = volume_dir(app, path)
+        if target.exists():
+            continue
+        target.mkdir()
+        os.chmod(target, 0o755)
+        try:
+            seed(app, index, target, path)
+        except AppError:
+            shutil.rmtree(target, ignore_errors=True)
+            raise
+        info = target.stat()
+        if user.isdigit() and int(user) and info.st_uid == 0 and not any(target.iterdir()):
+            os.chown(target, int(user), int(user))
+
+
+def settle(name, one_shot):
+    """None when the container stays up, else the reason."""
+    deadline = time.monotonic() + SETTLE_SECONDS
+    while True:
+        meta = inspect(name)
+        if not meta:
+            return 'Konteyner oluşmadı'
+        current = meta.get('State') or {}
+        if current.get('Status') == 'exited' and one_shot and current.get('ExitCode') == 0:
+            return None
+        if meta.get('RestartCount') or current.get('Restarting') or current.get('Status') in ('exited', 'dead'):
+            why = ' (bellek yetmedi)' if current.get('OOMKilled') else ''
+            _, tail = bounded([DOCKER, 'logs', '--tail', '15', name], 15, limit=1500)
+            return 'Uygulama açılır açılmaz kapandı, çıkış kodu %s%s.\n%s' % (
+                current.get('ExitCode'), why, clean(tail, 1200).strip())
+        if time.monotonic() > deadline:
+            return None if current.get('Status') == 'running' else 'Uygulama başlamadı'
+        time.sleep(0.5)
+
+
+def deploy(app_id, payload):
+    app = load_app(app_id)
+    if app['sub_status'] != 'active':
+        raise AppError('conflict', 'Abonelik etkin değil')
+    env = merge_env(app, payload.get('env'))
+    image = ensure_image(app['image'], payload.get('pull') is True, app['sub'])
+    volumes, auto = all_volumes(app, image)
+    network = ensure_network(app)
+    sync_access()                        # before the port opens: a reused port changes owner here
+    place, points, copies = None, None, []
+    if app.get('data_site'):
+        place, points, copies = prepare_storage(app, volumes, image, payload.get('start_empty') is True)
+    else:
+        prepare_volumes(app, volumes, image)
+    if in_slice(app):
+        sync_slices()
+    name, fresh, old = (container_name(app_id) + suffix for suffix in ('', '-new', '-old'))
+    next_env = CONF / (app_id + '.env.next')
+    write_private(next_env, ''.join('%s=%s\n' % item for item in env.items()))
+    warning = None
+    try:
+        docker('rm', '--force', '--volumes', fresh, check=False)
+        if inspect(old):
+            # An interrupted deployment: the previous container is the good one.
+            if inspect(name):
+                docker('rm', '--force', '--volumes', name, check=False)
+            docker('rename', old, name)
+        docker(*create_argv(app, fresh, network, next_env, volumes, root_device(), points), timeout=300)
+        previous = inspect(name)
+        was_running = bool(previous and ((previous.get('State') or {}).get('Running') or payload.get('was_running') is True))
+        if previous:
+            docker('stop', '--time', '15', name, check=False)
+            docker('rename', name, old)
+        docker('rename', fresh, name)
+        problem = copy_old(app_id, copies)
+        if not problem:
+            started = docker('start', name, check=False)
+            problem = (clean(started.stderr).strip() if started.returncode
+                       else settle(name, app['restart'] == 'no'))
+        if problem:
+            taken = re.search(r':(\d+)(?:/\w+)?:? .*(?:already allocated|address already in use)', problem)
+            if taken:
+                problem = 'Sunucuda %s portu başka bir program tarafından kullanılıyor; başka port seçin' % taken.group(1)
+            if previous:
+                docker('rm', '--force', '--volumes', name, check=False)
+                docker('rename', old, name)
+                if was_running:
+                    docker('start', name, check=False)
+                clear_unfinished(app_id, points or {})
+            else:
+                docker('stop', '--time', '5', name, check=False)     # kept so its logs stay readable
+                os.replace(next_env, env_file(app_id))
+                save_place(app_id, place)
+            raise AppError('start_failed', problem, rolled_back=bool(previous))
+        os.replace(next_env, env_file(app_id))
+        save_place(app_id, place)
+        unfinished(app_id).unlink(missing_ok=True)
+        if previous:
+            docker('rm', '--force', '--volumes', old, check=False)
+        detach(app_id, keep=set((points or {}).values()))
+    finally:
+        next_env.unlink(missing_ok=True)
+        docker('rm', '--force', '--volumes', fresh, check=False)
+    release_hold(app_id)
+    try:
+        sync_vhosts()
+    except Exception as error:  # noqa: BLE001 - the application itself is up
+        warning = 'Alan adı bağlanamadı: ' + str(getattr(error, 'message', 'nginx'))[:200]
+    cleanup_images()
+    exposed = sorted((image.get('Config') or {}).get('ExposedPorts') or {})
+    digests = image.get('RepoDigests') or []
+    return {'image_id': image['Id'][7:19], 'digest': (digests[0].split('@')[-1] if digests else None),
+            'size_bytes': int(image.get('Size') or 0), 'exposed': exposed[:20],
+            'auto_volumes': auto, 'warning': warning}
+
+
+def release_hold(app_id):
+    with state() as saved:
+        saved['held'] = [item for item in saved['held'] if item != app_id]
+
+
+def simple(verb, app_id):
+    app = load_app(app_id)
+    name = container_name(app_id)
+    if not inspect(name):
+        raise AppError('not_found', 'Konteyner yok; uygulamayı yeniden kurun')
+    if verb == 'stop':
+        docker('stop', '--time', '15', name, timeout=60)
+        release_hold(app_id)
+        return {}
+    if app['sub_status'] != 'active':
+        raise AppError('conflict', 'Abonelik etkin değil')
+    sync_firewall()
+    place = read_place(app_id)
+    if verb == 'restart':
+        docker('stop', '--time', '15', name, timeout=60)
+    if place:
+        attach(app_id, place)            # a folder that was deleted and made again is picked up here
+    docker('start', name, timeout=90)
+    problem = settle(name, app['restart'] == 'no')
+    if problem:
+        raise AppError('start_failed', problem)
+    return {}
+
+
+def remove_containers(app_id):
+    for suffix in ('', '-new', '-old'):
+        name = container_name(app_id) + suffix
+        docker('rm', '--force', '--volumes', name, timeout=90, check=False)
+        if inspect(name):
+            raise AppError('docker_failed', 'Konteyner kaldırılamadı')
+
+
+def forget(app_id):
+    env_file(app_id).unlink(missing_ok=True)
+    (CONF / (app_id + '.env.next')).unlink(missing_ok=True)
+    save_place(app_id, None)
+    release_hold(app_id)
+
+
+def remove(app_id, files=False):
+    app = load_app(app_id)
+    sync_vhosts(exclude=app_id)
+    remove_containers(app_id)
+    detach(app_id)
+    if app_dir(app).exists():
+        shutil.rmtree(app_dir(app))
+    if app.get('data_site') and files:
+        remove_storage(app)
+    if app.get('stack') and not any(item['id'] != app_id and item['sub'] == app['sub'] and item['stack'] == app['stack']
+                                    for item in load_all()):
+        stack_file(app['sub'], app['stack']).unlink(missing_ok=True)
+    forget(app_id)
+    return {}
+
+
+def destroy_sub(sub_id):
+    apps = [item for item in load_all() if item['sub'] == sub_id]
+    for item in apps:
+        with lock(item['id'], timeout=30):
+            sync_vhosts(exclude=item['id'])
+            remove_containers(item['id'])
+            detach(item['id'])
+            forget(item['id'])
+    name = network_name(sub_id)
+    if docker('network', 'inspect', name, check=False).returncode == 0:
+        docker('network', 'rm', name)
+    if (DATA / sub_id).exists():
+        shutil.rmtree(DATA / sub_id)
+    shutil.rmtree(auth_dir(sub_id), ignore_errors=True)
+    shutil.rmtree(STACKS / sub_id, ignore_errors=True)
+    return {'removed': len(apps)}
+
+
+def cgroup(meta):
+    parent = (meta.get('HostConfig') or {}).get('CgroupParent') or ''
+    base = 'kapp.slice/' + parent if re.match(r'\Akapp-[0-9a-f]{12}\.slice\Z', parent) else 'system.slice'
+    return Path('/sys/fs/cgroup/%s/docker-%s.scope' % (base, meta['Id']))
+
+
+def cpu_usec(meta):
+    try:
+        for line in (cgroup(meta) / 'cpu.stat').read_text().splitlines():
+            if line.startswith('usage_usec '):
+                return int(line.split()[1])
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def memory_bytes(meta):
+    try:
+        used = int((cgroup(meta) / 'memory.current').read_text())
+        for line in (cgroup(meta) / 'memory.stat').read_text().splitlines():
+            if line.startswith('inactive_file '):
+                used -= int(line.split()[1])
+        return max(0, used)
+    except (OSError, ValueError):
+        return None
+
+
+def listening(meta):
+    """TCP ports open inside the container; ``local`` = only on its own loopback."""
+    pid, ports = (meta.get('State') or {}).get('Pid'), {}
+    if not pid:
+        return None
+    for table in ('tcp', 'tcp6'):
+        try:
+            lines = Path('/proc/%d/net/%s' % (int(pid), table)).read_text().splitlines()[1:]
+        except (OSError, ValueError):
+            continue
+        for line in lines:
+            field = line.split()
+            address, port = field[1].rsplit(':', 1)
+            if field[3] != '0A' or address == '0B00007F':          # Docker's own DNS
+                continue
+            local = address[-8:].endswith('7F') and (len(address) == 8 or address[:24] == '0000000000000000FFFF0000') \
+                or address == '00000000000000000000000001000000'
+            ports[int(port, 16)] = ports.get(int(port, 16), True) and local
+    return [{'port': port, 'local': local} for port, local in sorted(ports.items())][:30]
+
+
+def list_sub(sub_id):
+    names = docker('ps', '-a', '--filter', 'label=katman.sub=' + sub_id,
+                   '--format', '{{.Names}}').stdout.decode().split()
+    names = [n for n in names if re.match(r'\Akapp-[0-9a-f]{32}\Z', n)]
+    if not names:
+        return {'apps': {}}
+    result = docker('container', 'inspect', *names, check=False)
+    metas = json.loads(result.stdout or b'[]')
+    first, began = {m['Id']: cpu_usec(m) for m in metas}, time.monotonic()
+    if any(v is not None for v in first.values()):
+        time.sleep(0.25)
+    out = {}
+    for meta in metas:
+        current = meta.get('State') or {}
+        after = cpu_usec(meta)
+        cpu = None
+        if after is not None and first[meta['Id']] is not None:
+            cpu = round((after - first[meta['Id']]) / 1e4 / (time.monotonic() - began), 1)
+        out[(meta['Config'].get('Labels') or {}).get('katman.app', '')] = {
+            'status': current.get('Status'), 'exit_code': current.get('ExitCode'),
+            'oom': bool(current.get('OOMKilled')), 'restarts': meta.get('RestartCount'),
+            'listening': listening(meta) if current.get('Running') else None,
+            'started_at': current.get('StartedAt'), 'container_id': meta['Id'][:12],
+            'ip': next((n.get('IPAddress') for n in ((meta.get('NetworkSettings') or {}).get('Networks')
+                                                     or {}).values()), None), 'health': (current.get('Health') or {}).get('Status'),
+            'memory_bytes': memory_bytes(meta) if current.get('Running') else None, 'cpu_percent': cpu}
+    return {'apps': out}
+
+
+def folder_bytes(path):
+    code, raw = bounded(['/usr/bin/du', '-s', '-B1', '--', str(path)], 20, limit=4096)
+    found = re.search(rb'^(\d+)\s', raw, re.M) if code is not None else None
+    return int(found.group(1)) if found else None
+
+
+def volumes(sub_id):
+    """Every folder on disk, also those a later edit no longer uses."""
+    out = []
+    for app in load_all():
+        if app['sub'] != sub_id:
+            continue
+        place = read_place(app['id']) or {'folders': {}}
+        for path, rel in place['folders'].items():
+            target = mount_point(app['id'], place['site'], path, rel)
+            out.append({'app_id': app['id'], 'app': app['name'], 'dir': rel, 'path': path, 'storage': True,
+                        'ro': option(app, path, 'ro'), 'file': path in place.get('files', ()),
+                        'bytes': folder_bytes(target) if target.exists() else None})
+        if not app_dir(app).is_dir():
+            continue
+        used = {}
+        meta = inspect(container_name(app['id'])) or {}
+        for mount in meta.get('Mounts') or []:
+            used[os.path.basename(str(mount.get('Source') or ''))] = mount.get('Destination')
+        for entry in sorted(os.scandir(app_dir(app)), key=lambda item: item.name):
+            if entry.is_dir(follow_symlinks=False):
+                out.append({'app_id': app['id'], 'app': app['name'], 'dir': entry.name,
+                            'path': used.get(entry.name), 'bytes': folder_bytes(entry.path)})
+    return {'volumes': out}
+
+
+def volume_remove(app_id, payload):
+    app, name = load_app(app_id), str(payload.get('dir') or '')
+    target = app_dir(app) / name
+    if not re.match(r'\A[a-z0-9][a-z0-9-]{0,60}\Z', name) or not target.is_dir() or target.is_symlink():
+        raise AppError('not_found', 'Klasör bulunamadı')
+    meta = inspect(container_name(app_id)) or {}
+    if (any(str(m.get('Source')) == str(target) for m in meta.get('Mounts') or [])
+            or name in {volume_dir(app, path).name for path in app['volumes']}):
+        raise AppError('conflict', 'Bu klasör uygulama tarafından kullanılıyor')
+    shutil.rmtree(target)
+    return {}
+
+
+def read_logs(name, payload, most=1000):
+    """Newest lines of one container; a search looks through the whole range."""
+    lines, search = payload.get('lines', 200), payload.get('search') or ''
+    if isinstance(lines, bool) or not isinstance(lines, int) or not 1 <= lines <= most:
+        raise AppError('invalid', 'Satır sayısı 1-%d olmalı' % most)
+    if not isinstance(search, str) or len(search) > 200 or re.search(r'[\r\n\0]', search):
+        raise AppError('invalid', 'Aranan metin geçersiz')
+    argv = [DOCKER, 'logs', '--timestamps', '--tail', 'all' if search else str(lines)]
+    for key in ('since', 'until'):
+        value = payload.get(key)
+        if value is not None:
+            if not isinstance(value, str) or not TIME_RE.match(value):
+                raise AppError('invalid', 'Tarih geçersiz')
+            argv += ['--' + key, value]
+    code, raw = bounded([*argv, name], 20, keep=search.lower().encode() or None)
+    if code:
+        raise AppError('not_found', 'Konteyner yok; günlük alınamadı')
+    text = clean(raw, OUTPUT_MAX)
+    return {'text': '\n'.join(text.splitlines()[-lines:]) + '\n' if search and text else text}
+
+
+def logs(app_id, payload):
+    load_app(app_id)
+    return read_logs(container_name(app_id), payload)
+
+
+def describe(meta, image=None):
+    """Readable settings. Variables the image ships with keep their value;
+    everything set at install time may be a password: name only."""
+    config, host = meta.get('Config') or {}, meta.get('HostConfig') or {}
+    base, net = (image or {}).get('Config') or {}, meta.get('NetworkSettings') or {}
+    shipped = set(base.get('Env') or [])
+    env = []
+    for item in config.get('Env') or []:
+        key, _, value = str(item).partition('=')
+        env.append({'key': key, 'value': value if item in shipped else None})
+    return {
+        'image': config.get('Image'), 'image_id': str(meta.get('Image') or '')[:71],
+        'image_created': (image or {}).get('Created'), 'platform': (image or {}).get('Architecture'),
+        'entrypoint': config.get('Entrypoint') or [], 'command': config.get('Cmd') or [],
+        'workdir': config.get('WorkingDir') or '/', 'user': config.get('User') or 'root',
+        'exposed': sorted(config.get('ExposedPorts') or {}), 'env': env,
+        'health': [str(x) for x in (config.get('Healthcheck') or {}).get('Test') or []],
+        'restart': (host.get('RestartPolicy') or {}).get('Name') or 'no', 'restarts': meta.get('RestartCount') or 0,
+        'pids': host.get('PidsLimit'), 'log': (host.get('LogConfig') or {}).get('Config') or {},
+        'mounts': [{'path': m.get('Destination'), 'write': bool(m.get('RW'))} for m in meta.get('Mounts') or []],
+        'networks': [{'name': name, 'ip': n.get('IPAddress'), 'gateway': n.get('Gateway'), 'mac': n.get('MacAddress'),
+                      'aliases': sorted({str(x) for x in n.get('Aliases') or []})}
+                     for name, n in sorted((net.get('Networks') or {}).items())]}
+
+
+def inspect_app(app_id):
+    load_app(app_id)
+    meta = inspect(container_name(app_id))
+    if not meta:
+        raise AppError('not_found', 'Konteyner yok; ayrıntı alınamadı')
+    return {'details': describe(meta, inspect_image(meta.get('Image') or ''))}
+
+
+def execute(app_id, payload):
+    app = load_app(app_id)
+    script = payload.get('script')
+    if not isinstance(script, str) or not script.strip() or len(script) > 8192 or '\0' in script:
+        raise AppError('invalid', 'Komut boş ya da çok uzun')
+    if app['sub_status'] != 'active':
+        raise AppError('conflict', 'Abonelik etkin değil')
+    code, raw = bounded([DOCKER, 'exec', '--interactive', container_name(app_id), '/bin/sh'], 30,
+                        stdin=script.encode() + b'\n')
+    return {'exit_code': code, 'timed_out': code is None, 'text': clean(raw, OUTPUT_MAX)}
+
+
+# -- nginx -------------------------------------------------------------------
+
+def web_rules():
+    return load_module('katman_web_rules', WEB_RULES)
+
+
+def render_waiting():
+    """The address is of type Docker and no application is bound to it yet."""
+    return '\n'.join([
+        BLOCK_BEGIN,
+        '  location ~ ^/(?!\\.well-known/acme-challenge/) {',
+        '    auth_request off;',
+        '    add_header Cache-Control "no-store" always;',
+        '    include /etc/nginx/katman-pages/docker.conf;',
+        '  }',
+        BLOCK_END]) + '\n'
+
+
+def render_block(port):
+    if port == WAITING:
+        return render_waiting()
+    if not 1024 <= int(port) <= 65535:
+        raise AppError('invalid', 'port')
+    return '\n'.join([
+        BLOCK_BEGIN,
+        # First regex location of the server: wins over the site's own ones.
+        # ACME challenges stay with the site root so certificates keep renewing.
+        '  location ~ ^/(?!\\.well-known/acme-challenge/) {',
+        '    auth_request off;',
+        '    proxy_pass http://127.0.0.1:%d;' % int(port),
+        '    proxy_http_version 1.1;',
+        '    proxy_set_header Host $host;',
+        '    proxy_set_header X-Real-IP $remote_addr;',
+        '    proxy_set_header X-Forwarded-For $remote_addr;',
+        '    proxy_set_header X-Forwarded-Host $host;',
+        '    proxy_set_header X-Forwarded-Proto $scheme;',
+        '    proxy_set_header Upgrade $http_upgrade;',
+        '    proxy_set_header Connection "Upgrade";',
+        '    proxy_connect_timeout 10s;',
+        '    proxy_read_timeout 900s;',
+        '    proxy_send_timeout 900s;',
+        '    proxy_intercept_errors off;',
+        '    error_page 502 504 = @katman_docker_down;',
+        '  }',
+        '  location @katman_docker_down {',
+        '    auth_request off;',
+        '    include /etc/nginx/katman-pages/503.conf;',
+        '  }',
+        BLOCK_END]) + '\n'
+
+
+def render_vhost(rules, text, host, port):
+    """Text with our block, always after the web-rules block so both helpers
+    agree on one order and never rewrite each other's result."""
+    text = BLOCK_RE.sub('', text)
+    if port is None:
+        return text
+    spans = rules.front_spans(text, host)
+    if not spans:
+        raise AppError('vhost', 'Alan adının SSL sunucu bloğu yok')
+    for start, end in reversed(spans):
+        found = rules.BLOCK_RE.search(text, start, end)
+        insert = found.end() if found else (start + 1 if text[start:start + 1] == '\n' else start)
+        text = text[:insert] + render_block(port) + text[insert:]
+    return text
+
+
+def admin_ports():
+    """Host ports of the administrator's containers, running or not."""
+    ids = docker('ps', '-aq', '--filter', 'label=katman.admin').stdout.decode().split()
+    ports = set()
+    if ids:
+        result = docker('container', 'inspect', *ids, check=False)
+        for meta in json.loads(result.stdout or b'[]'):
+            for key, items in ((meta.get('HostConfig') or {}).get('PortBindings') or {}).items():
+                if key.endswith('/tcp'):
+                    ports |= {int(i['HostPort']) for i in items or [] if str(i.get('HostPort') or '').isdigit()}
+    return ports
+
+
+def bindings(exclude=None):
+    out = {}
+    rows = json.loads(psql("SELECT coalesce(json_agg(json_build_object('host',d.hostname,'port',p.host_port)),'[]')"
+                           ' FROM docker_proxies p JOIN domains d ON d.id=p.domain_id'
+                           " WHERE d.status<>'deleted' AND d.site_id IS NOT NULL;\n") or '[]')
+    if rows:
+        known = admin_ports()
+        # Only a port one of those containers publishes: never a host service.
+        out = {row['host']: row['port'] for row in rows if row['port'] in known}
+    for app in load_all():
+        if app['id'] == exclude or not app['host'] or app['state'] == 'removing':
+            continue
+        for port in app['ports']:
+            if port['container'] == app['web_port'] and port['proto'] == 'tcp':
+                out[app['host']] = port['host']
+    return out
+
+
+def waiting_hosts():
+    # to_jsonb: also right before the column exists.
+    return json.loads(psql("SELECT coalesce(json_agg(d.hostname),'[]') FROM domains d WHERE d.status<>'deleted'"
+                           " AND d.site_id IS NOT NULL AND (to_jsonb(d)->>'docker_mode')::boolean;\n") or '[]')
+
+
+def waf_rule(hosts):
+    """Applications are not classic websites: their pages use PUT/PATCH/DELETE
+    (CRS 911100) and send plain text (920420, e.g. every socket.io client).
+    Only those two policy rules are lifted, only for these addresses; the
+    attack rules stay on."""
+    if not hosts:
+        return '\n'
+    names = '|'.join(re.escape(host) for host in sorted(hosts))
+    return ('SecRule REQUEST_HEADERS:Host "@rx ^(?:%s)(?::[0-9]+)?$" "id:900140,phase:1,pass,nolog,t:lowercase,'
+            'ctl:ruleRemoveById=911100,ctl:ruleRemoveById=920420"\n' % names)
+
+
+def sync_waf(rules, hosts):
+    if not WAF_HOSTS.parent.is_dir():
+        return False
+    old, new = WAF_HOSTS.read_text() if WAF_HOSTS.exists() else '\n', waf_rule(hosts)
+    if new == old:
+        return False
+    rules.write_file(WAF_HOSTS, new.encode(), 0o644)
+    try:
+        rules.run([rules.NGINX, '-t'])
+    except rules.RulesError:
+        rules.write_file(WAF_HOSTS, old.encode(), 0o644)
+        raise
+    return True
+
+
+def sync_vhosts(exclude=None):
+    rules = web_rules()
+    changed, failed = [], []
+    with rules.locked():
+        wanted = {**dict.fromkeys(waiting_hosts(), WAITING), **bindings(exclude)}
+        for path in rules.VHOST_DIR.glob('*.conf'):
+            host = path.name[:-5]
+            if path.is_symlink() or not rules.HOST_RE.match(host):
+                continue
+            old = path.read_text()
+            if host not in wanted and not BLOCK_RE.search(old):
+                continue
+            mode = path.stat().st_mode & 0o777
+            try:
+                new = render_vhost(rules, old, host, wanted.get(host))
+                if new == old:
+                    continue
+                rules.write_file(path, new.encode(), mode)
+                rules.run([rules.NGINX, '-t'])
+                changed.append(host)
+            except (AppError, rules.RulesError) as error:
+                rules.write_file(path, old.encode(), mode)
+                failed.append('%s: %s' % (host, error.message))
+        waf = False
+        try:
+            waf = sync_waf(rules, [host for host, port in wanted.items() if port != WAITING and rules.HOST_RE.match(host)])
+        except rules.RulesError as error:
+            failed.append('WAF: ' + error.message)
+        if changed or waf:
+            rules.run([rules.SYSTEMCTL, 'reload', 'nginx'])
+    if failed:
+        raise AppError('nginx', '; '.join(failed)[:300])
+    return changed
+
+
+# -- reconcile ---------------------------------------------------------------
+
+def guard_stop(app, reason):
+    docker('stop', '--time', '10', container_name(app['id']), check=False)
+    psql("UPDATE docker_apps SET desired='stopped',detail=:'why',updated_at=now() WHERE id=:'id'::uuid;\n",
+         id=app['id'], why=reason)
+
+
+def reconcile():
+    report = {'stopped': [], 'started': [], 'errors': []}
+    apps = load_all()
+    if apps or RULES.exists():
+        sync_firewall()
+    if apps or ACCESS.exists():
+        try:
+            sync_access()
+        except AppError as error:
+            report['errors'].append(error.message[:200])
+    try:
+        sync_slices(apps)
+    except AppError as error:
+        report['errors'].append(error.message[:200])
+    held = set(read_state()['held'])
+    layers = []
+    for app in apps:
+        try:
+            with lock(app['id'], blocking=False):
+                meta = inspect(container_name(app['id']), size=True)
+                if not meta:
+                    continue
+                running = bool((meta.get('State') or {}).get('Running'))
+                if app['sub_status'] != 'active':
+                    if running:
+                        with state() as saved:
+                            saved['held'] = sorted(set(saved['held']) | {app['id']})
+                        docker('stop', '--time', '10', container_name(app['id']), check=False)
+                        report['stopped'].append(app['id'])
+                    continue
+                place = read_place(app['id'])
+                if place and any(mount_options(mount_point(app['id'], place['site'], *item)) is None
+                                 for item in place['folders'].items()):
+                    attach(app['id'], place)
+                    if app['desired'] == 'running' and app['state'] == 'ready' and not running:
+                        docker('start', container_name(app['id']), check=False)
+                        report['started'].append(app['id'])
+                if app['id'] in held:
+                    if app['desired'] == 'running' and not running:
+                        docker('start', container_name(app['id']), check=False)
+                        report['started'].append(app['id'])
+                    release_hold(app['id'])
+                    continue
+                if running:
+                    size = int(meta.get('SizeRw') or 0) // MIB
+                    if size > LAYER_MAX_MB:
+                        guard_stop(app, 'Durduruldu: kalıcı klasörlerin dışına %d MB yazdı (sınır %d MB). '
+                                        'Yazdığı yolu kalıcı klasör olarak ekleyin.' % (size, LAYER_MAX_MB))
+                        report['stopped'].append(app['id'])
+                    else:
+                        layers.append((size, app))
+        except AppError as error:
+            if error.code != 'busy':
+                report['errors'].append(error.message[:200])
+    if layers and free_mb() < MIN_FREE_MB // 4:
+        size, app = max(layers, key=lambda item: item[0])
+        if size > 50:
+            guard_stop(app, 'Durduruldu: sunucuda disk bitmek üzere ve en çok geçici alanı bu uygulama kullanıyor.')
+            report['stopped'].append(app['id'])
+    try:
+        report['vhosts'] = sync_vhosts()
+    except Exception as error:  # noqa: BLE001 - reported, retried by the next run
+        report['errors'].append(str(getattr(error, 'message', 'nginx'))[:200])
+    return report
+
+
+def main(argv):
+    try:
+        if os.geteuid() != 0:
+            raise AppError('internal', 'must run as root')
+        os.umask(0o077)
+        join_host_mounts()
+        verb = argv[0] if argv else ''
+        target = argv[1] if len(argv) == 2 else None
+        if verb in ('reconcile', 'firewall', 'mounts', 'vhosts') and len(argv) == 1:
+            if verb == 'firewall':
+                if RULES.exists():
+                    load_firewall()
+                result = {}
+            elif verb == 'mounts':
+                result = restore_mounts()
+            elif verb == 'vhosts':
+                result = {'changed': sync_vhosts()}
+            else:
+                with lock('reconcile', timeout=60):
+                    result = reconcile()
+        elif target and UUID_RE.match(target):
+            payload = {}
+            if verb in ('deploy', 'remove', 'logs', 'exec', 'registry', 'volume-remove', 'paths', 'stack'):
+                raw = sys.stdin.buffer.read(MAX_STDIN + 1)
+                try:
+                    payload = json.loads(raw or b'{}') if len(raw) <= MAX_STDIN else None
+                except ValueError:
+                    payload = None
+                if not isinstance(payload, dict):
+                    raise AppError('invalid', 'JSON gövdesi geçersiz')
+            if verb == 'list':
+                result = list_sub(target)
+            elif verb == 'volumes':
+                result = volumes(target)
+            elif verb == 'paths':
+                result = paths(target, payload)
+            elif verb == 'stack':
+                result = stack(target, payload)
+            elif verb == 'registry':
+                with lock('registry'):
+                    result = registry(target, payload)
+            elif verb == 'volume-remove':
+                with lock(target):
+                    result = volume_remove(target, payload)
+            elif verb == 'logs':
+                result = logs(target, payload)
+            elif verb == 'inspect':
+                result = inspect_app(target)
+            elif verb == 'exec':
+                result = execute(target, payload)
+            elif verb == 'destroy-sub':
+                result = destroy_sub(target)
+                cleanup_images(target)
+            elif verb in ('deploy', 'start', 'stop', 'restart', 'remove'):
+                with lock(target):
+                    result = (deploy(target, payload) if verb == 'deploy'
+                              else remove(target, payload.get('files') is True) if verb == 'remove' else simple(verb, target))
+                if verb == 'remove':
+                    cleanup_images(target)
+            else:
+                raise AppError('invalid', 'bilinmeyen işlem')
+        else:
+            raise AppError('invalid', 'usage: cloudpanel-apps <verb> [<uuid>]')
+    except AppError as error:
+        print(json.dumps({'status': 'error', 'code': error.code, 'message': error.message, **error.extra}))
+        return CODES.get(error.code, 1)
+    except Exception as error:  # noqa: BLE001 - always one JSON line, no details
+        print(json.dumps({'status': 'error', 'code': 'internal',
+                          'message': 'İşlem tamamlanamadı (%s)' % type(error).__name__}))
+        return 1
+    print(json.dumps({'status': 'ok', **result}, sort_keys=True))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,11 @@
+[Unit]
+Description=Refresh site preview screenshots daily
+
+[Timer]
+OnCalendar=*-*-* 04:40:00
+RandomizedDelaySec=15min
+Persistent=true
+Unit=cloudpanel-shot.service
+
+[Install]
+WantedBy=timers.target

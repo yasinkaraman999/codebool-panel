@@ -1,0 +1,30 @@
+[Unit]
+Description=Remove sealed release artifacts that no releases row references
+Documentation=file:/opt/cloudpanel-control/docs/project-deployments.md
+After=postgresql@16-main.service
+Wants=postgresql@16-main.service
+
+[Service]
+Type=oneshot
+User=controlapi
+Group=controlapi
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment="CONTROL_DATABASE_URL=dbname=cloudpanel_control user=controlapi host=/var/run/postgresql"
+# One bounded pass: at most 200 files, and only files older than the grace
+# period. The API removes an artifact immediately on rollback; this only
+# catches leftovers from a crash or a deleted release row.
+ExecStart=/opt/cloudpanel-control/venv/bin/python -m artifact_gc --max-age 3600 --limit 200
+WorkingDirectory=/opt/cloudpanel-control/api
+StandardInput=null
+Nice=15
+IOSchedulingClass=idle
+MemoryMax=96M
+TasksMax=16
+TimeoutStartSec=120
+UMask=0077
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/lib/cloudpanel-control/sources
+RestrictAddressFamilies=AF_UNIX
+NoNewPrivileges=yes

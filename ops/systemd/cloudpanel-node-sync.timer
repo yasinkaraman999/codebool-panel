@@ -1,0 +1,10 @@
+[Unit]
+Description=Match Node.js applications to the panel
+
+[Timer]
+OnBootSec=50s
+OnUnitActiveSec=2min
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,18 @@
+[Unit]
+Description=Find attackers in the sites' access logs (docs/firewall.md)
+After=postgresql.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/cloudpanel-guard
+StateDirectory=cloudpanel-guard
+StateDirectoryMode=0700
+Nice=10
+IOSchedulingClass=idle
+MemoryMax=192M
+TasksMax=32
+TimeoutStartSec=180
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/run/lock

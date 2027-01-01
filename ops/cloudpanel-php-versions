@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+"""Park old PHP-FPM versions while nothing uses them (root helper).
+
+CloudPanel installs and starts every PHP version (7.1 … 8.5). Katman runs
+each site's pool in its own unit (``cloudpanel-php-<site>.service`` with
+``/etc/php/<v>/fpm/sites/<site>.conf``), so the shared ``php<v>-fpm``
+service only carries the idle ``default`` pool. Versions below PARK_BELOW
+are stopped and disabled unless a site uses them or an admin keeps them on.
+
+    cloudpanel-php-versions status          JSON, one row per version
+    cloudpanel-php-versions reconcile       park / unpark to match usage
+    cloudpanel-php-versions ensure 7.4      start now (site provisioning)
+    cloudpanel-php-versions enable 7.4      keep on even without sites
+    cloudpanel-php-versions disable 7.4     drop the keep flag, reconcile
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+PHP_ROOT = Path(os.environ.get('KATMAN_PHP_ROOT', '/etc/php'))
+SBIN = Path(os.environ.get('KATMAN_PHP_SBIN', '/usr/sbin'))
+KEEP_FILE = Path(os.environ.get('KATMAN_PHP_KEEP', '/etc/cloudpanel-control/php-versions-keep'))
+SYSTEMCTL = os.environ.get('KATMAN_SYSTEMCTL', '/usr/bin/systemctl')
+PARK_BELOW = (8, 0)
+VERSION_RE = re.compile(r'^\d+\.\d+$')
+ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C.UTF-8'}
+
+
+class Failure(Exception):
+    pass
+
+
+def key(version):
+    return tuple(int(part) for part in version.split('.'))
+
+
+def versions():
+    found = []
+    if PHP_ROOT.is_dir():
+        for path in PHP_ROOT.iterdir():
+            if VERSION_RE.match(path.name) and (path / 'fpm').is_dir() \
+                    and (SBIN / ('php-fpm' + path.name)).exists():
+                found.append(path.name)
+    return sorted(found, key=key)
+
+
+def valid(version):
+    if not VERSION_RE.match(version or '') or version not in versions():
+        raise Failure('PHP version is not installed: %s' % version)
+    return version
+
+
+def site_count(version):
+    return len(list((PHP_ROOT / version / 'fpm' / 'sites').glob('*.conf')))
+
+
+def kept():
+    try:
+        lines = KEEP_FILE.read_text().split()
+    except FileNotFoundError:
+        return set()
+    return {line for line in lines if VERSION_RE.match(line)}
+
+
+def write_kept(items):
+    KEEP_FILE.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+    tmp = KEEP_FILE.with_name(KEEP_FILE.name + '.tmp')
+    tmp.write_text(''.join(v + '\n' for v in sorted(items, key=key)))
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, KEEP_FILE)
+
+
+def systemctl(*args, check=True):
+    result = subprocess.run([SYSTEMCTL, *args], capture_output=True, text=True,
+                            env=ENV, timeout=90, check=False, cwd='/')
+    if check and result.returncode:
+        raise Failure('systemctl %s failed: %s' % (' '.join(args),
+                                                   (result.stderr or '').strip()[:200]))
+    return result.stdout.strip()
+
+
+def unit(version):
+    return 'php%s-fpm.service' % version
+
+
+def state(version):
+    return {'active': systemctl('is-active', unit(version), check=False) == 'active',
+            'enabled': systemctl('is-enabled', unit(version), check=False) == 'enabled'}
+
+
+def parkable(version):
+    return key(version) < PARK_BELOW
+
+
+def row(version, keep):
+    sites = site_count(version)
+    wanted = (not parkable(version)) or sites > 0 or version in keep
+    return {'version': version, 'sites': sites, 'kept': version in keep,
+            'managed': parkable(version), 'wanted': wanted, **state(version)}
+
+
+def status():
+    keep = kept()
+    return {'status': 'ok', 'park_below': '%d.%d' % PARK_BELOW,
+            'versions': [row(v, keep) for v in versions()]}
+
+
+def reconcile():
+    keep = kept()
+    changed = []
+    for version in versions():
+        if not parkable(version):
+            continue
+        item = row(version, keep)
+        if item['wanted'] and not (item['active'] and item['enabled']):
+            systemctl('enable', '--now', unit(version))
+            changed.append({'version': version, 'action': 'started'})
+        elif not item['wanted'] and (item['active'] or item['enabled']):
+            systemctl('disable', '--now', unit(version))
+            changed.append({'version': version, 'action': 'parked'})
+    report = status()
+    report['changed'] = changed
+    return report
+
+
+def ensure(version):
+    valid(version)
+    if systemctl('is-active', unit(version), check=False) != 'active':
+        systemctl('enable', '--now', unit(version))
+        return {'status': 'ok', 'version': version, 'action': 'started'}
+    return {'status': 'ok', 'version': version, 'action': 'none'}
+
+
+def main(argv):
+    if not argv or argv[0] in ('-h', '--help'):
+        print(__doc__.strip())
+        return 0 if argv else 2
+    action, rest = argv[0], argv[1:]
+    if action == 'status' and not rest:
+        result = status()
+    elif action == 'reconcile' and not rest:
+        result = reconcile()
+    elif action == 'ensure' and len(rest) == 1:
+        result = ensure(rest[0])
+    elif action == 'enable' and len(rest) == 1:
+        write_kept(kept() | {valid(rest[0])})
+        result = reconcile()
+    elif action == 'disable' and len(rest) == 1:
+        write_kept(kept() - {valid(rest[0])})
+        result = reconcile()
+    else:
+        print(__doc__.strip(), file=sys.stderr)
+        return 2
+    print(json.dumps(result))
+    return 0
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except Failure as error:
+        print(json.dumps({'status': 'failed', 'error': str(error)}))
+        sys.exit(1)

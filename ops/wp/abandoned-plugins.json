@@ -1,0 +1,12 @@
+{
+  "reviewed": "2026-11-21",
+  "source": "Curated offline cache. The helper never fetches WordPress.org at request time.",
+  "note": "A slug listed here is reported as abandoned. Readme metadata (Tested up to) is still checked for every plugin/theme.",
+  "plugins": [
+    "contact-form-7-to-database-extension",
+    "google-sitemap-generator",
+    "really-simple-captcha",
+    "wp-db-backup",
+    "wp-security-scan"
+  ]
+}

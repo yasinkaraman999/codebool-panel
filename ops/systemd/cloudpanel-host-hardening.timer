@@ -1,0 +1,11 @@
+[Unit]
+Description=Host hardening reconcile every 15 minutes
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=15min
+AccuracySec=1min
+Unit=cloudpanel-host-hardening.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,29 @@
+#!/usr/bin/python3 -I
+"""Root entry point for the domain alias helper.
+
+JSON arrives on stdin only; no hostname, path or action is ever accepted from
+argv. The wrapper resolves the reviewed module from the installed bundle or the
+repository `ops/` directory and delegates to `alias_helper.cli`.
+"""
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+for candidate in (HERE,
+                  Path('/usr/local/lib/cloudpanel'),
+                  Path('/opt/cloudpanel-control/bundle/ops'),
+                  Path('/root/cloudpanel-src/ops')):
+    if (candidate / 'alias_helper.py').is_file():
+        sys.path.insert(0, str(candidate))
+        break
+
+try:
+    import alias_helper
+except ImportError:
+    sys.stdout.write('{"status":"error","action":null,"hostname":null,'
+                     '"server_name_added":false,"cert_reissued":false,'
+                     '"cert_paths":null,"error":"helper_missing: alias_helper.py not found"}\n')
+    raise SystemExit(1)
+
+if __name__ == '__main__':
+    raise SystemExit(alias_helper.cli())

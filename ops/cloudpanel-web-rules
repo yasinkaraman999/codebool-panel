@@ -1,0 +1,827 @@
+#!/usr/bin/env python3
+"""Per-domain web rules in the nginx vhost (root helper).
+
+Plesk-style site settings, stored in PostgreSQL ``domain_web_rules`` by
+the control API and rendered here into the domain's front server block:
+
+* ``ip_deny``     ``deny <ip|cidr>;`` lines (server level);
+* ``country_off`` the server's country rule is not applied (``firewall_sites``);
+* ``protected``   password-protected directories: ``auth_basic`` with a realm
+                  and a user file chosen per request path through two ``map``
+                  blocks at the top of the vhost file (http level);
+* ``error_pages`` custom HTML for 400/401/403/404/500/502/503/504, served from
+                  an internal location; proxied responses with those codes are
+                  replaced too (``proxy_intercept_errors``);
+* ``hotlink``     ``valid_referers`` + 403 for media files linked from other
+                  sites (direct visits and listed domains stay allowed).
+
+* ``rate_limit``  requests per second and connections per visitor, connections
+                  per site, download speed (429 above the limit);
+* ``rewrite``     the customer's URL rules, checked and rewritten by
+                  rewrite_rules.py, in the server that runs the application;
+* ``redirects``   old address to new address (page, folder, whole site, 404);
+* ``maintenance`` 503 page for everybody except the listed addresses;
+* ``workdir``     folder inside the project that is served (Laravel: /public).
+                  The ``root`` lines get it with a ``# katman-workdir`` marker;
+                  the PHP pool, scanner and releases keep the project root.
+
+Everything else lives between ``# BEGIN KATMAN WEB RULES`` markers, so the rest of
+the CloudPanel vhost is never touched; support files live under
+/etc/nginx/katman-web-rules/<host>/. Each change is ``nginx -t``-checked and
+rolled back on failure. CloudPanel can regenerate a vhost from its template;
+``reconcile`` (cloudpanel-web-rules.timer) writes the blocks back.
+
+Usage (JSON on stdin where noted):
+  cloudpanel-web-rules apply      {"domain": "example.com"}
+  cloudpanel-web-rules status     {"domain": "example.com"}
+  cloudpanel-web-rules folders    {"domain": "example.com"}   (choices for workdir)
+  cloudpanel-web-rules reconcile
+"""
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import ipaddress
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+for _candidate in (Path('/usr/local/lib/cloudpanel'),
+                   Path(__file__).resolve().parents[1] / 'services' / 'control-api'):
+    if (_candidate / 'rewrite_rules.py').is_file():
+        sys.path.insert(0, str(_candidate))
+        break
+import rewrite_rules  # noqa: E402
+import site_pages  # noqa: E402
+
+VHOST_DIR = Path('/etc/nginx/sites-enabled')
+SUPPORT_ROOT = Path('/etc/nginx/katman-web-rules')
+LOCK = Path('/run/lock/katman-web-rules.lock')
+NGINX = '/usr/sbin/nginx'
+SERVER_BLOCKS = '/etc/nginx/katman-blocks.conf'     # cloudpanel-firewall writes all of these
+SERVER_LISTS = '/etc/nginx/katman-lists.conf'
+SERVER_COUNTRY = '/etc/nginx/katman-country.conf'
+SERVER_OPEN = '/etc/nginx/katman-open.conf'         # the first two, without the country rule
+SYSTEMCTL = '/usr/bin/systemctl'
+RUNUSER = '/usr/sbin/runuser'
+PSQL = '/usr/bin/psql'
+ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C.UTF-8'}
+MAX_STDIN = 4096
+RELOAD_SETTLE = 1.0
+
+BLOCK_BEGIN = '  # BEGIN KATMAN WEB RULES (managed; do not edit)'
+BLOCK_END = '  # END KATMAN WEB RULES'
+MAPS_BEGIN = '# BEGIN KATMAN WEB RULES MAPS (managed; do not edit)'
+MAPS_END = '# END KATMAN WEB RULES MAPS'
+BLOCK_RE = re.compile(r'(?ms)^[ \t]*# BEGIN KATMAN WEB RULES \(managed[^\n]*\n.*?^[ \t]*# END KATMAN WEB RULES[ \t]*\n?')
+MAPS_RE = re.compile(r'(?ms)^# BEGIN KATMAN WEB RULES MAPS[^\n]*\n.*?^# END KATMAN WEB RULES MAPS[ \t]*\n?')
+
+HOST_RE = re.compile(r'\A(?=.{4,253}\Z)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}\Z')
+PATH_RE = re.compile(r'\A/(?:[A-Za-z0-9._~-]+(?:/[A-Za-z0-9._~-]+)*)?\Z')
+USER_RE = re.compile(r'\A[A-Za-z0-9._-]{1,32}\Z')
+HASH_RE = re.compile(r'\A\$6\$[./A-Za-z0-9]{1,16}\$[./A-Za-z0-9]{86}\Z')
+REALM_RE = re.compile(r'\A[^"\\$;{}\x00-\x1f\x7f]{1,60}\Z')
+REFERER_RE = re.compile(r'\A(?:\*\.)?(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}\Z')
+WORKDIR_RE = re.compile(r'\A(?:/[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}){1,5}\Z')
+WORKDIR_LINE = re.compile(r'(?m)^([ \t]*root[ \t]+[^;\s]+?)(/[^;\s]+);[ \t]*# katman-workdir \2[ \t]*$')
+ROOT_LINE = re.compile(r'(?m)^([ \t]*root[ \t]+)([^;\s]+);[ \t]*$')
+SYMLINK_LINE = re.compile(r'(?m)^([ \t]*disable_symlinks if_not_owner from=)[^;\s]+;')
+PROJECT_RE = re.compile(r'\A(?:/home/[a-z0-9_-]+/htdocs/[a-z0-9.-]+|/opt/cloudpanel-releases/[0-9a-f-]{36}/[0-9a-f-]{36})\Z')
+RATE_MAX = {'rate': 10000, 'burst': 20000, 'per_ip': 10000, 'total': 100000, 'speed_kb': 1048576}
+DOT_GUARD = '  location ~ /\\.(?!well-known(?:/|$)) { deny all; }'
+UP_GUARD = 'if ($uri ~ "/\\.\\.(?:/|$)") { return 403; }'
+SKIP_FOLDERS = {'node_modules', 'vendor', 'storage', 'bootstrap', 'wp-includes', 'wp-admin', 'wp-content', 'tests'}
+STATIC_EXT = 'css|js|jpg|jpeg|gif|png|ico|gz|svg|svgz|ttf|otf|woff|woff2|eot|mp4|ogg|ogv|webm|webp|zip|swf|map|mjs'
+ERROR_CODES = ('400', '401', '403', '404', '500', '502', '503', '504')
+HOTLINK_EXT = 'jpe?g|png|gif|webp|avif|svg|bmp|ico|mp4|webm|ogg|mp3|wav|pdf|zip'
+LIMITS = {'ip_deny': 200, 'protected': 20, 'users': 20, 'referers': 20, 'error_bytes': 65536}
+
+
+class RulesError(Exception):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+# -- validation (the API validates too; the helper never trusts its input) --
+
+def valid_host(value):
+    host = str(value or '').strip().lower()
+    if not HOST_RE.match(host):
+        raise RulesError('invalid_request', 'invalid domain')
+    return host
+
+
+def normalize(rules):
+    """Validated, canonical rules; raises RulesError on anything unexpected."""
+    rules = rules or {}
+    if not isinstance(rules, dict):
+        raise RulesError('invalid_rules', 'rules must be an object')
+    deny = []
+    for item in rules.get('ip_deny') or []:
+        try:
+            net = ipaddress.ip_network(str(item), strict=False)
+        except ValueError:
+            raise RulesError('invalid_rules', 'invalid IP or CIDR: %s' % str(item)[:60]) from None
+        if net.prefixlen == 0:
+            raise RulesError('invalid_rules', 'refusing to deny every address')
+        deny.append(str(net) if net.num_addresses > 1 else str(net.network_address))
+    if len(deny) > LIMITS['ip_deny']:
+        raise RulesError('invalid_rules', 'too many IP entries')
+    protected = []
+    seen = set()
+    for item in rules.get('protected') or []:
+        if not isinstance(item, dict):
+            raise RulesError('invalid_rules', 'protected entries must be objects')
+        path = str(item.get('path') or '').rstrip('/') or '/'
+        if not PATH_RE.match(path) or '..' in path.split('/'):
+            raise RulesError('invalid_rules', 'invalid protected path')
+        if path in seen:
+            raise RulesError('invalid_rules', 'duplicate protected path')
+        seen.add(path)
+        realm = str(item.get('realm') or 'Korumalı alan')
+        if not REALM_RE.match(realm):
+            raise RulesError('invalid_rules', 'invalid realm text')
+        users = []
+        for user in item.get('users') or []:
+            if (not isinstance(user, dict) or not USER_RE.match(str(user.get('name') or ''))
+                    or not HASH_RE.match(str(user.get('hash') or ''))):
+                raise RulesError('invalid_rules', 'invalid protected user')
+            users.append({'name': user['name'], 'hash': user['hash']})
+        if not users or len(users) > LIMITS['users']:
+            raise RulesError('invalid_rules', 'a protected path needs 1-%d users' % LIMITS['users'])
+        protected.append({'path': path, 'realm': realm, 'users': users})
+    if len(protected) > LIMITS['protected']:
+        raise RulesError('invalid_rules', 'too many protected paths')
+    pages = {}
+    raw_pages = rules.get('error_pages') or {}
+    if not isinstance(raw_pages, dict):
+        raise RulesError('invalid_rules', 'error_pages must be an object')
+    for code, html in raw_pages.items():
+        if str(code) not in ERROR_CODES:
+            raise RulesError('invalid_rules', 'unsupported error code')
+        if html in (None, ''):
+            continue
+        if not isinstance(html, str) or len(html.encode('utf-8')) > LIMITS['error_bytes']:
+            raise RulesError('invalid_rules', 'error page must be text up to 64 KB')
+        pages[str(code)] = html
+    hotlink = rules.get('hotlink') or {}
+    if not isinstance(hotlink, dict):
+        raise RulesError('invalid_rules', 'hotlink must be an object')
+    referers = []
+    for host in hotlink.get('allowed') or []:
+        host = str(host).strip().lower()
+        if not REFERER_RE.match(host):
+            raise RulesError('invalid_rules', 'invalid allowed referer domain')
+        referers.append(host)
+    if len(referers) > LIMITS['referers']:
+        raise RulesError('invalid_rules', 'too many allowed referer domains')
+    workdir = str(rules.get('workdir') or '')
+    if workdir and not WORKDIR_RE.match(workdir):
+        raise RulesError('invalid_rules', 'invalid working directory')
+    raw_rate = rules.get('rate_limit') or {}
+    if not isinstance(raw_rate, dict):
+        raise RulesError('invalid_rules', 'rate_limit must be an object')
+    rate = {}
+    for key, most in RATE_MAX.items():
+        value = raw_rate.get(key) or 0
+        if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= most:
+            raise RulesError('invalid_rules', 'invalid rate limit')
+        rate[key] = value
+    rewrite = rules.get('rewrite') or ''
+    if not isinstance(rewrite, str):
+        raise RulesError('invalid_rules', 'rewrite must be text')
+    try:
+        rewrite_rules.compile_rules(rewrite)
+    except rewrite_rules.RewriteError as error:
+        raise RulesError('invalid_rules', str(error)) from None
+    try:
+        redirects = rewrite_rules.clean_redirects(rules.get('redirects') or [])
+    except rewrite_rules.RewriteError as error:
+        raise RulesError('invalid_rules', str(error)) from None
+    raw = rules.get('maintenance') or {}
+    if not isinstance(raw, dict):
+        raise RulesError('invalid_rules', 'maintenance must be an object')
+    try:
+        nets = [ipaddress.ip_network(str(item), strict=False) for item in raw.get('allow_ips') or []]
+    except ValueError:
+        raise RulesError('invalid_rules', 'invalid maintenance address') from None
+    if len(nets) > 20:
+        raise RulesError('invalid_rules', 'too many maintenance addresses')
+    maintenance = {'enabled': bool(raw.get('enabled')), 'allow_ips': sorted({str(net) for net in nets}),
+                   'title': str(raw.get('title') or '')[:100], 'message': str(raw.get('message') or '')[:2000]}
+    return {'redirects': redirects, 'maintenance': maintenance,
+            'workdir': workdir, 'rate_limit': rate, 'rewrite': rewrite,
+            'ip_deny': sorted(set(deny), key=deny.index), 'country_off': bool(rules.get('country_off')),
+            'protected': sorted(protected, key=lambda p: (-len(p['path']), p['path'])),
+            'error_pages': dict(sorted(pages.items())),
+            'hotlink': {'enabled': bool(hotlink.get('enabled')), 'allowed': referers}}
+
+
+def limited(rules):
+    rate = rules['rate_limit']
+    return any(rate[key] for key in ('rate', 'per_ip', 'total', 'speed_kb'))
+
+
+def is_empty(rules):
+    return not (rules['ip_deny'] or rules['country_off'] or rules['protected'] or rules['error_pages']
+                or rules['hotlink']['enabled'] or rules['workdir'] or rules['rewrite'].strip()
+                or rules['redirects'] or rules['maintenance']['enabled'] or limited(rules))
+
+
+# -- rendering --------------------------------------------------------------
+
+def tag(host):
+    return hashlib.sha256(host.encode()).hexdigest()[:10]
+
+
+def path_regex(path):
+    if path == '/':
+        return '~^/'
+    return '~^' + re.sub(r'([.~-])', r'\\\1', path) + '(?:/|$)'
+
+
+def render_maps(host, rules):
+    t = tag(host)
+    rate = rules['rate_limit']
+    zones = []
+    if rate['rate']:
+        zones.append('limit_req_zone $binary_remote_addr zone=katman_rl_%s:2m rate=%dr/s;' % (t, rate['rate']))
+    if rate['per_ip']:
+        zones.append('limit_conn_zone $binary_remote_addr zone=katman_ci_%s:2m;' % t)
+    if rate['total']:
+        zones.append('limit_conn_zone $server_name zone=katman_ct_%s:64k;' % t)
+    if rules['maintenance']['enabled']:
+        zones += ['geo $katman_mtip_%s {' % t, '    default 1;', '    127.0.0.0/8 0;', '    ::1 0;']
+        zones += ['    %s 0;' % net for net in rules['maintenance']['allow_ips']] + ['}']
+    if not rules['protected']:
+        return '\n'.join([MAPS_BEGIN] + zones + [MAPS_END]) + '\n' if zones else ''
+    support = SUPPORT_ROOT / host
+    realm_lines = ['map $uri $katman_auth_%s {' % t, '    default off;']
+    file_lines = ['map $uri $katman_authf_%s {' % t, '    default %s/empty.htpasswd;' % support]
+    for index, item in enumerate(rules['protected'], 1):
+        regex = path_regex(item['path'])
+        realm_lines.append('    "%s" "%s";' % (regex, item['realm']))
+        file_lines.append('    "%s" %s/auth-%d.htpasswd;' % (regex, support, index))
+    realm_lines.append('}')
+    file_lines.append('}')
+    return '\n'.join([MAPS_BEGIN] + zones + realm_lines + file_lines + [MAPS_END]) + '\n'
+
+
+def render_block(host, rules, project=None, static_fallback=False):
+    """The front server's block. project: set when a working directory is served."""
+    t = tag(host)
+    support = SUPPORT_ROOT / host
+    lines = [BLOCK_BEGIN]
+    if rules['maintenance']['enabled']:
+        # The panel's own checks (uptime, preview) come from this server and
+        # must keep seeing the site. The error page is an internal redirect
+        # that runs these lines again, so its path is let through.
+        lines += ['  set $katman_mt_%s $katman_mtip_%s;' % (t, t),
+                  '  if ($remote_addr = $server_addr) { set $katman_mt_%s ""; }' % t,
+                  '  if ($katman_suspended) { set $katman_mt_%s ""; }' % t,
+                  '  if ($uri ~ "^/\\.(?:katman-maintenance|well-known/acme-challenge)/") { set $katman_mt_%s ""; }' % t,
+                  '  error_page 503 /.katman-maintenance/index.html;',
+                  '  if ($katman_mt_%s) { return 503; }' % t,
+                  '  location ^~ /.katman-maintenance/ {', '    internal;', '    allow all;', '    auth_basic off;',
+                  '    auth_request off;', '    default_type text/html;', '    charset utf-8;',
+                  '    add_header Cache-Control "no-store" always;', '    add_header Retry-After 3600 always;',
+                  '    alias %s/maintenance/;' % support, '  }']
+    lines += ['  ' + line for line in rewrite_rules.redirect_lines(rules['redirects'])]
+    lost = any(item['kind'] == '404' for item in rules['redirects'])
+    if lost:
+        lines.append('  proxy_intercept_errors on;')
+    rate = rules['rate_limit']
+    if rate['rate']:
+        lines.append('  limit_req zone=katman_rl_%s burst=%d nodelay;' % (t, rate['burst']))
+        lines.append('  limit_req_status 429;')
+    if rate['per_ip']:
+        lines.append('  limit_conn katman_ci_%s %d;' % (t, rate['per_ip']))
+    if rate['total']:
+        lines.append('  limit_conn katman_ct_%s %d;' % (t, rate['total']))
+    if rate['per_ip'] or rate['total']:
+        lines.append('  limit_conn_status 429;')
+    if rate['speed_kb']:
+        lines.append('  limit_rate %dk;' % rate['speed_kb'])
+    if project:
+        # CloudPanel puts Let's Encrypt's proof into the project root.
+        lines += ['  location ^~ /.well-known/acme-challenge/ {', '    auth_basic off;', '    allow all;',
+                  '    default_type text/plain;', '    alias %s/.well-known/acme-challenge/;' % project, '  }']
+    if static_fallback:
+        # The stock front server answers 404 for a missing .js or .jpg by
+        # itself; the application's rules may have a page for it (Livewire).
+        lines += ['  location ~* ^(?!.*/\\.).+\\.(?:%s)$ {' % STATIC_EXT,
+                  '    add_header Access-Control-Allow-Origin "*";', '    expires max;', '    access_log off;',
+                  '    try_files $uri @katman_app;', '  }',
+                  '  location @katman_app {', '    proxy_pass http://127.0.0.1:8080;',
+                  '    proxy_set_header Host $host;', '    proxy_set_header X-Forwarded-Host $host;',
+                  '    proxy_set_header X-Real-IP $remote_addr;',
+                  '    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;',
+                  '    proxy_redirect off;', '    proxy_read_timeout 720;', '  }']
+    for net in rules['ip_deny']:
+        lines.append('  deny %s;' % net)
+    # Own access lines switch off the server-wide lists of the http level.
+    if rules['country_off'] and os.path.exists(SERVER_OPEN):
+        lines.append('  include %s;' % SERVER_OPEN)
+    elif rules['ip_deny']:
+        lines += ['  include %s;' % path for path in (SERVER_BLOCKS, SERVER_LISTS, SERVER_COUNTRY) if os.path.exists(path)]
+    if rules['protected']:
+        lines.append('  auth_basic $katman_auth_%s;' % t)
+        lines.append('  auth_basic_user_file $katman_authf_%s;' % t)
+    if rules['error_pages']:
+        for code in rules['error_pages']:
+            if code == '404' and lost:
+                continue
+            lines.append('  error_page %s /.katman-errors/%s.html;' % (code, code))
+        if not lost:
+            lines.append('  proxy_intercept_errors on;')
+        lines.append('  location ^~ /.katman-errors/ {')
+        lines.append('    internal;')
+        if rules['rewrite'].strip():
+            lines.append('    ' + UP_GUARD)
+        lines.append('    allow all;')
+        lines.append('    auth_basic off;')
+        lines.append('    default_type text/html;')
+        lines.append('    charset utf-8;')
+        lines.append('    add_header Cache-Control "no-store" always;')
+        lines.append('    alias %s/errors/;' % support)
+        lines.append('  }')
+    if rules['hotlink']['enabled']:
+        allowed = ' '.join(rules['hotlink']['allowed'])
+        lines.append('  valid_referers none blocked server_names%s;' % ((' ' + allowed) if allowed else ''))
+        lines.append('  set $katman_hl_%s "";' % t)
+        lines.append('  if ($invalid_referer) { set $katman_hl_%s "r"; }' % t)
+        lines.append('  if ($uri ~* "\\.(?:%s)$") { set $katman_hl_%s "${katman_hl_%s}e"; }' % (HOTLINK_EXT, t, t))
+        lines.append('  if ($katman_hl_%s = "re") { return 403; }' % t)
+    if len(lines) == 1:
+        return ''
+    lines.append(BLOCK_END)
+    return '\n'.join(lines) + '\n'
+
+
+def managed(lines):
+    return '\n'.join([BLOCK_BEGIN] + lines + [BLOCK_END]) + '\n'
+
+
+def rewrite_edits(text, span, rules, proxy):
+    """[(position, block)] for the server that runs the application."""
+    start, end = span
+    try:
+        before, after = rewrite_rules.compile_rules(rules['rewrite'], proxy)
+    except rewrite_rules.RewriteError as error:
+        raise RulesError('invalid_rules', str(error)) from None
+    if not before:
+        return []
+    # After global_settings: its suspension rule has to run first.
+    found = re.search(r'(?m)^[ \t]*include[ \t]+/etc/nginx/global_settings;[^\n]*\n', text[start:end])
+    if found:
+        at = start + found.end()
+    else:
+        at = start + 1 if text[start:start + 1] == '\n' else start
+    first = [DOT_GUARD]
+    if proxy:
+        first.append('  if ($uri ~ "^/\\.well-known/") { break; }')
+    edits = [(at, managed(first + ['  ' + line for line in before]))]
+    if after:
+        edits.append((text.rfind('\n', 0, end) + 1, managed(['  ' + line for line in after])))
+    # ^~ locations skip the dotfile guard: refuse a parent folder there too.
+    for match in re.finditer(r'(?m)^[ \t]*location[ \t]*\^~[^{\n]*\{[ \t]*\n', text[start:end]):
+        edits.append((start + match.end(), managed(['    ' + UP_GUARD])))
+    return edits
+
+
+def maintenance_page(value):
+    return site_pages.maintenance(value['title'], value['message'])
+
+
+def support_files(host, rules):
+    """{relative path: bytes} the rules need under SUPPORT_ROOT/<host>/."""
+    files = {}
+    if rules['protected']:
+        files['empty.htpasswd'] = b''
+        for index, item in enumerate(rules['protected'], 1):
+            files['auth-%d.htpasswd' % index] = ''.join(
+                '%s:%s\n' % (u['name'], u['hash']) for u in item['users']).encode()
+    for code, html in rules['error_pages'].items():
+        files['errors/%s.html' % code] = html.encode('utf-8')
+    if rules['maintenance']['enabled']:
+        files['maintenance/index.html'] = maintenance_page(rules['maintenance']).encode('utf-8')
+    return files
+
+
+# -- vhost editing ----------------------------------------------------------
+
+def server_spans(text):
+    """(start, end) of each top-level server { ... } body."""
+    spans = []
+    for match in re.finditer(r'(?m)^[ \t]*server[ \t]*\{', text):
+        index, depth, quote = match.end() - 1, 0, None
+        while index < len(text):
+            char = text[index]
+            if quote:
+                if char == '\\':
+                    index += 2
+                    continue
+                if char == quote:
+                    quote = None
+            elif char in ('"', "'"):
+                quote = char
+            elif char == '#':
+                newline = text.find('\n', index)
+                index = len(text) if newline < 0 else newline
+                continue
+            elif char == '{':
+                depth += 1
+            elif char == '}':
+                depth -= 1
+                if depth == 0:
+                    spans.append((match.end(), index))
+                    break
+            index += 1
+    return spans
+
+
+def front_spans(text, host):
+    """Server blocks that serve host over TLS (not the www redirect, not :8080)."""
+    out = []
+    for start, end in server_spans(text):
+        body = text[start:end]
+        names = set()
+        for line in re.findall(r'(?m)^\s*server_name\s+([^;]+);', body):
+            names.update(line.split())
+        if host not in names:
+            continue
+        if not re.search(r'(?m)^\s*listen\s+(?:\[::\]:)?443\b[^;]*\bssl\b', body):
+            continue
+        out.append((start, end))
+    return out
+
+
+def backend_spans(text, host):
+    """The PHP site's second server, behind the front one on :8080."""
+    out = []
+    for start, end in server_spans(text):
+        body = text[start:end]
+        names = ' '.join(re.findall(r'(?m)^\s*server_name\s+([^;]+);', body)).split()
+        if host in names and re.search(r'(?m)^\s*listen\s+127\.0\.0\.1:8080\s*;', body):
+            out.append((start, end))
+    return out
+
+
+def strip_managed(text):
+    text = MAPS_RE.sub('', BLOCK_RE.sub('', text))
+    if WORKDIR_LINE.search(text):
+        text = SYMLINK_LINE.sub(r'\1$document_root;', WORKDIR_LINE.sub(r'\1;', text))
+    return text
+
+
+def project_root(text):
+    """The one folder every root line of a stripped vhost points to, or None."""
+    roots = {match[2] for match in ROOT_LINE.finditer(text)}
+    root = roots.pop() if len(roots) == 1 else ''
+    return root if PROJECT_RE.match(root) else None
+
+
+def render_vhost(text, host, rules):
+    """The vhost text with exactly the desired managed blocks."""
+    clean = strip_managed(text)
+    if is_empty(rules):
+        return clean
+    front = front_spans(clean, host)
+    if not front:
+        raise RulesError('no_tls_vhost', 'no TLS server block serves this domain')
+    project = None
+    if rules['workdir']:
+        project = project_root(clean)
+        if not project or not backend_spans(clean, host):
+            raise RulesError('no_workdir', 'Çalışma dizini yalnız PHP sitelerinde seçilebilir')
+        if len(SYMLINK_LINE.findall(clean)) != len(ROOT_LINE.findall(clean)):
+            # cloudpanel-php-hardening writes the guard within a minute.
+            raise RulesError('busy', 'Sitenin güvenlik kuralları henüz hazır değil; bir dakika sonra yeniden deneyin')
+        clean = ROOT_LINE.sub(lambda m: '%s%s%s; # katman-workdir %s' % (
+            m[1], m[2], rules['workdir'], rules['workdir']), clean)
+        clean = SYMLINK_LINE.sub(lambda m: m[1] + project + ';', clean)
+        front = front_spans(clean, host)
+    backend = backend_spans(clean, host)
+    # A domain bound to a Docker app sends everything there.
+    fallback = bool(backend and (project or rules['rewrite'].strip())
+                    and '# BEGIN KATMAN DOCKER APP' not in clean)
+    block = render_block(host, rules, project, fallback)
+    edits = [(start + 1 if clean[start:start + 1] == '\n' else start, block) for start, _ in front] if block else []
+    if rules['rewrite'].strip():
+        for span in backend or front:
+            edits += rewrite_edits(clean, span, rules, not backend)
+    for at, piece in sorted(edits, key=lambda e: e[0], reverse=True):
+        clean = clean[:at] + piece + clean[at:]
+    maps = render_maps(host, rules)
+    if maps:
+        clean = maps + clean
+    return clean
+
+
+# -- io ---------------------------------------------------------------------
+
+def run(args, timeout=60, stdin=None):
+    result = subprocess.run(args, input=stdin, capture_output=True, timeout=timeout,
+                            env=ENV, check=False)
+    if result.returncode != 0:
+        raise RulesError('command_failed', '%s failed: %s' % (
+            os.path.basename(args[0]), (result.stderr or result.stdout).decode('utf-8', 'replace').strip()[:300]))
+    return result.stdout.decode('utf-8', 'replace')
+
+
+def psql(query, params=()):
+    args = [RUNUSER, '-u', 'postgres', '--', PSQL, '-X', '-A', '-t', '-q', '-v', 'ON_ERROR_STOP=1',
+            '-d', 'cloudpanel_control']
+    for name, value in params:
+        args += ['-v', '%s=%s' % (name, value)]
+    return run(args, timeout=30, stdin=query.encode())
+
+
+def load_rules(host):
+    data = json.loads(psql("SELECT coalesce((SELECT json_build_object('ip_deny',r.ip_deny,'protected',r.protected,"
+               "'error_pages',r.error_pages,'hotlink',r.hotlink,"
+               "'workdir',r.workdir,'rewrite',r.rewrite,'rate_limit',r.rate_limit,"
+               "'redirects',r.redirects,'maintenance',r.maintenance)::text FROM domain_web_rules r"
+               " JOIN domains d ON d.id=r.domain_id WHERE d.hostname=:'host' AND d.status<>'deleted'"
+               " LIMIT 1),'null');\n", (('host', host),)).strip() or 'null')
+    # to_jsonb: also right before the column exists.
+    outside = psql("SELECT bool_or((to_jsonb(f)->>'country_off')::boolean) FROM firewall_sites f JOIN domains d ON d.id=f.domain_id"
+                   " WHERE d.hostname=:'host' AND d.status<>'deleted';\n", (('host', host),)).strip() == 't'
+    return normalize({**(data or {}), 'country_off': outside})
+
+
+def ruled_hosts():
+    raw = psql("SELECT coalesce(json_agg(d.hostname::text),'[]') FROM domain_web_rules r"
+               " JOIN domains d ON d.id=r.domain_id WHERE d.status<>'deleted';\n").strip()
+    # Sites the operator keeps outside the country rule of the server firewall.
+    outside = psql("SELECT coalesce(json_agg(d.hostname::text),'[]') FROM firewall_sites f JOIN domains d ON d.id=f.domain_id"
+                   " WHERE d.status<>'deleted' AND (to_jsonb(f)->>'country_off')::boolean;\n").strip()
+    return [valid_host(h) for h in {*json.loads(raw or '[]'), *json.loads(outside or '[]')}]
+
+
+def write_file(path, data, mode=0o644):
+    if not path.parent.exists():
+        path.parent.mkdir(parents=True, mode=0o755)
+        os.chmod(path.parent, 0o755)
+    fd, name = tempfile.mkstemp(dir=str(path.parent), prefix='.' + path.name + '.')
+    try:
+        with os.fdopen(fd, 'wb') as handle:
+            handle.write(data)
+        os.chmod(name, mode)
+        os.replace(name, path)
+    except BaseException:
+        try:
+            os.unlink(name)
+        except OSError:
+            pass
+        raise
+
+
+def sync_support(host, files):
+    """Make SUPPORT_ROOT/<host> hold exactly files; returns an undo function."""
+    directory = SUPPORT_ROOT / host
+    backup = None
+    if directory.exists():
+        backup = Path(tempfile.mkdtemp(prefix='katman-web-rules-'))
+        shutil.copytree(directory, backup / 'd', symlinks=True)
+    if files:
+        SUPPORT_ROOT.mkdir(mode=0o755, exist_ok=True)
+        directory.mkdir(mode=0o755, exist_ok=True)
+        wanted = set(files)
+        for existing in sorted(directory.rglob('*'), reverse=True):
+            rel = existing.relative_to(directory).as_posix()
+            if existing.is_file() and rel not in wanted:
+                existing.unlink()
+        for rel, data in files.items():
+            # htpasswd: hashes only; nginx workers (root here) read them
+            write_file(directory / rel, data, 0o640 if rel.endswith('.htpasswd') else 0o644)
+    elif directory.exists():
+        shutil.rmtree(directory)
+
+    def undo():
+        if directory.exists():
+            shutil.rmtree(directory)
+        if backup is not None:
+            shutil.copytree(backup / 'd', directory, symlinks=True)
+            shutil.rmtree(backup, ignore_errors=True)
+
+    def done():
+        if backup is not None:
+            shutil.rmtree(backup, ignore_errors=True)
+    return undo, done
+
+
+def vhost_path(host):
+    path = VHOST_DIR / (host + '.conf')
+    if not path.is_file() or path.is_symlink():
+        raise RulesError('vhost_missing', 'no vhost for this domain')
+    return path
+
+
+def open_folder(base, relative=''):
+    """Directory fd below base; no component may be a symlink."""
+    fd = os.open(base, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    for part in [p for p in relative.split('/') if p]:
+        try:
+            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+        finally:
+            os.close(fd)
+        fd = child
+    return fd
+
+
+def folders_host(host):
+    """Folders of the project that could be served, two levels deep."""
+    host = valid_host(host)
+    text = strip_managed(vhost_path(host).read_text())
+    base = project_root(text) if backend_spans(text, host) else None
+    out = []
+
+    def look(relative, depth):
+        try:
+            fd = open_folder(base, relative)
+        except OSError:
+            return
+        try:
+            with os.scandir(fd) as items:
+                names = [(item.name, item.is_dir(follow_symlinks=False)) for item in items]
+        finally:
+            os.close(fd)
+        out.append({'path': relative or '/', 'index': any(
+            name in ('index.php', 'index.html') and not folder for name, folder in names)})
+        if depth:
+            for name, folder in sorted(names):
+                if folder and name not in SKIP_FOLDERS and WORKDIR_RE.match('/' + name) and len(out) < 200:
+                    look(relative + '/' + name, depth - 1)
+    if base:
+        look('', 2)
+    return {'status': 'ok', 'domain': host, 'supported': bool(base), 'folders': out}
+
+
+def check_workdir(text, rules):
+    base = project_root(strip_managed(text))
+    if not rules['workdir'] or not base:
+        return
+    try:
+        os.close(open_folder(base, rules['workdir']))
+    except OSError:
+        raise RulesError('no_workdir', 'Çalışma dizini bulunamadı: %s' % rules['workdir']) from None
+
+
+def apply_host(host, rules=None, strict=False):
+    host = valid_host(host)
+    rules = load_rules(host) if rules is None else normalize(rules)
+    path = vhost_path(host)
+    old = path.read_text()
+    if strict:
+        check_workdir(old, rules)
+    new = render_vhost(old, host, rules)
+    files = support_files(host, rules)
+    current_files = {}
+    directory = SUPPORT_ROOT / host
+    if directory.exists():
+        for item in directory.rglob('*'):
+            if item.is_file():
+                current_files[item.relative_to(directory).as_posix()] = item.read_bytes()
+    if new == old and current_files == files:
+        return {'status': 'ok', 'domain': host, 'changed': False, 'active': not is_empty(rules)}
+    undo, done = sync_support(host, files)
+    try:
+        if new != old:
+            mode = path.stat().st_mode & 0o777
+            write_file(path, new.encode(), mode)
+        run([NGINX, '-t'])
+        run([SYSTEMCTL, 'reload', 'nginx'])
+        # reload returns before the new workers serve; let the change be live
+        # by the time the panel reports success.
+        time.sleep(RELOAD_SETTLE)
+    except BaseException as error:
+        try:
+            write_file(path, old.encode(), path.stat().st_mode & 0o777)
+        except OSError:
+            pass
+        undo()
+        try:
+            run([NGINX, '-t'])
+            run([SYSTEMCTL, 'reload', 'nginx'])
+        except RulesError:
+            pass
+        if isinstance(error, RulesError):
+            raise RulesError('nginx_rejected' if error.code == 'command_failed' else error.code,
+                             error.message) from None
+        raise
+    done()
+    return {'status': 'ok', 'domain': host, 'changed': True, 'active': not is_empty(rules)}
+
+
+def status_host(host):
+    host = valid_host(host)
+    path = vhost_path(host)
+    text = path.read_text()
+    rules = load_rules(host)
+    return {'status': 'ok', 'domain': host, 'in_sync': render_vhost(text, host, rules) == text,
+            'managed': bool(BLOCK_RE.search(text) or MAPS_RE.search(text))}
+
+
+def reconcile():
+    hosts = set(ruled_hosts())
+    # vhosts that still carry blocks but have no rules any more
+    for path in VHOST_DIR.glob('*.conf'):
+        try:
+            text = path.read_text()
+        except OSError:
+            continue
+        if BLOCK_RE.search(text) or MAPS_RE.search(text) or WORKDIR_LINE.search(text):
+            name = path.name[:-5]
+            if HOST_RE.match(name):
+                hosts.add(name)
+    results = {'changed': [], 'failed': [], 'unchanged': 0}
+    for host in sorted(hosts):
+        try:
+            out = apply_host(host)
+        except RulesError as error:
+            if error.code == 'vhost_missing':
+                continue
+            results['failed'].append({'domain': host, 'code': error.code})
+            continue
+        if out['changed']:
+            results['changed'].append(host)
+        else:
+            results['unchanged'] += 1
+    # support directories of domains that are gone
+    if SUPPORT_ROOT.exists():
+        for directory in SUPPORT_ROOT.iterdir():
+            if directory.is_dir() and directory.name not in hosts:
+                shutil.rmtree(directory, ignore_errors=True)
+    return dict({'status': 'ok'}, **results)
+
+
+@contextmanager
+def locked(timeout=30):
+    LOCK.parent.mkdir(exist_ok=True)
+    fd = os.open(LOCK, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() > deadline:
+                    raise RulesError('busy', 'another web rules change is running') from None
+                time.sleep(0.1)
+        yield
+    finally:
+        os.close(fd)
+
+
+def main(argv):
+    verb = argv[0] if argv else ''
+    if verb in ('-h', '--help', ''):
+        print(__doc__.strip())
+        return 0
+    try:
+        if os.geteuid() != 0:
+            raise RulesError('not_root', 'must run as root')
+        if verb == 'reconcile' and len(argv) == 1:
+            with locked():
+                result = reconcile()
+        elif verb in ('apply', 'status', 'folders') and len(argv) == 1:
+            raw = sys.stdin.buffer.read(MAX_STDIN + 1)
+            if len(raw) > MAX_STDIN:
+                raise RulesError('invalid_request', 'request too large')
+            try:
+                payload = json.loads(raw or b'{}')
+            except ValueError:
+                raise RulesError('invalid_request', 'JSON required') from None
+            if not isinstance(payload, dict) or set(payload) != {'domain'}:
+                raise RulesError('invalid_request', 'expected {"domain": ...}')
+            if verb == 'folders':
+                result = folders_host(payload['domain'])
+            else:
+                with locked():
+                    result = (apply_host(payload['domain'], strict=True) if verb == 'apply'
+                              else status_host(payload['domain']))
+        else:
+            raise RulesError('invalid_request', 'usage: apply|status|folders|reconcile')
+    except RulesError as error:
+        print(json.dumps({'status': 'error', 'code': error.code, 'message': error.message}))
+        return 1
+    except Exception:  # noqa: BLE001 - always one JSON line
+        print(json.dumps({'status': 'error', 'code': 'internal', 'message': 'web rules operation failed'}))
+        return 1
+    print(json.dumps(result, sort_keys=True))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

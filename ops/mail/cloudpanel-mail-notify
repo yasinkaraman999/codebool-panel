@@ -1,0 +1,90 @@
+#!/usr/bin/env bash
+# cloudpanel-mail-notify <unit-name>
+#
+# Appends a mail notification to a failed systemd unit (cloudpanel-alert@).
+# Delivers through the msmtp sendmail shim, i.e. the same SMTP settings the
+# API mailer uses. It never prints credentials and stays silent when msmtp is
+# not installed, so the platform keeps working without the optional relay.
+#
+# Exit is always 0 (the alert helper stays authoritative); set
+# CLOUDPANEL_MAIL_STRICT=1 to make failures non-zero for tests.
+set -uo pipefail
+
+UNIT=${1:-${MONITORING_UNIT_NAME:-unknown-unit}}
+# Keep the subject free of header injection and shell metacharacters.
+UNIT=$(printf '%s' "$UNIT" | tr -c 'A-Za-z0-9@._:-' '_' | cut -c1-200)
+[[ -n $UNIT ]] || UNIT=unknown-unit
+
+ENV_FILE=${CLOUDPANEL_SMTP_ENV:-/etc/cloudpanel-control/smtp.env}
+STRICT=${CLOUDPANEL_MAIL_STRICT:-0}
+TAG=cloudpanel-mail-notify
+
+say() {
+  if command -v logger >/dev/null 2>&1; then
+    logger -t "$TAG" -p "daemon.${2:-info}" -- "$1" 2>/dev/null || true
+  fi
+  [[ ${CLOUDPANEL_MAIL_VERBOSE:-0} == 1 ]] && printf '%s\n' "$1" >&2
+  return 0
+}
+
+finish() {
+  if [[ $1 != 0 && $STRICT == 1 ]]; then
+    exit "$1"
+  fi
+  exit 0
+}
+
+# msmtp is optional: no binary means no mail, never a failed alert unit.
+if ! command -v msmtp >/dev/null 2>&1 && [[ -z ${CLOUDPANEL_SENDMAIL:-} ]]; then
+  say "msmtp not installed; skipping mail for $UNIT" notice
+  finish 0
+fi
+
+SENDMAIL=${CLOUDPANEL_SENDMAIL:-/usr/sbin/sendmail}
+if [[ ! -x $SENDMAIL ]]; then
+  say "sendmail shim missing at $SENDMAIL; skipping mail for $UNIT" warning
+  finish 1
+fi
+
+# ADMIN_EMAIL from the shared env; fall back to root, which /etc/aliases maps.
+TO=root
+if [[ -r $ENV_FILE ]]; then
+  CANDIDATE=$(sed -n 's/^ADMIN_EMAIL=//p' "$ENV_FILE" | head -n 1 | tr -d '"'"'"'[:space:]\r')
+  case $CANDIDATE in
+    *@*.*) [[ $CANDIDATE == *[!A-Za-z0-9@._%+-]* ]] || TO=$CANDIDATE ;;
+  esac
+fi
+
+HOST=$(hostname 2>/dev/null || printf 'unknown-host')
+STATE=$(systemctl show "$UNIT" -p ActiveState -p SubState -p Result -p ExecMainStatus \
+          --no-pager 2>/dev/null | cut -c1-200)
+LOG=$(journalctl -u "$UNIT" -n 40 --no-pager -o short-iso 2>/dev/null | cut -c1-400)
+[[ -n $LOG ]] || LOG='(no journal entries)'
+
+BODY=$(mktemp "${TMPDIR:-/tmp}/cloudpanel-mail.XXXXXX") || exit 0
+trap 'rm -f "$BODY"' EXIT INT TERM
+
+{
+  printf 'To: %s\n' "$TO"
+  printf 'Subject: [cloudpanel] systemd unit failed: %s\n' "$UNIT"
+  printf 'Date: %s\n' "$(date -R 2>/dev/null || date)"
+  printf 'Auto-Submitted: auto-generated\n'
+  printf 'X-CloudPanel-Unit: %s\n' "$UNIT"
+  printf '\n'
+  printf 'unit: %s\nhost: %s\ntime: %s\n\n' "$UNIT" "$HOST" "$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+  printf 'state:\n%s\n\n' "${STATE:-unknown}"
+  printf 'journal (last 40 lines):\n%s\n' "$LOG"
+} >"$BODY"
+
+if command -v timeout >/dev/null 2>&1; then
+  timeout 45 "$SENDMAIL" -t -oi <"$BODY"
+else
+  "$SENDMAIL" -t -oi <"$BODY"
+fi
+RC=$?
+if [[ $RC == 0 ]]; then
+  say "mail sent for $UNIT to $TO" info
+else
+  say "mail for $UNIT failed rc=$RC" err
+fi
+finish "$RC"

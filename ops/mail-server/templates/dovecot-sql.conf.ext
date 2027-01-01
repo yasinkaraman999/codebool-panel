@@ -1,0 +1,7 @@
+# Managed by cloudpanel-mail-helper -- do not edit by hand.
+driver = pgsql
+connect = host=/var/run/postgresql dbname={{DB_NAME}} user=cloudpanel-mail
+default_pass_scheme = SHA512-CRYPT
+password_query = {{PASSWORD_QUERY}}
+user_query = {{USER_QUERY}}
+iterate_query = {{ITERATE_QUERY}}

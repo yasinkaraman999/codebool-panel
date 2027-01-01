@@ -1,0 +1,11 @@
+[Unit]
+Description=Re-sync the egress policy when a site account is added or removed
+
+[Path]
+# useradd/userdel (site provision/retire) rewrite /etc/passwd atomically.
+PathChanged=/etc/passwd
+PathChanged=/etc/cloudpanel-control/egress.json
+Unit=cloudpanel-egress-resync.service
+
+[Install]
+WantedBy=paths.target

@@ -1,0 +1,11 @@
+[Unit]
+Description=Quarantine site mail held back by the outgoing rate limit
+After=postfix.service rspamd.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/cloudpanel-mail-limit sweep --snapshot
+StandardInput=null
+Nice=10
+TimeoutStartSec=60
+UMask=0077

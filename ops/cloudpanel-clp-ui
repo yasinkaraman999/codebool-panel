@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# CloudPanel web UI on demand (audit H-01 mitigation).
+#
+# The `clp` account needs `sudo ALL`: clpctl (which this platform's own
+# provisioning calls) re-executes as clp and runs bash -c / tee / useradd /
+# chown via sudo, so narrowing that rule is root-equivalent anyway and removing
+# it breaks site creation. What can be removed is the attack surface that turns
+# into code execution *as clp*: CloudPanel's web UI (clp-nginx on 127.0.0.1:8443
+# + clp-php-fpm), which carries the unpatched upstream RCE. The katman panel
+# replaces it, and clpctl is a CLI that does not need it.
+#
+#   cloudpanel-clp-ui status
+#   cloudpanel-clp-ui off            stop + disable (survives reboot)
+#   cloudpanel-clp-ui on [MINUTES]   start for MINUTES (default 60, max 480),
+#                                    then stop automatically
+set -euo pipefail
+UNITS=(clp-nginx.service clp-php-fpm.service)
+TIMER_UNIT=cloudpanel-clp-ui-autooff
+[[ $(id -u) == 0 ]] || { echo 'Run as root' >&2; exit 1; }
+
+state() {
+  local unit
+  for unit in "${UNITS[@]}"; do
+    printf '%s active=%s enabled=%s\n' "$unit" \
+      "$(systemctl is-active "$unit" 2>/dev/null || true)" \
+      "$(systemctl is-enabled "$unit" 2>/dev/null || true)"
+  done
+  if systemctl list-timers --all --no-legend "$TIMER_UNIT.timer" 2>/dev/null | grep -q .; then
+    echo "auto-off: $(systemctl show -p NextElapseUSecRealtime --value "$TIMER_UNIT.timer")"
+  fi
+}
+
+case ${1:-status} in
+  status)
+    state
+    ;;
+  off)
+    systemctl stop "$TIMER_UNIT.timer" 2>/dev/null || true
+    systemctl disable --now "${UNITS[@]}"
+    state
+    ;;
+  on)
+    minutes=${2:-60}
+    [[ $minutes =~ ^[0-9]{1,3}$ ]] && (( minutes >= 5 && minutes <= 480 )) \
+      || { echo 'MINUTES must be 5..480' >&2; exit 2; }
+    systemctl stop "$TIMER_UNIT.timer" 2>/dev/null || true
+    systemctl reset-failed "$TIMER_UNIT.service" "$TIMER_UNIT.timer" 2>/dev/null || true
+    systemctl start "${UNITS[@]}"
+    systemd-run --quiet --unit="$TIMER_UNIT" --on-active="${minutes}min" \
+      /usr/local/sbin/cloudpanel-clp-ui off
+    echo "CloudPanel UI on for ${minutes} min: ssh -L 8443:127.0.0.1:8443 panel@<vm>"
+    state
+    ;;
+  *)
+    echo 'usage: cloudpanel-clp-ui status|off|on [MINUTES]' >&2
+    exit 2
+    ;;
+esac

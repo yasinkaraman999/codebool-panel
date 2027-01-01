@@ -1,0 +1,14 @@
+[Unit]
+Description=Re-check which old PHP-FPM versions are in use
+
+[Timer]
+OnBootSec=10min
+# A clock time, not "so long after the last run": that lost its next run when
+# systemd reloaded during a deploy, and the job silently stopped.
+OnCalendar=hourly
+RandomizedDelaySec=5min
+Unit=cloudpanel-php-versions.service
+Persistent=true
+
+[Install]
+WantedBy=timers.target

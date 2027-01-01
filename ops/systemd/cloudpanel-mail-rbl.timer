@@ -1,0 +1,13 @@
+[Unit]
+Description=Daily mail blocklist (RBL) check
+
+[Timer]
+OnBootSec=15min
+OnCalendar=daily
+RandomizedDelaySec=1h
+AccuracySec=5min
+Persistent=true
+Unit=cloudpanel-mail-rbl.service
+
+[Install]
+WantedBy=timers.target

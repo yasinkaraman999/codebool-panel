@@ -1,0 +1,1107 @@
+#!/usr/bin/python3 -I
+"""Root boundary of the server-wide Docker page (superadmin; docs/docker-manager.md).
+
+The page manages containers, images, compose projects, networks, volumes,
+registries and the daemon settings of the whole server, but it is not a root
+shell: no privileged mode, host network, device, Docker socket or host path
+outside /var/lib/katman-docker, and everything the panel itself runs (customer
+sites, subscription applications, webmail) can only be looked at here.
+
+Usage: cloudpanel-docker-admin <verb>     (JSON object on stdin, one JSON line out)
+"""
+import importlib.machinery
+import importlib.util
+import ipaddress
+import json
+import os
+import re
+import shutil
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+import yaml
+
+APPS = '/usr/local/sbin/cloudpanel-apps'
+if not os.path.exists(APPS):                       # source tree (tests)
+    APPS = str(Path(__file__).resolve().parent / 'cloudpanel-apps')
+_loader = importlib.machinery.SourceFileLoader('katman_docker_apps', APPS)
+sys.dont_write_bytecode = True
+ka = importlib.util.module_from_spec(importlib.util.spec_from_loader(_loader.name, _loader))
+_loader.exec_module(ka)
+AppError, docker, run, clean = ka.AppError, ka.docker, ka.run, ka.clean
+
+CONF = Path('/etc/cloudpanel-docker')
+AUTH = CONF / 'auth'
+PROJECTS = CONF / 'compose'
+DATA = Path('/var/lib/katman-docker')
+FILES = DATA / 'files'                              # folders a container may mount
+COMPOSE_DATA = DATA / 'compose'                     # ./ of each compose project
+ARCHIVES = DATA / 'images'
+DAEMON = Path('/etc/docker/daemon.json')
+SYSTEMCTL = '/usr/bin/systemctl'
+MAX_STDIN = 524288
+MANAGED = ('katman.site', 'katman.app', 'katman.sub', 'cloudpanel.webmail')
+MANAGED_NAMES = ('katman-', 'kapp-', 'cloudpanel-')
+RUNTIME_IMAGES = ('mcr.microsoft.com/dotnet/aspnet', 'mcr.microsoft.com/dotnet/sdk',
+                  'roundcube/roundcubemail')
+DEFAULT_NET = 'katman-admin'
+NAME_RE = re.compile(r'\A[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}\Z')
+PROJECT_RE = re.compile(r'\A[a-z0-9][a-z0-9_-]{0,39}\Z')
+REF_RE = re.compile(r'\A[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}\Z')
+FOLDER_RE = re.compile(r'\A[A-Za-z0-9_@+-][A-Za-z0-9._@+-]{0,63}(?:/[A-Za-z0-9_@+-][A-Za-z0-9._@+-]{0,63}){0,5}\Z')
+IMAGE_ID_RE = re.compile(r'\A(?:sha256:)?[0-9a-f]{12,64}\Z')
+RESTART = ('no', 'on-failure', 'unless-stopped', 'always')
+
+SERVICE_KEYS = {
+    'image', 'command', 'entrypoint', 'environment', 'ports', 'expose', 'volumes', 'networks', 'restart',
+    'depends_on', 'healthcheck', 'container_name', 'hostname', 'labels', 'mem_limit', 'mem_reservation',
+    'memswap_limit', 'cpus', 'cpu_shares', 'pids_limit', 'deploy', 'stop_grace_period', 'stop_signal', 'user',
+    'working_dir', 'init', 'tty', 'stdin_open', 'logging', 'ulimits', 'shm_size', 'tmpfs', 'extra_hosts', 'dns',
+    'read_only', 'cap_drop', 'cap_add', 'security_opt', 'platform', 'pull_policy', 'scale', 'profiles', 'links'}
+TOP_KEYS = {'version', 'name', 'services', 'networks', 'volumes'}
+CAPS = {'CHOWN', 'DAC_OVERRIDE', 'FOWNER', 'FSETID', 'KILL', 'SETGID', 'SETUID', 'SETPCAP', 'SETFCAP',
+        'NET_BIND_SERVICE', 'SYS_CHROOT', 'AUDIT_WRITE', 'SYS_NICE', 'IPC_LOCK', 'NET_RAW'}
+
+
+def bad(message):
+    raise AppError('invalid', message)
+
+
+def text(payload, key, pattern, message, default=None):
+    value = payload.get(key, default)
+    if not isinstance(value, str) or not pattern.match(value):
+        bad(message)
+    return value
+
+
+def number(payload, key, low, high, message, default=None):
+    value = payload.get(key)
+    if value in (None, ''):
+        value = default
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+        bad(message)
+    return value
+
+
+def json_lines(*argv, timeout=60):
+    out = docker(*argv, '--format', '{{json .}}', timeout=timeout).stdout.decode('utf-8', 'replace')
+    return [json.loads(line) for line in out.splitlines() if line.startswith('{')]
+
+
+def auth():
+    """Client options with every login of the administrator."""
+    return ['--config', str(AUTH)] if (AUTH / 'config.json').exists() else []
+
+
+# -- containers --------------------------------------------------------------
+
+def owner(meta):
+    """Who runs it: site / app / system / compose / free."""
+    labels = (meta.get('Config') or {}).get('Labels') or {}
+    name = str(meta.get('Name') or '').lstrip('/')
+    if labels.get('katman.app') or name.startswith('kapp-'):
+        return {'kind': 'app', 'id': labels.get('katman.app'), 'sub': labels.get('katman.sub')}
+    if labels.get('katman.site') or name.startswith('katman-'):
+        return {'kind': 'site', 'id': labels.get('katman.site')}
+    if name.startswith('cloudpanel-') or labels.get('cloudpanel.webmail'):
+        return {'kind': 'system'}
+    if labels.get('com.docker.compose.project'):
+        return {'kind': 'compose', 'project': labels['com.docker.compose.project'],
+                'service': labels.get('com.docker.compose.service')}
+    return {'kind': 'free'}
+
+
+def all_metas(size=False):
+    ids = docker('ps', '-aq', '--no-trunc').stdout.decode().split()
+    if not ids:
+        return []
+    return json.loads(docker('container', 'inspect', *(['--size'] if size else []), *ids,
+                             check=False, timeout=120).stdout or b'[]')
+
+
+def target(payload, change=True):
+    ident = text(payload, 'id', REF_RE, 'Konteyner bulunamadı')
+    meta = ka.inspect(ident)
+    if not meta:
+        raise AppError('not_found', 'Konteyner bulunamadı')
+    if change and owner(meta)['kind'] in ('site', 'app', 'system'):
+        raise AppError('conflict', 'Bu konteyneri panel yönetiyor; kendi sayfasından değiştirin')
+    return meta
+
+
+def port_list(meta):
+    out = []
+    for key, items in ((meta.get('HostConfig') or {}).get('PortBindings') or {}).items():
+        for item in items or []:
+            out.append({'container': key, 'host': item.get('HostPort') or '',
+                        'public': item.get('HostIp') not in ('127.0.0.1', '::1')})
+    return out
+
+
+def containers(_):
+    metas = all_metas(size=True)
+    first, began = {m['Id']: ka.cpu_usec(m) for m in metas}, time.monotonic()
+    if any(value is not None for value in first.values()):
+        time.sleep(0.25)
+    out = []
+    for meta in metas:
+        state, host = meta.get('State') or {}, meta.get('HostConfig') or {}
+        after, cpu = ka.cpu_usec(meta), None
+        if after is not None and first[meta['Id']] is not None:
+            cpu = round((after - first[meta['Id']]) / 1e4 / (time.monotonic() - began), 1)
+        nets = (meta.get('NetworkSettings') or {}).get('Networks') or {}
+        out.append({
+            'id': meta['Id'][:12], 'name': str(meta.get('Name') or '').lstrip('/'),
+            'image': (meta.get('Config') or {}).get('Image'), 'owner': owner(meta),
+            'status': state.get('Status'), 'exit_code': state.get('ExitCode'),
+            'health': (state.get('Health') or {}).get('Status'), 'created': meta.get('Created'),
+            'started': state.get('StartedAt'), 'restart': (host.get('RestartPolicy') or {}).get('Name') or 'no',
+            'ip': next((n.get('IPAddress') for n in nets.values() if n.get('IPAddress')), None),
+            'listening': ka.listening(meta) if state.get('Running') else None,
+            'networks': sorted(nets), 'ports': port_list(meta), 'cpu_percent': cpu,
+            'memory_bytes': ka.memory_bytes(meta) if state.get('Running') else None,
+            'memory_limit': host.get('Memory') or None, 'cpus': (host.get('NanoCpus') or 0) / 1e9 or None,
+            'layer_bytes': meta.get('SizeRw')})
+    return {'containers': sorted(out, key=lambda item: item['name']), 'busy_ports': busy_ports()}
+
+
+def container_inspect(payload):
+    meta = target(payload, change=False)
+    details = ka.describe(meta, ka.inspect_image(meta.get('Image') or ''))
+    config = meta.get('Config') or {}
+    # Values may be passwords of customers; only the names leave the server.
+    config['Env'] = [str(item).split('=', 1)[0] + '=•••' for item in config.get('Env') or []]
+    return {'inspect': meta, 'details': details, 'owner': owner(meta), 'ports': port_list(meta)}
+
+
+def container_action(payload):
+    action = payload.get('action')
+    if action not in ('start', 'stop', 'restart', 'kill', 'pause', 'unpause'):
+        bad('bilinmeyen işlem')
+    meta = target(payload)
+    ensure_firewall()
+    docker(action, *(['--time', '15'] if action in ('stop', 'restart') else []), meta['Id'], timeout=90)
+    return {}
+
+
+def container_remove(payload):
+    meta = target(payload)
+    if owner(meta)['kind'] == 'compose' and (PROJECTS / owner(meta)['project']).is_dir():
+        raise AppError('conflict', 'Bu konteyner bir Compose projesinin; Compose sekmesinden kaldırın')
+    docker('rm', '--force', *(['--volumes'] if payload.get('volumes') is True else []), meta['Id'], timeout=90)
+    return {}
+
+
+def container_rename(payload):
+    docker('rename', target(payload)['Id'], free_name(payload.get('name')))
+    return {}
+
+
+def container_update(payload):
+    meta, argv = target(payload), []
+    memory = number(payload, 'memory_mb', 16, 1048576, 'RAM sınırı geçersiz')
+    cpu = number(payload, 'cpu_millis', 50, 256000, 'CPU sınırı geçersiz')
+    if memory:
+        argv += ['--memory', '%dm' % memory, '--memory-swap', '%dm' % memory]
+    if cpu:
+        argv += ['--cpus', '%.3f' % (cpu / 1000)]
+    if payload.get('restart') is not None:
+        argv += ['--restart', restart(payload)]
+    if argv:
+        docker('update', *argv, meta['Id'])
+    return {}
+
+
+def container_logs(payload):
+    meta = target(payload, change=False)
+    return ka.read_logs(meta['Id'], payload, 2000)
+
+
+def container_exec(payload):
+    meta, script = target(payload), payload.get('script')
+    if not isinstance(script, str) or not script.strip() or len(script) > 8192 or '\0' in script:
+        bad('Komut boş ya da çok uzun')
+    code, raw = ka.bounded([ka.DOCKER, 'exec', '--interactive', meta['Id'], '/bin/sh'], 60,
+                           stdin=script.encode() + b'\n')
+    return {'exit_code': code, 'timed_out': code is None, 'text': clean(raw, ka.OUTPUT_MAX)}
+
+
+def container_commit(payload):
+    meta, image = target(payload, change=False), tag(payload.get('image'))
+    kind = owner(meta)['kind']
+    if kind in ('site', 'system'):
+        raise AppError('conflict', 'Bu konteyneri panel yönetiyor; imajı oluşturulamaz')
+    if ka.inspect_image(image):
+        # Another container may be reinstalled from that name.
+        raise AppError('conflict', 'Bu adda bir imaj zaten var; başka bir ad ya da etiket yazın')
+    if ka.free_mb() - ((ka.inspect(meta['Id'], size=True) or {}).get('SizeRw') or 0) // ka.MIB < ka.MIN_FREE_MB:
+        raise AppError('disk', 'Sunucuda yeterli boş disk yok')
+    changes = []
+    if kind == 'app':
+        # The copy belongs to the server, not to the subscription, and must
+        # not carry the customer's passwords.
+        base = ka.inspect_image(meta.get('Image') or '')
+        changes = ['LABEL katman.app= katman.sub=']
+        changes += ['ENV %s=' % item['key'] for item in ka.describe(meta, base)['env']
+                    if item['value'] is None and ka.KEY_RE.match(item['key'])]
+    docker('commit', *(part for change in changes for part in ('--change', change)), meta['Id'], image, timeout=600)
+    return {}
+
+
+def container_network(payload):
+    meta = target(payload)
+    name = own_network(payload.get('network'))
+    action = payload.get('action')
+    if action not in ('connect', 'disconnect'):
+        bad('bilinmeyen işlem')
+    docker('network', action, name, meta['Id'])
+    return {}
+
+
+def containers_prune(_):
+    removed = []
+    for meta in all_metas():
+        if owner(meta)['kind'] == 'free' and (meta.get('State') or {}).get('Status') in ('exited', 'created', 'dead'):
+            if docker('rm', meta['Id'], check=False).returncode == 0:
+                removed.append(meta['Name'].lstrip('/'))
+    return {'removed': removed}
+
+
+def free_name(name):
+    if not isinstance(name, str) or not NAME_RE.match(name):
+        bad('Ad yalnız harf, rakam, nokta, tire ve alt çizgi içerebilir')
+    if name.lower().startswith(MANAGED_NAMES):
+        bad('“%s” ile başlayan adlar panele ayrılmıştır' % name.split('-')[0])
+    if ka.inspect(name):
+        raise AppError('conflict', 'Bu adda bir konteyner zaten var')
+    return name
+
+
+def restart(payload):
+    value = payload.get('restart') or 'unless-stopped'
+    if value not in RESTART:
+        bad('Yeniden başlatma seçeneği geçersiz')
+    return 'on-failure:5' if value == 'on-failure' else value
+
+
+def host_port(value):
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 65535:
+        bad('Sunucu portu geçersiz')
+    if ka.PORT_RANGE[0] <= value <= ka.PORT_RANGE[1]:
+        bad('%d–%d arası portlar aboneliklerin uygulamalarına ayrılmıştır' % ka.PORT_RANGE)
+    return value
+
+
+def plain_folder(base, name):
+    """base/name, created when missing; a symlink on the way is refused."""
+    if not FOLDER_RE.match(name):
+        bad('Klasör adı geçersiz: ' + name[:60])
+    return checked_source(base, str(base / name))
+
+
+def checked_source(base, source):
+    path = Path(os.path.normpath(source))
+    if path != base and base not in path.parents:
+        bad('Sunucu klasörü yalnız %s altında olabilir' % base)
+    base.mkdir(mode=0o755, parents=True, exist_ok=True)
+    current = base
+    for part in path.relative_to(base).parts:
+        current = current / part
+        if current.is_symlink():
+            bad('Bağ (symlink) üzerinden klasör bağlanamaz')
+        if not current.exists():
+            current.mkdir(mode=0o755)
+            os.chmod(current, 0o755)
+    if not (path.is_dir() or path.is_file()):
+        bad('Yalnız klasör ve dosya bağlanabilir')
+    return path
+
+
+def words(payload, key):
+    value = payload.get(key) or []
+    if (not isinstance(value, list) or len(value) > 100
+            or any(not isinstance(item, str) or '\0' in item or len(item) > 4096 for item in value)):
+        bad('Komut geçersiz')
+    return value
+
+
+def pairs(payload, key, message):
+    value = payload.get(key) or {}
+    if not isinstance(value, dict) or len(value) > 200:
+        bad(message)
+    for name, item in value.items():
+        if not ka.KEY_RE.match(name) or not isinstance(item, str) or re.search(r'[\r\n\0]', item) or len(item) > 8192:
+            bad(message + ': ' + name[:60])
+    return value
+
+
+def create_argv(payload, env_path):
+    """`docker create` arguments; every value is checked here."""
+    name = free_name(payload.get('name'))
+    ka.parse_image(payload.get('image'))
+    argv = ['create', '--name', name, '--restart', restart(payload), '--label', 'katman.admin=1',
+            '--security-opt', 'no-new-privileges', '--log-driver', 'json-file',
+            '--log-opt', 'max-size=10m', '--log-opt', 'max-file=3', '--env-file', str(env_path)]
+    memory = number(payload, 'memory_mb', 16, 1048576, 'RAM sınırı geçersiz')
+    cpu = number(payload, 'cpu_millis', 50, 256000, 'CPU sınırı geçersiz')
+    if memory:
+        argv += ['--memory', '%dm' % memory, '--memory-swap', '%dm' % memory]
+    if cpu:
+        argv += ['--cpus', '%.3f' % (cpu / 1000)]
+    if payload.get('tty') is True:
+        argv += ['--tty', '--interactive']
+    for port in payload.get('ports') or []:
+        inner = number(port, 'container', 1, 65535, 'Konteyner portu geçersiz')
+        if inner is None or port.get('proto', 'tcp') not in ('tcp', 'udp'):
+            bad('Port geçersiz')
+        argv += ['--publish', '%s:%d:%d/%s' % ('0.0.0.0' if port.get('public') is True else '127.0.0.1',
+                                               host_port(port.get('host')), inner, port.get('proto', 'tcp'))]
+    for mount in payload.get('volumes') or []:
+        path, source = mount.get('target'), str(mount.get('source') or '')
+        if not ka.valid_mount(path):
+            bad('Konteyner yolu geçersiz: ' + str(path)[:60])
+        if mount.get('type') == 'folder':
+            item = 'type=bind,source=%s,target=%s' % (plain_folder(FILES, source), path)
+        elif REF_RE.match(source) and not source.startswith('kapp-'):
+            item = 'type=volume,source=%s,target=%s' % (source, path)
+        else:
+            bad('Birim adı geçersiz: ' + source[:60])
+        argv += ['--mount', item + (',readonly' if mount.get('readonly') is True else '')]
+    for key, value in pairs(payload, 'labels', 'Etiket geçersiz').items():
+        if key.startswith(('katman', 'cloudpanel', 'com.docker')):
+            bad('Bu etiket adı ayrılmıştır: ' + key)
+        argv += ['--label', '%s=%s' % (key, value)]
+    networks = payload.get('networks') or [DEFAULT_NET]
+    if not isinstance(networks, list) or len(networks) > 5:
+        bad('Ağ geçersiz')
+    argv += ['--network', own_network(networks[0], create=True)]
+    entry = words(payload, 'entrypoint')
+    if entry:
+        argv += ['--entrypoint', entry[0]]
+    return name, [own_network(n) for n in networks[1:]], argv + [payload['image'], *entry[1:],
+                                                                 *words(payload, 'command')]
+
+
+def port_taken(message):
+    """Docker's long bind error as one sentence, or None."""
+    found = re.search(r':(\d{1,5})(?:/\w+)?(?: \([^)]*\))?(?: failed)?: (?:address already in use|port is already allocated)', message)
+    return 'Sunucuda %s portu kullanımda; başka bir sunucu portu seçin' % found.group(1) if found else None
+
+
+def busy_ports():
+    ports = set()
+    for table in ('/proc/net/tcp', '/proc/net/tcp6'):
+        for line in Path(table).read_text().splitlines()[1:]:
+            field = line.split()
+            if field[3] == '0A':                     # LISTEN
+                ports.add(int(field[1].rsplit(':', 1)[1], 16))
+    return sorted(ports)
+
+
+def container_create(payload):
+    env = pairs(payload, 'env', 'Ortam değişkeni geçersiz')
+    ka.RUN.mkdir(mode=0o700, exist_ok=True)
+    fd, env_path = tempfile.mkstemp(dir=str(ka.RUN), prefix='env-')
+    try:
+        with os.fdopen(fd, 'w') as handle:
+            handle.write(''.join('%s=%s\n' % item for item in env.items()))
+        name, extra, argv = create_argv(payload, env_path)
+        if not ka.inspect_image(payload['image']):
+            image_pull({'image': payload['image']})
+        docker(*argv, timeout=300)
+    finally:
+        os.unlink(env_path)
+    for network in extra:
+        docker('network', 'connect', network, name)
+    started = docker('start', name, check=False)
+    problem = clean(started.stderr).strip() if started.returncode else ka.settle(name, True)
+    if problem:
+        if started.returncode:                     # e.g. port in use: nothing worth keeping
+            docker('rm', '--force', name, check=False)
+        raise AppError('start_failed', port_taken(problem) or problem)
+    return {'name': name}
+
+
+# -- images ------------------------------------------------------------------
+
+def tag(value):
+    ka.parse_image(value)
+    if '@' in value:
+        bad('Etiket geçersiz')
+    return value if ':' in value.rsplit('/', 1)[-1] else value + ':latest'
+
+
+def image_users():
+    users = {}
+    for meta in all_metas():
+        users.setdefault(meta.get('Image'), []).append(str(meta.get('Name') or '').lstrip('/'))
+    return users
+
+
+def images(_):
+    users, tenant, out = image_users(), ka.read_state()['pulled'], []
+    ids = sorted(set(docker('image', 'ls', '-q', '--no-trunc').stdout.decode().split()))
+    metas = json.loads(docker('image', 'inspect', *ids, check=False).stdout or b'[]') if ids else []
+    for meta in metas:
+        tags = [t for t in meta.get('RepoTags') or [] if '<none>' not in t]
+        digests = meta.get('RepoDigests') or []
+        used = users.get(meta['Id'], [])
+        runtime = not tags and any(d.split('@')[0] in RUNTIME_IMAGES for d in digests)
+        managed = [n for n in used if n.lower().startswith(MANAGED_NAMES)]
+        out.append({'id': meta['Id'], 'tags': tags, 'digest': digests[0] if digests else None,
+                    'size': meta.get('Size'), 'created': meta.get('Created'), 'containers': used,
+                    'protected': bool(runtime or managed), 'tenant': any(t in tenant for t in tags)})
+    return {'images': sorted(out, key=lambda item: item['created'] or '', reverse=True), 'free_mb': ka.free_mb()}
+
+
+def known_image(payload):
+    ident = payload.get('id')
+    if not isinstance(ident, str) or not (IMAGE_ID_RE.match(ident) or ka.IMAGE_RE.match(ident)):
+        bad('İmaj bulunamadı')
+    return ident
+
+
+def image_pull(payload):
+    image = tag(payload.get('image')) if '@' not in str(payload.get('image')) else payload['image']
+    ka.check_registry(image)
+    with ka.lock('pull', timeout=ka.PULL_TIMEOUT):
+        ka.pull_image(image, auth())
+    with ka.state() as saved:
+        if image in saved['pulled']:
+            saved['pulled'][image] = ''            # the administrator's now: tenant cleanup keeps it
+    return {'image': image}
+
+
+def image_remove(payload):
+    ident = known_image(payload)
+    row = next((i for i in images(None)['images'] if i['id'] == ident or ident in i['tags']), None)
+    if not row:
+        raise AppError('not_found', 'İmaj bulunamadı')
+    if row['protected']:
+        raise AppError('conflict', 'Bu imajı panelin siteleri kullanıyor; silinemez')
+    if row['containers']:
+        raise AppError('conflict', 'İmajı kullanan konteynerler var: ' + ', '.join(row['containers'][:5]))
+    for item in ([ident] if ident in row['tags'] else row['tags'] or [ident]):
+        docker('image', 'rm', item, timeout=120)
+    return {}
+
+
+def images_prune(payload):
+    removed, before = [], ka.free_mb()
+    for row in images(None)['images']:
+        if row['protected'] or row['containers'] or row['tenant'] or (row['tags'] and payload.get('all') is not True):
+            continue
+        for item in row['tags'] or [row['id']]:
+            if docker('image', 'rm', item, timeout=120, check=False).returncode == 0:
+                removed.append(item)
+    docker('builder', 'prune', '--force', timeout=300, check=False)
+    return {'removed': removed, 'freed_mb': max(0, ka.free_mb() - before)}
+
+
+def image_tag(payload):
+    docker('image', 'tag', known_image(payload), tag(payload.get('image')))
+    return {}
+
+
+def image_push(payload):
+    source, image = known_image(payload), tag(payload.get('image'))
+    ka.check_registry(image)
+    docker('image', 'tag', source, image)
+    code, raw = ka.bounded([ka.DOCKER, *auth(), 'push', '--quiet', image], 1700)
+    if code:
+        message = clean(raw, 400).strip()
+        if 'denied' in message or 'unauthorized' in message:
+            message = 'Depo kabul etmedi. Depo sekmesinden giriş yapın ve imaj adının hesabınıza ait olduğunu denetleyin.'
+        raise AppError('image', message or 'İmaj gönderilemedi')
+    return {'image': image}
+
+
+def archive(payload):
+    name = text(payload, 'file', re.compile(r'\A[A-Za-z0-9][A-Za-z0-9._-]{0,99}\.tar\Z'), 'Dosya adı geçersiz')
+    path = ARCHIVES / name
+    if path.is_symlink():
+        bad('Dosya adı geçersiz')
+    return path
+
+
+def image_save(payload):
+    ident, path = known_image(payload), archive(payload)
+    ARCHIVES.mkdir(mode=0o700, parents=True, exist_ok=True)
+    meta = ka.inspect_image(ident)
+    if not meta:
+        raise AppError('not_found', 'İmaj bulunamadı')
+    if path.exists():
+        raise AppError('conflict', 'Bu adda bir dosya var')
+    if ka.free_mb() - int(meta.get('Size') or 0) // ka.MIB < ka.MIN_FREE_MB:
+        raise AppError('disk', 'Sunucuda yeterli boş disk yok')
+    try:
+        docker('save', '--output', str(path), ident, timeout=1200)
+    except AppError:
+        path.unlink(missing_ok=True)
+        raise
+    return {'file': path.name}
+
+
+def image_load(payload):
+    path = archive(payload)
+    if not path.is_file():
+        raise AppError('not_found', 'Dosya bulunamadı')
+    if ka.free_mb() - 2 * path.stat().st_size // ka.MIB < ka.MIN_FREE_MB // 2:
+        raise AppError('disk', 'Sunucuda yeterli boş disk yok')
+    out = docker('load', '--quiet', '--input', str(path), timeout=1200).stdout
+    return {'text': clean(out, 400).strip()}
+
+
+def archives(_):
+    if not ARCHIVES.is_dir():
+        return {'files': [], 'path': str(ARCHIVES)}
+    return {'path': str(ARCHIVES), 'files': [
+        {'name': e.name, 'size': e.stat(follow_symlinks=False).st_size, 'mtime': int(e.stat(follow_symlinks=False).st_mtime)}
+        for e in sorted(os.scandir(ARCHIVES), key=lambda e: e.name)
+        if e.is_file(follow_symlinks=False) and e.name.endswith('.tar')]}
+
+
+def archive_remove(payload):
+    archive(payload).unlink(missing_ok=True)
+    return {}
+
+
+def image_build(payload):
+    image, source = tag(payload.get('image')), payload.get('dockerfile')
+    if not isinstance(source, str) or not source.strip() or len(source) > 65536:
+        bad('Dockerfile boş ya da çok uzun')
+    if ka.free_mb() < ka.MIN_FREE_MB:
+        raise AppError('disk', 'Sunucuda yeterli boş disk yok')
+    with tempfile.TemporaryDirectory(dir=str(ka.RUN)) as folder:
+        (Path(folder) / 'Dockerfile').write_text(source)
+        code, raw = ka.bounded([ka.DOCKER, *auth(), 'build', '--progress', 'plain', '--tag', image, folder], 1700)
+    output = clean(raw, 6000)
+    if code:
+        raise AppError('image', 'İmaj derlenemedi.\n' + output[-1500:])
+    if code is None:
+        raise AppError('timeout', 'İmaj derleme zaman aşımına uğradı')
+    return {'image': image, 'text': output}
+
+
+# -- networks and volumes ----------------------------------------------------
+
+def ensure_firewall():
+    """The rules cover the kapa* bridges; they are loaded before any exists."""
+    text_now = ka.RULES.read_text() if ka.RULES.exists() else ''
+    if 'kapa1' in text_now and run([ka.NFT, 'list', 'table', 'inet', 'katman_apps']).returncode == 0:
+        return
+    ka.sync_firewall()
+
+
+def network_metas():
+    ids = docker('network', 'ls', '-q', '--no-trunc').stdout.decode().split()
+    return json.loads(docker('network', 'inspect', *ids, check=False).stdout or b'[]') if ids else []
+
+
+def bridge_of(meta):
+    return str((meta.get('Options') or {}).get('com.docker.network.bridge.name') or '')
+
+
+def next_bridge(metas=None, taken=()):
+    used = {bridge_of(meta) for meta in (network_metas() if metas is None else metas)} | set(taken)
+    for index in range(1, ka.ADMIN_NETWORKS + 1):
+        if 'kapa%d' % index not in used:
+            return 'kapa%d' % index
+    raise AppError('conflict', 'En çok %d ağ oluşturulabilir' % ka.ADMIN_NETWORKS)
+
+
+def own_network(name, create=False):
+    if not isinstance(name, str) or not NAME_RE.match(name):
+        bad('Ağ adı geçersiz')
+    result = docker('network', 'inspect', name, check=False)
+    if result.returncode == 0:
+        if not bridge_of(json.loads(result.stdout)[0]).startswith('kapa'):
+            bad('Bu ağa buradan konteyner bağlanamaz: ' + name)
+        ensure_firewall()
+        return name
+    if name == DEFAULT_NET and create:
+        network_create({'name': name})
+        return name
+    raise AppError('not_found', 'Ağ bulunamadı: ' + name)
+
+
+def networks(_):
+    out = []
+    names = {meta['Id']: (str(meta['Name']).lstrip('/')) for meta in all_metas()}
+    for meta in network_metas():
+        ipam = ((meta.get('IPAM') or {}).get('Config') or [{}])[0] if (meta.get('IPAM') or {}).get('Config') else {}
+        own = bridge_of(meta).startswith('kapa')
+        labels = meta.get('Labels') or {}
+        out.append({'id': meta['Id'][:12], 'name': meta['Name'], 'driver': meta.get('Driver'),
+                    'subnet': ipam.get('Subnet'), 'gateway': ipam.get('Gateway'), 'internal': meta.get('Internal'),
+                    'created': meta.get('Created'), 'project': labels.get('com.docker.compose.project'),
+                    'sub': labels.get('katman.sub'), 'own': own,
+                    'containers': sorted(names.get(k, k[:12]) for k in meta.get('Containers') or {})})
+    return {'networks': sorted(out, key=lambda item: item['name'])}
+
+
+def network_create(payload):
+    name = text(payload, 'name', NAME_RE, 'Ağ adı geçersiz')
+    if name.lower().startswith(('kapp-', 'cloudpanel-')):
+        bad('Bu ad panele ayrılmıştır')
+    argv, values = [], {}
+    for key, option in (('subnet', '--subnet'), ('ip_range', '--ip-range')):
+        if payload.get(key):
+            try:
+                values[key] = ipaddress.ip_network(payload[key])
+            except (ValueError, TypeError):
+                bad('Alt ağ geçersiz (örnek: 172.25.0.0/16)')
+            if values[key].version != 4 or not values[key].is_private:
+                bad('Alt ağ özel bir IPv4 aralığı olmalı')
+            argv += [option, str(values[key])]
+    if 'subnet' in values and values['subnet'].overlaps(ipaddress.ip_network('10.208.0.0/12')):
+        bad('10.208.0.0/12 aralığı aboneliklere ayrılmıştır')
+    if payload.get('gateway'):
+        try:
+            if 'subnet' not in values or ipaddress.ip_address(payload['gateway']) not in values['subnet']:
+                bad('Ağ geçidi alt ağın içinde olmalı')
+        except ValueError:
+            bad('Ağ geçidi geçersiz')
+        argv += ['--gateway', payload['gateway']]
+    if payload.get('internal') is True:
+        argv.append('--internal')
+    ensure_firewall()
+    with ka.lock('admin-network'):
+        docker('network', 'create', '--driver', 'bridge', '--opt',
+               'com.docker.network.bridge.name=' + next_bridge(), '--label', 'katman.admin=1', *argv, name)
+    return {}
+
+
+def network_remove(payload):
+    docker('network', 'rm', own_network(payload.get('name')))
+    return {}
+
+
+def networks_prune(_):
+    removed = []
+    for meta in network_metas():
+        if bridge_of(meta).startswith('kapa') and not meta.get('Containers'):
+            if docker('network', 'rm', meta['Name'], check=False).returncode == 0:
+                removed.append(meta['Name'])
+    return {'removed': removed}
+
+
+def volumes(_):
+    users = {}
+    for meta in all_metas():
+        for mount in meta.get('Mounts') or []:
+            if mount.get('Type') == 'volume':
+                users.setdefault(mount.get('Name'), []).append(str(meta['Name']).lstrip('/'))
+    names = docker('volume', 'ls', '-q').stdout.decode().split()
+    metas = json.loads(docker('volume', 'inspect', *names, check=False).stdout or b'[]') if names else []
+    return {'volumes': [{
+        'name': meta['Name'], 'driver': meta.get('Driver'), 'mountpoint': meta.get('Mountpoint'),
+        'created': meta.get('CreatedAt'), 'project': (meta.get('Labels') or {}).get('com.docker.compose.project'),
+        'containers': users.get(meta['Name'], []), 'size': ka.folder_bytes(meta['Mountpoint'])}
+        for meta in metas if not meta['Name'].startswith('kapp-')]}
+
+
+def volume_create(payload):
+    name = text(payload, 'name', REF_RE, 'Birim adı geçersiz')
+    if name.startswith('kapp-'):
+        bad('Bu ad panele ayrılmıştır')
+    docker('volume', 'create', '--driver', 'local', '--label', 'katman.admin=1', name)
+    return {}
+
+
+def volume_remove(payload):
+    name = text(payload, 'name', REF_RE, 'Birim adı geçersiz')
+    if name.startswith('kapp-'):
+        bad('Bu birimi panel kullanıyor')
+    docker('volume', 'rm', name)
+    return {}
+
+
+# -- registries --------------------------------------------------------------
+
+def registries(_):
+    known = ka.read_auth(AUTH)
+    return {'registries': [{'host': ka.HUB, 'username': known.get(ka.HUB)}]
+            + [{'host': h, 'username': u} for h, u in sorted(known.items()) if h != ka.HUB]}
+
+
+def registry_add(payload):
+    ka.registry_login(AUTH, payload.get('host'), payload.get('username'), payload.get('password'))
+    return registries(None)
+
+
+def registry_remove(payload):
+    ka.registry_logout(AUTH, payload.get('host'))
+    return registries(None)
+
+
+# -- compose -----------------------------------------------------------------
+
+def compose_available():
+    return docker('compose', 'version', '--short', check=False).returncode == 0
+
+
+def compose(name, *argv, timeout=1500, file=None):
+    folder = PROJECTS / name
+    return run([ka.DOCKER, *auth(), 'compose', '--project-name', name, '--project-directory',
+                str(COMPOSE_DATA / name), '--env-file', str(folder / '.env'),
+                '--file', str(file or folder / 'run.json'), *argv], timeout=timeout)
+
+
+def check_keys(data):
+    """Before Compose itself reads the file: keys that make it open other
+    files (include, extends, env_file ...) never reach it."""
+    if not isinstance(data, dict) or not isinstance(data.get('services'), dict) or not data['services']:
+        bad('Dosyada “services” bölümü yok')
+    for key in data:
+        if key not in TOP_KEYS and not str(key).startswith('x-'):
+            bad('Desteklenmeyen bölüm: ' + str(key))
+    for name, service in data['services'].items():
+        if not isinstance(service, dict):
+            bad('%s servisi okunamadı' % name)
+        for key in service:
+            if key not in SERVICE_KEYS and not str(key).startswith('x-'):
+                bad('%s: “%s” kullanılamaz' % (name, key))
+    return data
+
+
+def check_project(name, data, metas):
+    """The normalised form (`compose config`): containment, then our labels."""
+    check_keys(data)
+    base = COMPOSE_DATA / name
+    for key, service in data['services'].items():
+        where = key + ': '
+        ka.parse_image(service.get('image'))
+        given = service.get('container_name')
+        if given and (not NAME_RE.match(given) or given.lower().startswith(MANAGED_NAMES)):
+            bad(where + 'konteyner adı kullanılamaz')
+        if set(str(c).upper().removeprefix('CAP_') for c in service.get('cap_add') or []) - CAPS:
+            bad(where + 'bu yetki (cap_add) verilemez')
+        if any(o not in ('no-new-privileges', 'no-new-privileges:true') for o in service.get('security_opt') or []):
+            bad(where + 'security_opt yalnız no-new-privileges olabilir')
+        if (service.get('logging') or {}).get('driver', 'json-file') not in ('json-file', 'local', 'none'):
+            bad(where + 'günlük sürücüsü desteklenmiyor')
+        labels = service.get('labels') or {}
+        if any(str(label).startswith(('katman', 'cloudpanel')) for label in labels):
+            bad(where + 'katman/cloudpanel etiketleri ayrılmıştır')
+        service['labels'] = {**labels, 'katman.admin': '1'}
+        service.setdefault('logging', {'driver': 'json-file', 'options': {'max-size': '10m', 'max-file': '3'}})
+        for port in service.get('ports') or []:
+            for part in str(port.get('published') or '').split('-'):
+                if part:
+                    host_port(int(part))
+        for mount in service.get('volumes') or []:
+            if mount.get('type') == 'bind':
+                checked_source(base, str(mount.get('source') or ''))
+            elif mount.get('type') not in ('volume', 'tmpfs'):
+                bad(where + 'birim türü desteklenmiyor')
+    for key, volume in (data.get('volumes') or {}).items():
+        volume = volume or {}
+        if volume.get('driver', 'local') != 'local' or volume.get('driver_opts'):
+            bad('%s: birim sürücüsü ve seçenekleri kullanılamaz' % key)
+        if str(volume.get('name') or key).startswith('kapp-'):
+            bad('%s: bu ad panele ayrılmıştır' % key)
+    current, taken = {meta['Name']: meta for meta in metas}, []
+    for key, network in list((data.get('networks') or {}).items()):
+        network = network or {}
+        real = str(network.get('name') or '%s_%s' % (name, key))
+        found = current.get(real)
+        if network.get('external'):
+            if not found or not bridge_of(found).startswith('kapa'):
+                bad('%s: yalnız bu sayfada oluşturulan ağlar kullanılabilir' % key)
+            continue
+        if network.get('driver', 'bridge') != 'bridge' or network.get('driver_opts') or network.get('enable_ipv6'):
+            bad('%s: ağ sürücüsü ve seçenekleri kullanılamaz' % key)
+        if found and not bridge_of(found).startswith('kapa'):
+            bad('%s: bu ağ adı kullanımda' % key)
+        bridge = bridge_of(found) if found else next_bridge(metas, taken)
+        taken.append(bridge)
+        data['networks'][key] = {**network, 'driver_opts': {'com.docker.network.bridge.name': bridge}}
+    return data
+
+
+def prepare(name):
+    """run.json, rebuilt from the saved source before every start."""
+    folder = PROJECTS / name
+    source = folder / 'compose.yaml'
+    (COMPOSE_DATA / name).mkdir(mode=0o755, parents=True, exist_ok=True)
+    try:
+        check_keys(yaml.safe_load(source.read_text()))
+    except (yaml.YAMLError, RecursionError, ValueError) as error:
+        mark = getattr(error, 'problem_mark', None)
+        bad('YAML okunamadı' + (' (satır %d)' % (mark.line + 1) if mark else ''))
+    result = compose(name, '--profile', '*', 'config', '--format', 'json',
+                     timeout=60, file=source)
+    if result.returncode:
+        bad(clean(result.stderr, 600).strip() or 'Compose dosyası geçersiz')
+    data = check_project(name, json.loads(result.stdout), network_metas())
+    ka.write_private(folder / 'run.json', json.dumps(data))
+    ensure_firewall()
+
+
+def project(payload):
+    name = text(payload, 'name', PROJECT_RE, 'Proje adı küçük harf, rakam, tire ve alt çizgi içerebilir')
+    if not (PROJECTS / name / 'compose.yaml').is_file():
+        raise AppError('not_found', 'Compose projesi bulunamadı')
+    return name
+
+
+def compose_failed(result, what):
+    if result.returncode:
+        message = clean(result.stderr, 1500).strip()
+        raise AppError('start_failed', what + '\n' + (
+            port_taken(message) or (ka.pull_error(message) if 'toomanyrequests' in message.lower() else message)))
+
+
+def compose_up(name, *extra):
+    if ka.free_mb() < ka.MIN_FREE_MB:
+        raise AppError('disk', 'Sunucuda yeterli boş disk yok')
+    prepare(name)
+    compose_failed(compose(name, 'up', '--detach', '--remove-orphans', *extra), 'Proje başlatılamadı.')
+
+
+def compose_save(payload):
+    name = text(payload, 'name', PROJECT_RE, 'Proje adı küçük harf, rakam, tire ve alt çizgi içerebilir')
+    if not compose_available():
+        raise AppError('conflict', 'Docker Compose bu sunucuda kurulu değil')
+    folder, source, env = PROJECTS / name, payload.get('yaml'), payload.get('env') or ''
+    if not isinstance(source, str) or not source.strip() or not isinstance(env, str) or len(source) + len(env) > 262144:
+        bad('Compose dosyası boş ya da çok büyük')
+    exists = folder.is_dir()
+    if payload.get('create') is True and exists:
+        raise AppError('conflict', 'Bu adda bir proje zaten var')
+    if not exists and any((m.get('Config') or {}).get('Labels', {}).get('com.docker.compose.project') == name
+                          for m in all_metas()):
+        raise AppError('conflict', 'Bu adda, panelin dışında başlatılmış bir proje var')
+    with ka.lock('compose-' + name):
+        files = {f: (folder / f).read_text() if (folder / f).exists() else None for f in ('compose.yaml', '.env', 'run.json')}
+        ka.write_private(folder / 'compose.yaml', source)
+        ka.write_private(folder / '.env', env)
+        try:
+            prepare(name)
+        except AppError:
+            for file, old in files.items():          # a refused file changes nothing
+                if old is None:
+                    (folder / file).unlink(missing_ok=True)
+                else:
+                    ka.write_private(folder / file, old)
+            if not exists:
+                shutil.rmtree(folder, ignore_errors=True)
+                try:
+                    (COMPOSE_DATA / name).rmdir()    # only when it is still empty
+                except OSError:
+                    pass
+            raise
+        compose_up(name)
+    return {}
+
+
+def compose_action(payload):
+    name, action = project(payload), payload.get('action')
+    with ka.lock('compose-' + name):
+        if action == 'up':
+            compose_up(name)
+        elif action == 'update':
+            prepare(name)
+            compose_failed(compose(name, 'pull', '--quiet'), 'İmajlar güncellenemedi.')
+            compose_up(name)
+        elif action in ('stop', 'restart'):
+            prepare(name)
+            compose_failed(compose(name, action, timeout=300), 'İşlem tamamlanamadı.')
+        else:
+            bad('bilinmeyen işlem')
+    return {}
+
+
+def compose_remove(payload):
+    name = project(payload)
+    with ka.lock('compose-' + name):
+        prepare(name)
+        data = payload.get('data') is True
+        compose_failed(compose(name, 'down', '--remove-orphans', *(['--volumes'] if data else []), timeout=300),
+                       'Proje kaldırılamadı.')
+        shutil.rmtree(PROJECTS / name)
+        if data:
+            shutil.rmtree(COMPOSE_DATA / name, ignore_errors=True)
+    return {}
+
+
+def compose_read(payload):
+    name = project(payload)
+    folder = PROJECTS / name
+    return {'name': name, 'yaml': (folder / 'compose.yaml').read_text(),
+            'env': (folder / '.env').read_text() if (folder / '.env').exists() else '',
+            'path': str(COMPOSE_DATA / name)}
+
+
+def compose_logs(payload):
+    name = project(payload)
+    ka_argv = [ka.DOCKER, 'compose', '--project-name', name, 'logs', '--no-color', '--timestamps', '--tail',
+               str(number(payload, 'lines', 1, 1000, 'Satır sayısı geçersiz', 200))]
+    _, raw = ka.bounded(ka_argv, 30)
+    return {'text': clean(raw, ka.OUTPUT_MAX)}
+
+
+def compose_list(_):
+    projects = {}
+    if PROJECTS.is_dir():
+        for entry in os.scandir(PROJECTS):
+            if entry.is_dir() and PROJECT_RE.match(entry.name):
+                projects[entry.name] = {'name': entry.name, 'own': True, 'containers': [],
+                                        'created': int(entry.stat().st_mtime)}
+    for meta in all_metas():
+        who = owner(meta)
+        if who['kind'] == 'compose':
+            item = projects.setdefault(who['project'], {'name': who['project'], 'own': False, 'containers': [],
+                                                        'created': None})
+            item['containers'].append({'id': meta['Id'][:12], 'name': str(meta['Name']).lstrip('/'),
+                                       'service': who['service'], 'status': (meta.get('State') or {}).get('Status'),
+                                       'image': (meta.get('Config') or {}).get('Image'), 'ports': port_list(meta)})
+    return {'projects': sorted(projects.values(), key=lambda item: item['name']), 'available': compose_available()}
+
+
+# -- daemon ------------------------------------------------------------------
+
+def daemon():
+    try:
+        data = json.loads(DAEMON.read_text())
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError):
+        raise AppError('conflict', '/etc/docker/daemon.json okunamıyor; önce dosyayı elle düzeltin') from None
+    return data if isinstance(data, dict) else {}
+
+
+def service_state():
+    return run([SYSTEMCTL, 'is-active', 'docker']).stdout.decode().strip()
+
+
+def overview(_):
+    state = service_state()
+    if state != 'active':
+        return {'service': state}
+    info = json.loads(docker('info', '--format', '{{json .}}').stdout)
+    disk = {row.get('Type'): row for row in json_lines('system', 'df', timeout=90)}
+    size = {k: (disk.get(t) or {}).get('Size') for k, t in (('containers', 'Containers'), ('images', 'Images'),
+                                                            ('volumes', 'Local Volumes'), ('cache', 'Build Cache'))}
+    count = lambda *argv: len(docker(*argv).stdout.decode().split())  # noqa: E731
+    return {'service': state, 'size': size, 'free_mb': ka.free_mb(), 'counts': {
+        'containers': info.get('Containers'), 'running': info.get('ContainersRunning'),
+        'images': info.get('Images'), 'networks': count('network', 'ls', '-q'),
+        'volumes': count('volume', 'ls', '-q'), 'compose': len(compose_list(None)['projects']),
+        'registries': len(registries(None)['registries'])},
+        'memory_total': info.get('MemTotal'), 'cpus': info.get('NCPU')}
+
+
+def settings(_):
+    data, state = daemon(), service_state()
+    logs = data.get('log-opts') or {}
+    out = {'service': state, 'mirrors': data.get('registry-mirrors') or [],
+           'live_restore': data.get('live-restore') is True,
+           'log_max_mb': int(re.sub(r'\D', '', str(logs.get('max-size') or '')) or 0),
+           'log_max_file': int(logs.get('max-file') or 0), 'config': str(DAEMON), 'info': {}}
+    if state == 'active':
+        info = json.loads(docker('info', '--format', '{{json .}}').stdout)
+        plugin = docker('compose', 'version', '--short', check=False)
+        out['info'] = {'hostname': info.get('Name'), 'os': info.get('OperatingSystem'), 'arch': info.get('Architecture'),
+                       'kernel': info.get('KernelVersion'), 'cpus': info.get('NCPU'), 'memory': info.get('MemTotal'),
+                       'version': info.get('ServerVersion'), 'storage': info.get('Driver'),
+                       'compose': plugin.stdout.decode().strip() if plugin.returncode == 0 else None,
+                       'root': info.get('DockerRootDir')}
+    return out
+
+
+def settings_save(payload):
+    data = daemon()
+    mirrors = payload.get('mirrors')
+    if not isinstance(mirrors, list) or len(mirrors) > 5 or any(
+            not isinstance(m, str) or not re.match(r'\Ahttps://[a-z0-9.-]+\.[a-z]{2,63}/?\Z', m) for m in mirrors):
+        bad('Hızlandırma adresi https:// ile başlamalı')
+    size = number(payload, 'log_max_mb', 0, 1000, 'Günlük boyutu 0–1000 MB olmalı', 0)
+    count = number(payload, 'log_max_file', 0, 20, 'Dosya sayısı 0–20 olmalı', 0)
+    if not isinstance(payload.get('live_restore'), bool):
+        bad('Ayar geçersiz')
+    data.pop('log-opts', None)
+    for key, value in (('registry-mirrors', mirrors), ('live-restore', payload['live_restore'])):
+        if value:
+            data[key] = value
+        else:
+            data.pop(key, None)
+    if size:
+        data['log-driver'] = 'json-file'
+        data['log-opts'] = {'max-size': '%dm' % size, 'max-file': str(max(1, count))}
+    old = DAEMON.read_text() if DAEMON.exists() else None
+    ka.write_private(DAEMON, json.dumps(data, indent=2) + '\n')
+    os.chmod(DAEMON, 0o644)
+    check = run(['/usr/bin/dockerd', '--validate', '--config-file', str(DAEMON)], timeout=30)
+    if check.returncode:
+        if old is None:
+            DAEMON.unlink()
+        else:
+            DAEMON.write_text(old)
+        bad('Docker bu ayarları kabul etmedi: ' + clean(check.stderr, 200).strip())
+    if service_state() == 'active':
+        run([SYSTEMCTL, 'reload', 'docker'], timeout=60)
+    return settings(None)
+
+
+def service(payload):
+    action = payload.get('action')
+    if action not in ('start', 'stop', 'restart'):
+        bad('bilinmeyen işlem')
+    units = ['docker.socket', 'docker.service'] if action == 'stop' else ['docker.service']
+    result = run([SYSTEMCTL, action, *units], timeout=180)
+    if result.returncode:
+        raise AppError('docker_failed', clean(result.stderr, 300).strip() or 'Docker servisi yanıt vermedi')
+    return {'service': service_state()}
+
+
+VERBS = {
+    'overview': overview, 'containers': containers, 'container-inspect': container_inspect,
+    'container-create': container_create, 'container-action': container_action, 'container-remove': container_remove,
+    'container-rename': container_rename, 'container-update': container_update, 'container-logs': container_logs,
+    'container-exec': container_exec, 'container-commit': container_commit, 'container-network': container_network,
+    'containers-prune': containers_prune, 'images': images, 'image-pull': image_pull, 'image-remove': image_remove,
+    'images-prune': images_prune, 'image-tag': image_tag, 'image-push': image_push, 'image-save': image_save,
+    'image-load': image_load, 'image-build': image_build, 'archives': archives, 'archive-remove': archive_remove,
+    'networks': networks, 'network-create': network_create, 'network-remove': network_remove,
+    'networks-prune': networks_prune, 'volumes': volumes, 'volume-create': volume_create,
+    'volume-remove': volume_remove, 'registries': registries, 'registry-add': registry_add,
+    'registry-remove': registry_remove, 'compose': compose_list, 'compose-read': compose_read,
+    'compose-save': compose_save, 'compose-action': compose_action, 'compose-remove': compose_remove,
+    'compose-logs': compose_logs, 'settings': settings, 'settings-save': settings_save, 'service': service}
+
+
+def main(argv):
+    try:
+        if os.geteuid() != 0:
+            raise AppError('internal', 'must run as root')
+        os.umask(0o077)
+        ka.RUN.mkdir(mode=0o700, exist_ok=True)
+        if len(argv) != 1 or argv[0] not in VERBS:
+            bad('usage: cloudpanel-docker-admin <verb>')
+        raw = sys.stdin.buffer.read(MAX_STDIN + 1)
+        try:
+            payload = json.loads(raw or b'{}') if len(raw) <= MAX_STDIN else None
+        except ValueError:
+            payload = None
+        if not isinstance(payload, dict):
+            bad('JSON gövdesi geçersiz')
+        result = VERBS[argv[0]](payload)
+    except AppError as error:
+        print(json.dumps({'status': 'error', 'code': error.code, 'message': error.message}))
+        return ka.CODES.get(error.code, 1)
+    except Exception as error:  # noqa: BLE001 - always one JSON line, no details
+        print(json.dumps({'status': 'error', 'code': 'internal',
+                          'message': 'İşlem tamamlanamadı (%s)' % type(error).__name__}))
+        return 1
+    print(json.dumps({'status': 'ok', **result}, sort_keys=True))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

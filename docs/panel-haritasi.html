@@ -1,0 +1,946 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Panel Haritası - Codebool Panel</title>
+<style>
+:root{--bg:#f3f4f6;--sf:#fff;--sf2:#f8f9fa;--ln:#d5dae1;--ln2:#aab3bf;--tx:#1f2933;--tx2:#52606d;--pr:#1470b8;--prs:#e8f3fc;--bad:#b42318;--bads:#fdecec;
+--c-s:#1470b8;--c-t:#0f766e;--c-p:#7c3aed;--c-d:#a15c07;--c-a:#52606d;--c-b:#64748b;--c-g:#1f2933;
+--l-E:#1470b8;--l-A:#52606d;--l-F:#a15c07;--l-V:#7c3aed;--l-S:#0f766e;--l-R:#2b7a4b}
+html[data-theme=dark]{--bg:#14181f;--sf:#1b2028;--sf2:#202631;--ln:#333d4b;--ln2:#566275;--tx:#e4e7eb;--tx2:#aeb7c3;--pr:#5cb0f0;--prs:#16324a;--bad:#ff9a90;--bads:#3b1c1c;
+--c-s:#5cb0f0;--c-t:#4fc3b5;--c-p:#b79bff;--c-d:#e0a84e;--c-a:#aeb7c3;--c-b:#9aa7b8;--c-g:#e4e7eb;
+--l-E:#5cb0f0;--l-A:#aeb7c3;--l-F:#e0a84e;--l-V:#b79bff;--l-S:#4fc3b5;--l-R:#74c795}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;background:var(--bg);color:var(--tx);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif}
+button,input,select{font:inherit;color:inherit}
+button{cursor:pointer}
+:focus-visible{outline:2px solid var(--pr);outline-offset:2px}
+header{background:var(--sf);border-bottom:1px solid var(--ln);padding:16px 24px 0}
+.top{display:flex;gap:16px;align-items:flex-start;justify-content:space-between;flex-wrap:wrap}
+h1{font-size:22px;font-weight:600;margin:0}
+h2{font-size:17px;font-weight:600;margin:0 0 4px}
+header p,.lead{margin:2px 0 0;color:var(--tx2);max-width:75ch}
+nav{display:flex;gap:20px;margin-top:14px;overflow-x:auto}
+nav button{background:none;border:0;border-bottom:2px solid transparent;padding:8px 0;white-space:nowrap;color:var(--tx2)}
+nav button[aria-selected=true]{color:var(--pr);border-color:var(--pr);font-weight:600}
+main{padding:20px 24px 48px}
+.btn,.bar input,.bar select{background:var(--sf);border:1px solid var(--ln2);border-radius:4px;padding:5px 12px;min-height:32px}
+.btn:hover{background:var(--sf2)}
+.bar{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:12px}
+.bar input{flex:1 1 220px;max-width:340px}
+.bar output{color:var(--tx2)}
+.legend{display:flex;gap:6px 16px;flex-wrap:wrap;color:var(--tx2);font-size:13px;margin-bottom:12px}
+.legend span{display:inline-flex;align-items:center;gap:6px}
+.legend i{width:12px;height:12px;border:2px solid var(--k);border-radius:3px;display:inline-block}
+.work{display:grid;grid-template-columns:minmax(0,1fr) 360px;gap:16px;align-items:start}
+.canvas{background:var(--sf);border:1px solid var(--ln);border-radius:4px;overflow:auto;height:calc(100vh - 290px);min-height:440px;padding:20px}
+.tree,.tree ul{list-style:none;margin:0;padding:0}
+.tree{width:max-content}
+.tree>li{padding-top:4px}
+.tree li{display:flex;align-items:flex-start;position:relative}
+.tree ul{padding-left:44px;position:relative}
+.tree ul>li{padding:4px 0}
+.tree ul>li::before{content:"";position:absolute;left:-22px;top:0;bottom:0;border-left:1px solid var(--ln2)}
+.tree ul>li::after{content:"";position:absolute;left:-22px;width:22px;top:22px;border-top:1px solid var(--ln2)}
+.tree ul>li:first-child::before{top:22px}
+.tree ul>li:last-child::before{bottom:auto;height:22px}
+.tree ul>li:only-child::before{display:none}
+.tree ul::before{content:"";position:absolute;left:0;width:22px;top:22px;border-top:1px solid var(--ln2)}
+.nd{display:flex;align-items:center;gap:8px;min-height:36px;max-width:250px;text-align:left;background:var(--sf);border:1px solid var(--ln2);border-left:4px solid var(--k);border-radius:4px;padding:5px 10px;line-height:1.3}
+.nd:hover{background:var(--sf2)}
+.nd.on{background:var(--prs);border-color:var(--pr);border-left-color:var(--k)}
+.nd.g{font-weight:600}.nd.p{border-style:dashed;border-left-style:solid}
+.nd.hit{box-shadow:0 0 0 2px var(--c-d)}
+.nd.bad{border-color:var(--bad);background:var(--bads)}
+.nd .n{margin-left:auto;color:var(--tx2);font-size:12px;white-space:nowrap;font-weight:400}
+.T-g,.T-k{--k:var(--c-g)}.T-s{--k:var(--c-s)}.T-t{--k:var(--c-t)}.T-p{--k:var(--c-p)}.T-d{--k:var(--c-d)}.T-a,.T-h{--k:var(--c-a)}.T-b{--k:var(--c-b)}
+.side{background:var(--sf);border:1px solid var(--ln);border-radius:4px;padding:16px;position:sticky;top:12px;max-height:calc(100vh - 24px);overflow:auto}
+.side h3{font-size:13px;font-weight:600;margin:16px 0 6px}
+.side p{margin:0 0 6px}
+.path{color:var(--tx2);font-size:13px}
+.kind{display:inline-block;color:var(--k);font-weight:600;font-size:13px}
+.links{display:flex;flex-wrap:wrap;gap:6px}
+.links button{background:var(--sf2);border:1px solid var(--ln2);border-radius:4px;padding:3px 9px;text-align:left}
+.links button:hover{border-color:var(--pr)}
+.warn{background:var(--bads);color:var(--bad);border-radius:4px;padding:8px 10px;margin-top:10px}
+.pipe{list-style:none;margin:0;padding:0}
+.pipe li{border:1px solid var(--ln);border-left:4px solid var(--k);border-radius:4px;padding:6px 10px;margin-bottom:18px;position:relative;overflow-wrap:anywhere}
+.pipe li:not(:last-child)::after{content:"↓";position:absolute;left:12px;bottom:-20px;color:var(--tx2);line-height:20px}
+.pipe b{display:block;font-size:12px;color:var(--k)}
+.L-E{--k:var(--l-E)}.L-A{--k:var(--l-A)}.L-F{--k:var(--l-F)}.L-V{--k:var(--l-V)}.L-S{--k:var(--l-S)}.L-R{--k:var(--l-R)}
+.card{background:var(--sf);border:1px solid var(--ln);border-radius:4px;padding:20px;overflow-x:auto}
+.card+.card{margin-top:16px}
+svg{display:block;width:100%;min-width:820px;max-width:1080px;height:auto}
+svg text{fill:var(--tx);font-size:14px}
+svg .sm{fill:var(--tx2);font-size:12.5px}
+svg .h{font-weight:600}
+svg rect{fill:var(--sf2);stroke:var(--k,var(--ln2));stroke-width:1.5}
+svg path{fill:none;stroke:var(--tx2);stroke-width:1.5}
+.fl{display:grid;grid-template-columns:250px minmax(0,1fr);gap:16px;align-items:start}
+.pick{display:flex;flex-direction:column;background:var(--sf);border:1px solid var(--ln);border-radius:4px;padding:6px}
+.pick button{background:none;border:0;border-radius:3px;text-align:left;padding:7px 10px}
+.pick button:hover{background:var(--sf2)}
+.pick button[aria-current=true]{background:var(--prs);color:var(--pr);font-weight:600}
+.pickm{display:none}
+.steps{list-style:none;margin:16px 0 0;padding:0;min-width:300px}
+.steps li{display:grid;grid-template-columns:minmax(220px,360px) 32px minmax(160px,360px);align-items:center;margin-bottom:26px;position:relative}
+.steps li:not(:last-child)::after{content:"";position:absolute;left:min(25%,110px);bottom:-26px;height:26px;border-left:1.5px solid var(--ln2)}
+.steps li:not(:last-child)::before{content:"";position:absolute;left:min(25%,110px);margin-left:-4px;bottom:-26px;border:5px solid transparent;border-top:7px solid var(--ln2);border-bottom:0}
+.st{border:1.5px solid var(--k);background:var(--sf2);border-radius:4px;padding:9px 14px}
+.st small{display:block;color:var(--k);font-weight:600;font-size:12px}
+.L-E .st,.L-R .st{border-radius:18px}
+.L-F .st{border-radius:0;border-left-width:6px;border-right-width:6px}
+.arr{border-top:1.5px solid var(--ln2)}
+.no{color:var(--tx2);font-size:13.5px}
+.L-F .no{border:1px solid var(--ln2);border-radius:4px;padding:7px 11px;background:var(--sf)}
+.note{grid-column:2/4;color:var(--tx2);font-size:13.5px;padding-left:12px}
+table{border-collapse:collapse;width:100%;min-width:560px}
+th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--ln);vertical-align:top}
+th{font-size:13px;color:var(--tx2);font-weight:600}
+code{font-size:12.5px;overflow-wrap:anywhere}
+.lk{background:none;border:0;padding:0;color:var(--pr);text-align:left}
+.lk:hover{text-decoration:underline}
+@media(max-width:900px){
+header{padding:14px 16px 0}main{padding:16px}
+.work,.fl{grid-template-columns:minmax(0,1fr)}
+.canvas{height:auto;max-height:64vh;min-height:0;padding:12px}
+.side{position:static;max-height:none}
+.tree{width:auto}.tree li{display:block}.tree ul{padding-left:20px}
+.tree ul>li::before{left:-10px}.tree ul>li::after{left:-10px;width:10px}
+.tree ul::before{display:none}.tree ul>li:first-child::before{top:0}.tree ul>li:only-child::before{display:block}
+.nd{max-width:100%}
+.pick{display:none}.pickm{display:block;width:100%}
+.steps{min-width:0}.steps li{display:block}
+.steps li:not(:last-child)::after,.steps li:not(:last-child)::before{left:20px}
+.arr{display:none}.no,.note{padding:6px 0 0 14px}.L-F .no{margin:6px 0 0 24px;padding:7px 11px}
+}
+</style>
+</head>
+<body>
+<header>
+<div class="top"><div><h1>Panel haritası</h1><p>Her sayfa, sekme, pencere ve ayar; nereden nereye gidildiği ve verinin arkada izlediği yol. Koddan çıkarıldı, 1 Ocak 2027.</p></div>
+<button class="btn" id="theme" type="button">Koyu / açık</button></div>
+<nav role="tablist" id="tabs"></nav>
+</header>
+<main>
+<section id="v-map">
+<div class="bar"><input id="q" type="search" placeholder="Ara: yedek, parola, SSL…" aria-label="Haritada ara">
+<select id="role" aria-label="Kimin gözünden"><option value="">Herkes</option><option value="S">Yönetici görür</option><option value="B">Bayi görür</option><option value="M">Müşteri görür</option></select>
+<button class="btn" id="open" type="button">Hepsini aç</button><button class="btn" id="close" type="button">Topla</button><button class="btn" id="bad" type="button">Kopuk yerler</button><output id="cnt"></output></div>
+<div class="legend" id="lg"></div>
+<div class="work"><div class="canvas" id="canvas"><ul class="tree" id="tree"></ul></div><aside class="side" id="side" aria-live="polite"></aside></div>
+</section>
+<section id="v-big" hidden>
+<div class="card"><h2>Panel nasıl çalışır</h2><p class="lead">Üst yol bir düğmeye basınca olanlar, alt yol sunucunun kendi kendine yaptıkları.</p>
+<svg viewBox="0 0 1000 600" role="img" aria-label="Tarayıcıdan panele, veritabanına, root yardımcılarına ve servislere giden yol; zamanlayıcılar ölçüm sonuçlarını veritabanına geri yazar.">
+<defs><marker id="m" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" orient="auto"><path d="M0 0L8 4L0 8z" style="fill:var(--tx2);stroke:none"/></marker></defs>
+<g style="--k:var(--l-E)"><rect x="20" y="30" width="190" height="96" rx="4"/></g><text class="h" x="36" y="56">Tarayıcı</text><text class="sm" x="36" y="80">Panelin ekranları</text><text class="sm" x="36" y="100">Sayfa, sekme, pencere</text>
+<path d="M210 78H296" marker-end="url(#m)"/><text class="sm" x="222" y="68">istek</text>
+<g style="--k:var(--l-A)"><rect x="300" y="30" width="170" height="96" rx="4"/></g><text class="h" x="316" y="56">nginx</text><text class="sm" x="316" y="80">https adresi</text><text class="sm" x="316" y="100">İzinli giriş IP’leri</text>
+<path d="M470 78H556" marker-end="url(#m)"/><text class="sm" x="482" y="68">iletir</text>
+<g style="--k:var(--l-F)"><rect x="560" y="30" width="420" height="150" rx="4"/></g><text class="h" x="576" y="56">Panel (FastAPI): süzgeçler</text>
+<text class="sm" x="576" y="82">1. Oturum ve güvenlik anahtarı geçerli mi</text><text class="sm" x="576" y="104">2. Rolün bu işe yetkisi var mı</text><text class="sm" x="576" y="126">3. Kayıt bu kişinin mi (yönetici, bayi, müşteri)</text><text class="sm" x="576" y="148">4. Bilgi doğru mu, plan hakkı var mı</text>
+<path d="M640 180V256" marker-end="url(#m)"/><text class="sm" x="650" y="222">okur, yazar</text>
+<path d="M880 180V256" marker-end="url(#m)"/><text class="sm" x="870" y="222" text-anchor="end">iş verir (sudo)</text>
+<g style="--k:var(--l-V)"><rect x="500" y="260" width="220" height="116" rx="4"/></g><text class="h" x="516" y="286">PostgreSQL</text><text class="sm" x="516" y="310">Müşteri, abonelik, alan adı</text><text class="sm" x="516" y="330">İş sırası, uyarı, ödeme</text><text class="sm" x="516" y="350">Ölçüm sonuçları</text>
+<g style="--k:var(--l-S)"><rect x="770" y="260" width="210" height="116" rx="4"/></g><text class="h" x="786" y="286">Root yardımcıları</text><text class="sm" x="786" y="310">cloudpanel-… komutları</text><text class="sm" x="786" y="330">Yalnız izin listesindekiler</text><text class="sm" x="786" y="350">Panel root değildir</text>
+<path d="M500 300H110V130" marker-end="url(#m)"/><text class="sm" x="126" y="290">sonuç ekrana döner</text>
+<path d="M875 376V466" marker-end="url(#m)"/><text class="sm" x="866" y="428" text-anchor="end">uygular</text>
+<g style="--k:var(--l-S)"><rect x="500" y="470" width="480" height="110" rx="4"/></g><text class="h" x="516" y="496">Servisler ve siteler</text><text class="sm" x="516" y="520">nginx, PHP-FPM, PM2 (Node.js, Python, .NET), Docker</text><text class="sm" x="516" y="540">MariaDB, Postfix, Dovecot, Rspamd, PowerDNS</text><text class="sm" x="516" y="560">ufw ve nftables (güvenlik duvarı)</text>
+<path d="M500 525H254" marker-end="url(#m)"/><text class="sm" x="284" y="515">günlük ve ölçüm okunur</text>
+<g style="--k:var(--l-R)"><rect x="20" y="470" width="230" height="110" rx="4"/></g><text class="h" x="36" y="496">Zamanlayıcılar</text><text class="sm" x="36" y="520">30 saniye ile hafta arası</text><text class="sm" x="36" y="540">Ölçüm, saldırgan arama</text><text class="sm" x="36" y="560">Yedek, istatistik, eşitleme</text>
+<path d="M190 470V350H496" marker-end="url(#m)"/><text class="sm" x="206" y="340">sonucu yazar</text>
+</svg></div>
+<div class="card"><h2>Ne neyin altında</h2><p class="lead">Kayıtların birbirine bağlanışı. Yetki süzgeci de bu zinciri izler.</p>
+<svg viewBox="0 0 1000 250" role="img" aria-label="Yönetici, bayi, müşteri, abonelik, alan adı ve araçlar zinciri; servis planı aboneliğe sınırlarını kopyalar.">
+<g style="--k:var(--c-s)"><rect x="10" y="30" width="130" height="62" rx="4"/><rect x="190" y="30" width="130" height="62" rx="4"/><rect x="370" y="30" width="130" height="62" rx="4"/><rect x="560" y="30" width="150" height="62" rx="4"/><rect x="800" y="30" width="180" height="62" rx="4"/></g>
+<text class="h" x="24" y="56">Yönetici</text><text class="sm" x="24" y="76">Her şeyi görür</text><text class="h" x="204" y="56">Bayi</text><text class="sm" x="204" y="76">İsteğe bağlı</text><text class="h" x="384" y="56">Müşteri</text><text class="sm" x="384" y="76">Sahip</text><text class="h" x="574" y="56">Abonelik</text><text class="sm" x="574" y="76">Paket ve sınırlar</text><text class="h" x="814" y="56">Alan adı</text><text class="sm" x="814" y="76">Her biri ayrı site</text>
+<path d="M140 61H186" marker-end="url(#m)"/><path d="M320 61H366" marker-end="url(#m)"/><path d="M500 61H556" marker-end="url(#m)"/><path d="M710 61H796" marker-end="url(#m)"/>
+<g style="--k:var(--c-d)"><rect x="370" y="160" width="130" height="62" rx="4"/></g><text class="h" x="384" y="186">Servis planı</text><text class="sm" x="384" y="206">Şablon</text>
+<path d="M500 191H600V96" marker-end="url(#m)"/><text class="sm" x="508" y="182">sınır kopyalar</text>
+<g style="--k:var(--c-t)"><rect x="640" y="160" width="140" height="70" rx="4"/><rect x="800" y="160" width="180" height="70" rx="4"/></g><text class="sm" x="652" y="184">Veritabanı, Docker,</text><text class="sm" x="652" y="202">görev, ödeme</text><text class="sm" x="812" y="184">Dosya, DNS, SSL, posta,</text><text class="sm" x="812" y="202">Git, günlük, yedek</text>
+<path d="M680 92V156" marker-end="url(#m)"/><path d="M890 92V156" marker-end="url(#m)"/>
+</svg></div>
+</section>
+<section id="v-flow" hidden><div class="fl"><div class="pick" id="pick"></div><div><select class="btn pickm" id="pickm" aria-label="İşlem seç"></select><div class="card" id="flow"></div></div></div></section>
+<section id="v-link" hidden><div class="card"><h2>Hangi sayfa nereye gider</h2><p class="lead">Bir ada basınca haritada o yere gidersiniz.</p><table><thead><tr><th>Buradan</th><th>Şununla</th><th>Buraya</th></tr></thead><tbody id="links"></tbody></table></div></section>
+<section id="v-time" hidden><div class="card"><h2>Kendiliğinden çalışanlar</h2><p class="lead">Kimse düğmeye basmadan çalışır; sonucu yazan sayfa sağda.</p><table><thead><tr><th>Ne sıklıkta</th><th>Ne yapar</th><th>Nerede görünür</th><th>Sunucudaki adı</th></tr></thead><tbody id="timers"></tbody></table></div></section>
+</main>
+<script type="text/plain" id="d-tree">
+k Codebool Panel | Bütün ekranların kökü. Giriş yapan kişinin rolüne göre menü değişir. | #root ~istek
+ g Giriş ve üst çubuk | Menüden önce gelen ekranlar ve her sayfada duran parçalar. | #ust
+  s Giriş ekranı | Kullanıcı adı ve parola. Marka adı, logo ve renk marka ayarından gelir. | #login >dashboard ~giris
+   s İkili doğrulama | Hesapta 2FA açıksa 6 haneli kod ya da kurtarma kodu sorulur. | #login2fa >dashboard
+   s Şifremi unuttum | E-postaya tek kullanımlık bağlantı gönderir. | >login
+  b Üst çubuk | Her sayfanın tepesinde durur. | #topbar
+   p Arama (Ctrl+K) | Sayfa, alan adı, abonelik, müşteri, posta kutusu ve veritabanı arar; bulunanı açar. | #palette >domains,subscriptions,customers,subnew,domnew
+   b Çalışan işlemler | Süren ve yeni biten işleri gösterir. İş varken 5, boşken 30 saniyede bir sorar. | >jobs
+   b Bildirim zili | Açık uyarılar. Yönetici Monitoring’e, müşteri ve bayi Uyarılar’a gider. | >health,alerts
+   b Kullanıcı menüsü | Profilim, Güvenlik ve 2FA, tema, çıkış. | >profile,security
+   d Yöneticiye dön | Müşteri olarak oturum açıldıysa görünür. | >dashboard
+   h Yardım balonları (?) | Ayarların yanındaki soru işaretleri ne işe yaradığını anlatır.
+ g Anasayfa | Giriş yapınca ilk açılan grup. | #g-home
+  s Anasayfa | Yöneticide sunucunun, müşteride kendi aboneliklerinin özeti. | #dashboard
+   b Sayı kartları | Müşteri, abonelik, alan adı gibi toplamlar ve canlı kaynak göstergeleri. | >subscriptions,domains,health
+   b Son işlemler | Son 5 iş. | >jobs
+   b Açık uyarılar | Çözülmemiş uyarılar. | @S >health
+   b Sistem durumu | İşlemci, bellek, takas, disk, son yedek ve sonraki yedek. | @S >health
+   b Hızlı işlemler | Sık kullanılan düğmeler. | @SB
+    d Yeni Abonelik | Abonelik sihirbazını açar. | @SB >subnew
+    d Alan Adı Ekle | Alan adı sihirbazını açar. | @SB >domnew
+    d Yedek Al | Yedeği hemen sıraya koyar. | @S >jobs ~yedek
+   b Abonelik kartları | Müşterinin gördüğü hali: disk, Web siteleri, Posta, Veritabanları, İstatistikler, Hesap kısayolları. | @M >subdetail
+   b Ödeme bandı | Ödenmemiş bildirim varsa uyarı çıkar. | @M >billing
+  s Uyarılar | Kendi sitelerinin uyarıları: değişen veya şüpheli dosya, engellenen bağlantı, disk kotası. | #alerts @BM >domdetail ~uyari
+  s Kaynak kullanımı | Kendi abonelik ve sitelerinin RAM, işlemci ve disk kullanımı. | #usage @BM
+ g Barındırma Hizmetleri | Satılan ve yönetilen her şey. Sıra hep aynı: Plan → Müşteri → Abonelik → Alan adı → Araçlar. | #g-hosting
+  s Müşteriler | Müşteri listesi: arama, durum filtresi, toplu askıya alma. | #customers @SB
+   p Müşteri ekle | Kullanıcı adı, parola, kişi bilgileri. | @SB
+   s Müşteri ayrıntısı | Listeden bir müşteriye basınca açılır. | #customer @SB
+    t Alan Adları | Müşterinin bütün alan adları. | >domdetail
+    t Abonelikler | Müşterinin abonelikleri; buradan yeni abonelik eklenir. | >subdetail,subnew
+    b Kişi bilgileri | Sağdaki kart.
+     p Kişi bilgilerini düzenle | Ad, e-posta, telefon gibi alanlar.
+     p Parolayı değiştir | Müşterinin panel parolası.
+    b Müşteri bakiyesi | Alacak, iade ve kalan tutar hareketleri.
+     p Bakiye düzelt | Bakiyeye ekler ya da düşer.
+    d Müşteri olarak oturum aç | Paneli onun gözünden açar; üstte “Yöneticiye dön” çıkar. | >dashboard
+    p Müşteriyi kaldır | Her şeyiyle kalıcı siler; onay yazısı ister. | @S ~sil
+  s Bayiler | Kendi müşterileri olan satıcılar. | #resellers @S
+   p Bayi ekle | Hesap, kota ve izinli planlar.
+   s Bayi ayrıntısı | Kota kullanımı kartları. | #reseller @S
+    t Müşteriler | Bayinin müşterileri. | >customers
+    t Abonelikler | Bayinin abonelikleri. | >subdetail
+    p Kotayı düzenle | Müşteri, site, RAM, işlemci, disk sınırı.
+    p İzinli planlar | Bayinin satabileceği planlar. | >plans
+    d Bayi olarak oturum aç | Paneli bayinin gözünden açar. | >dashboard
+    p Bayiyi kaldır | Bayiyi siler; onay ister.
+  s Alan Adları | Bütün alan adları: abone, disk, trafik, durum, açık özellikler. | #domains
+   p Alan adı ekle | 2 adımlı sihirbaz. | #domnew @SB ~alanadi
+    a Tür | Alt alan adı, ek (addon) alan adı ya da takma ad.
+    a Abonelik / üst alan adı | Nereye ekleneceği. Kalan hak burada görünür.
+    a Site türü | PHP, Node.js, Python ya da .NET; sürüm seçimi.
+    a İçine ne kurulsun? | PHP’de: boş, WordPress ya da Laravel.
+    a Mail barındırma | Posta da açılsın mı.
+   b Satır menüsü (⋮) | Ayrıntı, siteyi aç, Dosyalar, DNS, SSL, Mail. | >dt-general,dt-files,dt-dns,dt-ssl,dt-mail
+    p Askıya al / Etkinleştir | Siteyi ziyarete kapatır ya da açar. | @SB ~aski
+   s Alan adı ayrıntısı | Bir alan adının merkezi. Araçlar site türüne göre değişir. | #domdetail
+    t Pano | İlk açılan yer: araç kutuları, önizleme, istatistik. | #pano
+     t Pano (araçlar) | Dosyalar ve Veritabanları, Geliştirme Araçları, Güvenlik. | >dt-files,dt-sftp,sub-db,dt-backups,dt-php,dt-git,dt-logs,dt-ssl,dt-dns
+     t Barındırma ve DNS | Genel, DNS, SSL, PHP kısayolları. | >dt-general,dt-dns,dt-ssl,dt-php
+     t Posta | Posta hesapları, ayarlar, Webmail. | >dt-mail,dt-dns
+     t Başlarken | Dosya yükle, Git bağla, WordPress kur, veritabanı aç kutuları; site türüne göre değişir. | >dt-files,dt-git,dt-wp,dt-deploy
+     b Site türü kutusu | Türü, sürümü, portu ve durumu gösterir; Başlat / Durdur / Yeniden başlat. | #sitetype
+      p Site türünü değiştir | PHP, Node.js, Python, .NET ya da Docker. Dosyalara dokunulmaz. | #typechange @SB ~tur
+      d Uygulama kur / Var olanı bağla | Tür Docker ise. | >sub-docker
+     b Site önizleme | Ekran görüntüsü, HTTP durumu, sertifikanın kalan günü.
+     b Erişilebilirlik | Son 30 günün açık kalma yüzdesi.
+     b Hızlı Erişim | Yedekler, Veritabanları, Zamanlanmış Görevler, Posta, Günlükler. | >sub-backups,sub-db,sub-cron,sub-mail,dt-logs
+     b Abonelik Bilgileri | Bağlı abonelik, plan, disk ve trafik. | >subdetail
+     d Siteyi aç | Siteyi yeni sekmede açar. | ~ziyaretci
+    d Birincile yükselt | Ek alan adını aboneliğin ana adı yapar. | @S
+    p Alan adını sil | Sitesi ve dosyalarıyla siler; adını yazarak onay. | @SB ~sil
+    t Genel (Barındırma) | Tür, abonelik, çalışma ortamı, dosya klasörü, oluşturma tarihi. | #dt-general
+    t Dosyalar | Dosya yöneticisi; yayın klasöründe açılır. | #dt-files ~dosya
+     d Yükle | Dosya, klasör ya da sürükle bırak; yarım kalan yükleme sürer.
+     d Yeni | Yeni klasör, yeni boş dosya.
+     p Metin düzenleyici | Dosyayı panelde düzenler ve kaydeder.
+     p Sıkıştır / Arşivden çıkar | ZIP ve tar.gz.
+     p İzinleri değiştir | Okuma, yazma, çalıştırma; alt klasörlerle birlikte.
+     d Kes / Kopyala / Yapıştır | Pano ortaktır; yönetici başka siteye de yapıştırabilir.
+     p Yeniden adlandır | Yeni adı sorar.
+     p Dosyaların içinde ara | İçerikte kelime arar.
+     p Adresten indir | Bir internet adresinden doğrudan siteye indirir.
+     p Paylaşım bağlantısı | Süreli ve indirme sayısı sınırlı bağlantı.
+     p Çöp kutusu | Silinenler burada; geri yükle ya da kalıcı sil.
+    t SFTP | FileZilla gibi programlarla bağlanma hesapları (port 2222). | #dt-sftp
+     p SFTP hesabı aç | Ad, süre, izinli IP, isteğe bağlı SSH anahtarı. Parola bir kez gösterilir.
+     p Yeni parola üretilsin mi? | Eskisi hemen geçersiz olur.
+     p SFTP hesabı silinsin mi? | Onay penceresi.
+     b Son girişler | Kim, ne zaman, hangi IP’den.
+    t DNS | Alan adının kayıtları. | #dt-dns
+     p DNS sağlayıcısı | Bizim DNS, Cloudflare ya da başka sağlayıcı. | @SB
+     p DNS kaydı ekle | A, AAAA, CNAME, MX, TXT ve diğerleri. | @SB
+     p DNS şablonunu uygula | Önce önizler, sonra eksikleri yazar. | @SB >set-dns
+    t SSL | Sertifika durumu ve kapsanan adlar. | #dt-ssl ~ssl
+     d Sertifikayı yeniden ver | Let’s Encrypt; takma adlar eklenebilir. | @SB
+     d Kendi sertifikanı yükle | KEY, CRT ve ara sertifika. | @SB
+     a HTTPS’e zorla | HTTP’yi HTTPS’e yönlendirir. | @SB
+     a HSTS | Tarayıcıya “hep HTTPS” der. | @SB
+    t Mail | Bu alan adının postası. | #dt-mail ~posta
+     d Postayı etkinleştir / kapat | Kapatınca kutular silinmez. | @SB
+      p Posta kapatılsın mı? | Yeni posta alınmaz; kutular durur.
+     b Posta kutuları | Kutu listesi. Ekleme ve silme yönetici ile bayide; parolayı müşteri de yenileyebilir.
+      p Parola sıfırla | Yeni parola bir kez gösterilir.
+      p Posta kutusu kotası | MB olarak sınır. | @SB
+      p Yedekten geri yükle | Yedeği seç, kutuyla birleştir.
+      p Posta kutusu silinsin mi? | Kutu ve içindekiler gider. | @SB
+     b Takma adlar | Başka adrese gelen postayı kutuya düşürür.
+      p Takma ad silinsin mi? | Onay penceresi.
+     b Tümünü yakala | Olmayan adreslere geleni tek kutuya toplar. | @SB
+     b Yönlendirmeler | Dış adrese kopya gönderir.
+      p Yönlendirme silinsin mi? | Onay penceresi.
+     b Otomatik yanıt | Tatil mesajı ve tarih aralığı.
+      p Otomatik yanıt silinsin mi? | Onay penceresi.
+     a Webmail | Tarayıcıdan posta (Roundcube). | @SB
+     a Spam ve virüs | Rspamd açık/kapalı ve eşikler. | @SB
+     b DKIM rotasyonu | İmza anahtarını yeniler. | @SB
+     b DNS kayıtları | MX, SPF, DKIM, DMARC doğru mu? | >dt-dns
+     b Teslim günlüğü | Posta gitti mi, neden gitmedi?
+    t Günlükler | Erişim, hata, PHP ve uygulama kayıtları tek tabloda; canlı izleme, filtre, indirme. | #dt-logs
+    t İstatistikler | Ziyaretçi, istek, trafik, en çok istenen sayfalar, ülkeler, botlar. | #dt-stats
+    t Yedekler | Bu sitenin yedekleri. | #dt-backups ~geri
+     d Şimdi yedek al | Günlük hak sınırı vardır.
+     p Ön kontrol | Geri yüklemeden önce yer, dosya ve veritabanı karşılaştırması.
+     p Dosya veya klasör geri yükle | Tek dosya ya da klasör.
+     p Veritabanını geri yükle | Yalnız veritabanı.
+    t PHP Ayarları | Yalnız PHP sitesinde. | #dt-php
+     p PHP sürümü değiştirilsin mi? | Site açılmazsa eski sürüme kendisi döner.
+     b Eklenti envanteri | Açık PHP eklentileri.
+    t Dağıtım | Yalnız PHP: ZIP ya da GitHub’dan sürüm yayını, geri dönüş. | #dt-deploy
+    t WordPress | Yalnız PHP. | #dt-wp
+     p WordPress / Laravel kur | Boş siteye kurar; giriş bilgileri bir kez görünür.
+     b Güncellemeler | Çekirdek, eklenti, tema; önce deneme ve yedek.
+     b Güvenlik taraması | Puan ve bulgular.
+     b Staging | Sitenin deneme kopyası. | @SB
+    t Komutlar | Yalnız PHP: Composer, Artisan, php. | #dt-commands
+     p Komut çalışsın mı? | Tehlikeli komutta onay.
+     b Sürekli çalışan işler | Kuyruk işçisi ve zamanlayıcı; ekle, durdur, sil.
+      p Sürekli iş silinsin mi? | Onay penceresi.
+    t Git | PHP, Node.js, Python, .NET. | #dt-git ~git
+     p Depoyu bağla | GitHub/GitLab, dal, jeton ya da deploy anahtarı. | @SB
+     d Şimdi dağıt | Seçilen dalı çeker ve yayınlar.
+     a Dal ve derleme | İzlenen dal, derleme komutu.
+     a Webhook | Kod gönderilince kendiliğinden dağıtır.
+     p Dağıtım logu | Her dağıtımın çıktısı.
+    t Node.js / Python / .NET | Türü bu olan sitede çıkar. | #dt-node
+     t Genel | Durum, port, bellek, işlemci; Başlat / Durdur.
+      p Uygulama durdurulsun mu? | Durunca site “hazır değil” sayfası gösterir.
+     t Ayarlar | Proje klasörü, başlatma şekli, port, bellek sınırı, kopya sayısı.
+     t Ortam değişkenleri | .env değerleri.
+     t Modüller | Paket kur, güncelle, kaldır.
+      p Paket kaldırılsın mı? | Onay penceresi.
+     t Komutlar | Projenin komutlarını çalıştırır.
+     t Günlük | Uygulamanın çıktısı; temizlenebilir.
+      p Günlük temizlensin mi? | Eski çıktıyı siler.
+    t Yönlendirme ve Bakım | 301/302 yönlendirmeleri ve bakım modu. | #dt-redirects
+     a Bakım modu | Ziyaretçiye bakım sayfası; izinli IP siteyi görür.
+     a Yönlendirmeler | Tek sayfa, klasör ya da bütün site.
+    t Web Kuralları | Gelişmiş site kuralları. | #dt-webrules
+     a Çalışma dizini | Sitenin açıldığı klasör.
+     a URL yeniden yazma | Hazır kurallar ve .htaccess çevirici.
+     a Hız sınırı | Ziyaretçi başına istek, bağlantı ve hız.
+     a IP adresi engelleme | Yalnız bu site için.
+     a Parola korumalı dizinler | Kullanıcı adı ve şifre sorar.
+     a Özel hata sayfaları | 404, 500 gibi.
+     a Hotlink koruması | Resimlerin başka sitede kullanılmasını önler.
+  s Abonelikler | Müşteriye verilen barındırma paketleri. | #subscriptions
+   p Abonelik oluştur | Adım adım sihirbaz. | #subnew @SB ~abonelik
+    a Alan adı ve barındırma türü | Web sitesi, yalnız mail ya da yalnız DNS.
+    a Site türü | PHP, Node.js, Python, .NET.
+    a Plan | Sınırlar plandan kopyalanır. | >plans
+    a Sahip | Var olan ya da yeni müşteri. | >customers
+    a Mail ve DNS | İkisi de arka planda hazırlanır.
+   s Abonelik ayrıntısı | Bir müşterinin paketinin merkezi. | #subdetail
+    b Sağ sütun | Hızlı erişim, disk, trafik, hesap. | >audit
+    d Müşteri olarak oturum aç | Paneli onun gözünden açar. | @SB >dashboard
+    p Askıya al / Etkinleştir | Bütün sitelerini kapatır ya da açar. | @S ~aski
+    p Planı eşitle | Plandaki yeni sınırları aboneliğe uygular; önce farkı gösterir. | @S ~plan
+    p Aboneliği kaldır | Bütün siteler, posta ve veritabanlarıyla siler. | @S ~sil
+    t Web Siteleri ve Alan Adları | Alan adları listesi; satır açılınca aynı araç kutuları çıkar. | #sub-domains >domdetail,domnew
+    t Posta | Aboneliğin bütün posta kutuları. | #sub-mail
+     t E-posta Adresleri | Kutular ve kullanım. | >dt-mail
+      p Posta istemci kurulumu | Outlook, telefon ayarları; IMAP/SMTP bilgileri.
+     t Posta Ayarları | Alan adı başına posta aç/kapat. | >dt-mail
+     t Giden Posta Kontrolü | Saatlik gönderim sınırı.
+      b Karantina | Sınırı aşan postalar; serbest bırak ya da sil.
+    t Veritabanları | MariaDB veritabanları. | #sub-db ~db
+     p Veritabanı ekle | Site seç, ad ver. Parola bir kez gösterilir.
+     d phpMyAdmin | Panelin içinden, parola sormadan açılır. | ~db
+     p Bağlantı bilgisi | Sunucu adı, port, kullanıcı.
+     p Uzaktan erişim | DBeaver gibi programlar için izin. Varsayılan kapalı. | #dbremote ~uzakdb
+      a İzinli IP adresleri | “Şu anki IP’mi ekle” düğmesi vardır.
+      a Her yerden izin ver | Ayrıca onay ister. | @S
+       p Her yerden bağlanılsın mı? | Ayrı onay penceresi.
+     d Dökümü dışarı aktar | SQL dosyası indirir.
+     p Döküm içeri aktar | SQL dosyası yükler.
+     d Denetle ve onar | Tabloları kontrol eder.
+     p Şifreyi yenile | Eski şifre hemen geçersiz olur.
+     p Veritabanını sil | Adını yazarak onay.
+    t Docker | Aboneliğin kendi konteynerleri. | #sub-docker ~docker
+     t Genel Bakış | Sayılar ve kullanım.
+      p Var olanı bağla | Çalışan uygulamayı bir alan adına bağlar. | >dt-general
+     t Konteyner | Liste ve işlemler.
+      p Konteyner oluştur | İmaj, web portu, RAM, klasör, ortam değişkeni; “docker run” yapıştırılabilir.
+       p Boş klasörle başlansın mı? | Yazılan klasör boşsa sorar.
+       p Veritabanı internete açılsın mı? | Veritabanı portu dışarı açılırken uyarır.
+       p Bazı ayarlar uygulanmadı | “docker run” içinden desteklenmeyenleri listeler.
+      p Konteyner yönetimi | Durum, ayarlar, birimler, ağ, günlük, terminal, silme.
+       p Klasör silinsin mi? | Kullanılmayan kalıcı klasörü siler; kelime yazdırır.
+      p Alan adı bağla | Uygulamayı bir adrese bağlar, SSL alır. | >dt-ssl
+     t Tek Tıkla Kurulum | Hazır uygulamalar (n8n, Uptime Kuma…).
+      p Uygulama kur | Ad, alan adı, ayarlar.
+     t Bulut İmajı | Docker Hub’da arama.
+     t Yerel İmaj | İndirilmiş imajlar.
+     t Compose | Projeler, canlı günlük ve dosya düzenleyici.
+      b Kurulum açıklaması | Yazılanın sunucuda ne yapacağını satır satır gösterir.
+      p Kaydedilmemiş değişiklik var | Başka projeye geçerken sorar.
+      p Dosyadan çıkarılan servisler | Dosyadan silinen servis kaldırılacaksa sorar.
+     t Ağ | Açık portlar. Müşteri yalnız 80/443 kullanır.
+     t Birimler | Kalıcı klasörler. | >dt-files
+     t Depo | Özel imaj depoları.
+      p Depo ekle | Adres, kullanıcı, parola.
+    t İstatistikler | Disk, trafik, veritabanı ve posta alanı, web istatistikleri. | #sub-stats >dt-stats
+    t Zamanlanmış Görevler | Belirli saatte çalışan işler. | #sub-cron
+     p Görev ekle | Adres çağır, PHP betiği ya da komut; hazır saatler ya da cron ifadesi.
+     b Satır menüsü (⋮) | Şimdi çalıştır, aç/kapat, sil.
+    t Yedekler | Abonelikteki sitelerin yedekleri. | #sub-backups >dt-backups ~geri
+    t Ödemeler | Fiyat, dönem, sonraki bildirim. | #sub-billing >billing ~odeme
+    t Hesap | Aboneliğin sınırları. | #sub-account
+     t Kaynaklar | Kullanılan / sınır listesi.
+     t Barındırma Seçenekleri | İzinli türler, site başına RAM ve işlemci.
+     b Ek paketler | Plana ek hak; adet ayarlanır. | @S
+     b Planı değiştir | Başka plana geçer. | @S ~plan
+      p Sınır aşımı | Kullanım yeni planı aşıyorsa uyarır; “Yine de geçir”. | @S
+  s Servis Planları | Satılan paketlerin şablonu. | #plans @SB
+   p Plan ekle / düzenle | Yalnız yönetici. | @S
+    a Sayı sınırları | Alan adı, site, posta kutusu, veritabanı, SFTP, görev, Docker uygulaması.
+    a Alan sınırları | Disk, trafik, posta toplamı, veritabanı toplamı, Docker RAM.
+    a Kaynak profili | Site başına RAM, işlemci, PHP işçisi, yükleme sınırı.
+    a Barındırma türleri | PHP, Node.js, Python, .NET, yalnız mail, yalnız DNS.
+    a Fiyatlar | Aylık ve yıllık, para birimine göre.
+   b Ek paketler | Plana eklenebilen haklar.
+    p Ek paket | Ad, tür, miktar, fiyat. | @S
+   b Kotaya yaklaşan abonelikler | Dolmak üzere olanların listesi. | >subdetail
+  s Ödemeler | Ödeme bildirimleri (resmî fatura değildir). | #billing ~odeme
+   t Ödeme bildirimleri | Liste: ödenmemiş, gecikmiş, ödenmiş, iptal, taslak.
+    p Manuel ödeme bildirimi | Elle yeni bildirim. | @SB
+    s Bildirim ayrıntısı | Kalemler, ödemeler, iadeler; yazdır, PDF. | #invoice
+     p Ödeme kaydet | Tutar, yöntem, tarih. | @SB
+     p Son ödeme tarihi | Vadeyi değiştirir. | @SB
+     p İade kaydet | Ödemeyi geri verir. | @SB
+     p Ödeme bildirimi iptal edilsin mi? | Onay penceresi. | @SB
+   t Rapor | Tarih aralığına göre tahsilat; CSV indir. | @SB
+   t Ayarlar | Firma ve IBAN, vade, uyarı ve askı günleri, para birimleri, vergi. | @SB
+    b Bayi ödeme takibi | Bayi başına ayar ve fiyat. | @S
+ g İşlem Listesi | Menüde tek başına duran bağlantı. | #g-services @SB
+  s İşlem Listesi | Kurulum, dağıtım, yedek ve WAF işlerinin geçmişi; 10 saniyede bir yenilenir. | #jobs @SB
+   p İşlem ayrıntısı | Ham kayıt ve hata nedeni.
+ g Sunucu Yönetimi | Sunucunun kendisi. Neredeyse tamamı yalnız yöneticide. | #g-server @SB
+  s Araçlar ve Ayarlar | Panelin genel ayarları. | #settings @S
+   t Genel | Sunucu kimliği ve panele giriş adresleri. | >health,sites
+    a Panele giriş adresleri | Panel her yerden mi, yalnız izinli IP’lerden mi açılsın.
+   t Marka ve görünüm | Ad, logo, favicon, renk, giriş yazıları; genel ya da bayiye özel. | >login
+    p Bu görsel silinsin mi? | Yüklenmiş logoyu siler.
+   t DNS şablonu | Yeni alan adlarına yazılacak kayıtlar. | #set-dns >dt-dns
+    p Tüm alan adlarına uygula | Önce önizler.
+   t Kimlik & 2FA | Hangi rolde 2FA zorunlu; kişi başına sıfırlama. | >profile,users
+   t Denetim kaydı | Kimin ne yaptığı. | >audit
+   t API token | Yalnız bilgi notu; henüz yok.
+   t Bildirimler | Hangi olay e-posta göndersin. | >email-notifications,mail
+   t Cloudflare | Durum özeti. | >domains
+   t Yedek | Yedek politikası özeti. | >backups
+   t Güvenlik | Güvenlik özeti. | >health,waf,reconcile
+  s İstatistikler | Sunucunun işlemci, bellek, disk, ağ grafikleri. | #metrics @S
+  s Uzantılar | Her özelliğin durum kartı ve kısayolu. | #extensions @S >domains,mail,backups,health,settings,jobs,waf
+  s WordPress | Sunucudaki bütün WordPress siteleri, sürüm ve tarama puanı. | #wordpress @S >dt-wp
+  s Monitoring | Sağlık ve izleme. | #health @S ~uyari
+   b Uyarılar | Açık ve çözülmüş uyarılar; “Kabul et”.
+   b Siteler | Site başına durum.
+   b Kaynak kullanımı | Kim ne kadar RAM ve işlemci kullanıyor.
+   b Erişilebilirlik | Sitelerin açık kalma yüzdesi ve kesintiler.
+   p Uyarı eşikleri | Uyarı hangi değerde çıksın.
+  s Güvenlik Özeti | Puan, yapılacaklar, sorunsuz olanlar. | #security-overview @S >firewall,health,updates,wordpress,backups,domains,email-notifications
+  s Güvenlik Duvarı | Sunucunun kapısı. | #firewall @S ~saldiri
+   t Durum | Deneme sayıları, dünya haritası, yapılacaklar.
+   t Portlar | Açık portlar ve kurallar.
+    p Port kuralı | Port, kimden, aç/kapat. Erişimi kesebilecek değişiklik 60 saniyede onaylanmazsa geri alınır.
+     p Kural silinsin mi? | Portu kapatır ya da engeli kaldırır.
+     p Veritabanı herkese açılsın mı? | 3306 portu herkese açılırken uyarır.
+   t Engeller | Engelli adresler.
+    p Adres engelle | IP ya da ağ, süre.
+     p Adres engellensin mi? | Siteler o adrese kapanır.
+    a Ülkeler | Seçilen ülkeleri engeller.
+    a Hazır saldırgan listeleri | Spamhaus gibi listeler.
+   t Otomatik koruma | Saldırganı bulunca ne yapılsın: izle ya da engelle. Yakalandıkça artan engel süresi (1, 2, 12, 24 saat; değiştirilebilir).
+    p Saldırganlar engellensin mi? | Engelle moduna geçiş onayı.
+    a Neye bakılıyor | Eşik değerleri.
+    a Güvenli adresler | Asla engellenmeyecekler.
+     p Güvenli sayılsın mı? | Yakalanan adresi listeden çıkarır.
+    b Yakalananlar | Son bulunan saldırganlar.
+   t Siteler | Site başına koruma ayarı.
+   t Dışarı çıkış | Siteler nereye bağlanıyor; hedef kapatılabilir.
+    p Hedefi kapat | O adrese çıkışı keser.
+   t Kayıt | Değişiklikler ve geri çevrilen bağlantılar.
+   p Bu adres neden giremiyor? | Bir IP’yi sorgular.
+  s Servisler | nginx, PHP, MariaDB, posta ve diğerleri. | #host-services @S
+   p Yeniden başlatılsın mı? | Etkisini söyleyip sorar.
+   p Günlük | Servisin son kayıtları.
+  s Güvenlik ve Güncellemeler | Sistem paketleri, bileşen sürümleri, güvenlik durumu. | #updates @S
+   p İşletim sistemini güncelle | Sunucu adını yazarak onay.
+   p Güvenlik güncellemelerini uygula | Yalnız güvenlik paketleri.
+   p CloudPanel’i güncelle | Altyapı paneli.
+   p Sunucuyu yeniden başlat | Bütün siteler kısa süre kapanır.
+  s E-posta Bildirimleri | Panelin gönderdiği e-posta ve Telegram. | #email-notifications @S ~uyari
+   t SMTP | Gönderen sunucu, parola, test e-postası.
+   t Müşteri e-postaları | Müşteriye giden türler ve önizleme.
+   t Operatör e-postaları | Size giden uyarılar, günlük özet saati.
+   t Telegram | Bot anahtarı, sohbet, olay seçimi, test.
+   t Gönderim kaydı | Giden ve gitmeyenler; yeniden dene.
+  s Node.js | Sunucudaki Node uygulamaları ve sürümler. | #nodejs @SB >dt-node
+   p Sürüm kur / kaldır | Yalnız yönetici. | @S
+    p Sürüm kaldırılsın mı? | Kullanan uygulama varsa kaldırmaz.
+   p Uygulama durdurulsun mu? | Onay penceresi.
+  s Python | Python uygulamaları ve sürümler. | #python @SB >dt-node
+  s .NET | .NET uygulamaları ve sürümler (6 ve sonrası). | #dotnet @SB >dt-node
+  s Docker | Sunucudaki bütün Docker. | #docker @S >sub-docker
+   t Genel Bakış | Sayılar ve kullanım.
+   t Konteyner | Bütün konteynerler; oluştur, durdur, sil, günlük.
+    p Konteyner oluştur | İmaj, ağ, port, sınırlar.
+    p Konteyner yönetimi | Ayar, ağ, günlük, terminal.
+    p Konteyner silinsin mi? | Tek ya da toplu.
+    p Duran konteynerler silinsin mi? | Temizlik onayı.
+   t Tek Tıkla Kurulum | Hazır uygulamalar.
+   t Bulut İmajı | Docker Hub araması.
+   t Yerel İmaj | Çek, derle, içe/dışa aktar, temizle.
+    p Depodan çek | İmaj adı.
+    p İmaj derle | Dockerfile’dan.
+    p İmajı içe aktar | Dosyadan.
+    p Dışa aktar | Dosyaya.
+    p Etiketle | Yeni ad verir.
+    p Depoya gönder | Özel depoya yükler.
+    p İmajları temizle | Kullanılmayanlar.
+   t Compose | Projeler.
+    p Projeyi sil | Konteynerleriyle; onay ister.
+   t Ağ | Ağ ekle, temizle.
+    p Ağ ekle | Ad, alt ağ, ağ geçidi.
+   t Birimler | Birim ekle, temizle.
+    p Birim ekle | Ad ve sürücü.
+    p Birim silinsin mi? | İçindeki veri gider.
+    p Kullanılmayan birimler silinsin mi? | Temizlik onayı.
+   t Depo | İmaj depoları.
+   t Ayarlar | Docker servisi, hızlandırma adresi, günlük sınırı.
+    p Docker yeniden başlatılsın mı? | Konteynerler kısa süre durur.
+    p Docker durdurulsun mu? | Bütün konteynerler durur.
+  s Dosya Yöneticisi | Bütün sunucuya bakış. | #files @S
+   t Disk kullanımı | Müşteri, site ve sistem ne kadar yer kaplıyor; klasör klasör inilir.
+   t Dosyalar | Seçilen sitenin dosyaları. | >dt-files
+ g Profilim | Herkesin kendi hesabı. | #g-profile
+  s Profil ve Tercihler | Hesap, tema, dil, açılış sayfası, liste uzunluğu, açık oturumlar. | #profile >security
+   b Oturumlar | Açık oturumu kapatır.
+   b Markam | Bayinin kendi logosu ve renkleri. | @B
+  s Şifre Değiştir | Mevcut parolayı ister; diğer oturumlar kapatılabilir. | #password
+ g Menüde olmayan sayfalar | Yalnız düğme ya da bağlantıyla açılır. | #g-hidden
+  s Güvenlik ve 2FA | İkili doğrulamayı kurar: QR kod, kurtarma kodları. | #security
+  s Yedekler (Yedekleme Yöneticisi) | Sunucunun bütün yedekleri. | #backups @S ~yedek
+   p Şimdi yedekle | Ne yedeklensin, tam ya da artımlı, nereye.
+   p Zamanlanmış yedekleme | Gün ve saat.
+   p Yedek saklama kuralları | Kaç yedek tutulsun.
+   p Yedekleme ayarları | Hedef ve sıkıştırma.
+   p Yedekten geri yükle | Site, abonelik ya da her şey. | ~geri
+   p Yedekleri sil | Bağlı yedekleri de gösterir.
+   b Yedek şifreleme | Parola koy, değiştir, kapat.
+   b Uzak yedek tarayıcısı | R2’deki yedeği sunucuya indirir.
+   p Yedek günlüğü | Bir yedeğin aşamaları ve uyarıları.
+  s E-posta (sunucu) | Posta servisi, alan adları ve kutular topluca. | #mail @S >email-notifications
+   b Posta kuyruğu | Bekleyenler; yeniden dene, serbest bırak, sil.
+    p İleti kuyruktan silinsin mi? | Onay penceresi.
+   b Kara liste (RBL) kontrolü | Sunucu IP’si kara listede mi.
+   b Teslim günlüğü | Bütün postaların sonucu.
+   p Posta alan adı silinsin mi? | Alan adını yazarak onay.
+  s Siteler | Eski site listesi ve site işlemleri. | #sites >databases
+   p WAF kapatılsın mı? | Sitenin WAF korumasını kapatır. | @S
+  s Veritabanları | Bütün sitelerin veritabanı sayıları. | #databases >sub-db,sites
+  s Denetim kaydı | Kim, ne zaman, ne yaptı. | #audit @S
+  s Tutarlılık raporu | Panel kaydı ile sunucunun gerçek hali aynı mı. | #reconcile @S
+  s WAF (ModSecurity) | Site saldırı süzgecinin modu, son olaylar, yanlış pozitifler. | #waf @S
+   a Modu değiştir | İzleme ya da engelleme.
+   b Site bazlı WAF | Site başına aç/kapat. | ~ziyaretci
+   b Süreli istisna ekle | Yanlış engellenen kural için.
+    p WAF istisnası kaldırılsın mı? | Onay penceresi.
+  s Kullanıcılar | Eski hesap listesi; işi artık Müşteriler ve Bayiler yapıyor. | #users @SB
+</script>
+<script type="text/plain" id="d-data">
+login :: POST /browser/login :: Giriş adresi izinli mi, çok deneme var mı, parola doğru mu :: users, login_limits, panel_access :: Panel :: Oturum çerezi
+palette :: GET /ui/search :: Rol: yalnız kendi kayıtları :: domains, subscriptions, users, mailboxes, site_databases :: Panel :: Sonuç listesi
+dashboard :: GET /ui/counts, /admin/health/overview, /subscriptions :: Rol: müşteri yalnız kendi aboneliklerini görür :: sites, domains, jobs, alerts + dakikalık ölçüm dosyası :: Ölçüm servisi (127.0.0.1:18081) :: Kartlar ve grafikler
+alerts :: GET /alerts, POST /alerts/{}/ack :: Yalnız kendi sitelerinin uyarıları :: alerts, alert_ack :: Ölçüm servisi yazar :: Uyarı listesi
+usage :: GET /resources :: Yalnız kendi siteleri :: sites, subscriptions + ölçüm :: metrics-collect (dakikada bir) :: RAM ve işlemci tablosu
+customers :: GET, POST /customers ve /users :: Yönetici hepsini, bayi kendi müşterilerini görür :: users, subscriptions, sites, site_disk :: Panel :: Müşteri listesi
+customer :: GET, PATCH, DELETE /customers/{} :: Müşteri bu bayinin mi? :: users, subscriptions, domains :: Silmede: site-helper, apps, mail-helper :: Kişi kartı ve sekmeler
+resellers :: GET /resellers :: Yalnız yönetici :: users, reseller_quotas, sites :: Panel :: Bayi listesi
+reseller :: GET /resellers/{}, PUT /resellers/{}/plans, /resellers/{}/quota :: Yalnız yönetici :: reseller_quotas, reseller_plans :: Panel :: Kota kartları
+domains :: GET /domains :: Yönetici hepsi; bayi müşterilerininki; müşteri kendisininki :: domains, subscriptions, users, site_disk, domain_stats_hourly :: Panel :: Liste
+domnew :: POST /subscriptions/{}/domains :: Plan hakkı, ad çakışması, sunucuda yer :: domains, sites, jobs :: cloudpanel-site-helper :: Yeni site
+domdetail :: GET /domains/{}, /domains/{}/preview :: Alan adı bu kişinin mi? :: domains, sites, subscriptions :: cloudpanel-shot (görüntü) :: Pano
+sitetype :: GET /domains/{}/site-type :: Alan adı bu kişinin mi? :: sites, site_node_apps, docker_apps :: cloudpanel-node :: Durum kutusu
+typechange :: POST /domains/{}/site-type :: Yetki, plan türe izin veriyor mu, süren iş var mı :: site_type_switches, sites :: cloudpanel-site-type :: Yeni tür; dosyalar aynı
+dt-files :: GET /domains/{}/files ve alt uçları :: Alan adı bu kişinin mi, yol site klasöründe mi :: domains (kayıt), dosyalar diskte :: cloudpanel-files-helper, site kullanıcısıyla :: Dosya listesi
+dt-sftp :: GET, POST /domains/{}/sftp :: Plan sınırı :: sftp_accounts :: cloudpanel-sftp (port 2222) :: Hesap; parola bir kez
+dt-dns :: GET /domains/{}/dns, POST /domains/{}/dns/records :: Yazma yetkisi, kayıt biçimi :: domains, dns_template_records :: cloudpanel-dns (PowerDNS) ya da cloudpanel-cfdns (Cloudflare) :: Yayındaki kayıt
+dt-ssl :: GET /domains/{}/ssl, POST /domains/{}/ssl/reissue, /domains/{}/ssl/upload :: Yetki, ad internette bize mi bakıyor :: domains :: cloudpanel-domain-ssl → Let’s Encrypt → nginx :: Yeni sertifika
+dt-mail :: GET /domains/{}/mail, POST /domains/{}/mail/mailboxes :: Plan: kutu sayısı ve toplam alan :: mail_domains, mailboxes, mail_aliases, mail_forwarders :: cloudpanel-mail-helper → Postfix, Dovecot, Rspamd :: Çalışan posta kutusu
+dt-logs :: GET /domains/{}/logs, /domains/{}/logs/tail :: Alan adı bu kişinin mi? :: nginx, PHP ve uygulama günlük dosyaları :: cloudpanel-logreader :: Birleşik tablo
+dt-stats :: GET /domains/{}/stats :: Alan adı bu kişinin mi? :: domain_stats_hourly, domain_visitors :: logstats (5 dakikada bir nginx günlüğünü sayar) :: Grafikler
+dt-backups :: GET, POST /sites/{}/backups, POST /sites/{}/restore :: Site bu kişinin mi, günlük hak :: backup_runs, backup_artifacts, jobs :: cloudpanel-backup :: Yedek ya da geri yüklenen site
+dt-php :: GET, PUT /sites/{}/php, POST /sites/{}/php/version :: PHP sitesi mi, plan tavanı :: site_php_settings :: cloudpanel-php-hardening → PHP-FPM :: Yeni ayar
+dt-deploy :: POST /sites/{}/releases, /sites/{}/rollback :: Yetki, süren dağıtım var mı :: releases, jobs :: cloudpanel-release-helper :: Yeni sürüm; bozuksa eskisi
+dt-wp :: GET /domains/{}/wordpress, POST /domains/{}/php-app :: PHP sitesi mi, güncelleme yetkisi :: site_wordpress, wp_operations, wp_scan_results :: cloudpanel-wp :: Güncel WordPress
+dt-commands :: POST /domains/{}/commands, /domains/{}/workers :: PHP sitesi mi, izinli komut mu :: site_workers :: cloudpanel-tasks, site kullanıcısıyla :: Komut çıktısı
+dt-git :: POST /sites/{}/git/connect, /sites/{}/git/deploy :: Dağıtım yetkisi, webhook imzası :: git_connections, git_deployments, releases :: cloudpanel-git → release-helper ya da cloudpanel-node :: Yayındaki kod
+dt-node :: GET, PUT /domains/{}/node (python, dotnet) :: Site türü uyuyor mu, plan belleği :: site_node_apps, site_python_apps, site_dotnet_apps :: cloudpanel-node → PM2 :: Çalışan uygulama
+dt-redirects :: PUT /domains/{}/redirects, /domains/{}/maintenance :: Alan adı bu kişinin mi? :: domain_web_rules :: cloudpanel-web-rules → nginx :: Yönlendirme ya da bakım sayfası
+dt-webrules :: GET, PUT /domains/{}/web-rules :: Alan adı bu kişinin mi, kural geçerli mi :: domain_web_rules :: cloudpanel-web-rules → nginx :: Uygulanan kural
+dt-general :: GET /domains/{} :: Alan adı bu kişinin mi? :: domains, sites :: Panel :: Bilgi kutuları
+subscriptions :: GET /subscriptions :: Role göre kendi abonelikleri :: subscriptions, service_plans, users, site_disk :: Panel :: Liste
+subnew :: POST /subscriptions :: Yönetici ya da bayi mi, plan izinli mi, ad boşta mı :: subscriptions, domains, sites, jobs :: cloudpanel-site-helper, sonra DNS ve posta :: Hazır abonelik
+subdetail :: GET /subscriptions/{} :: Abonelik bu kişinin mi? :: subscriptions, domains, site_disk, domain_stats_hourly :: Panel :: Ayrıntı
+sub-domains :: GET /subscriptions/{}/domains :: Abonelik bu kişinin mi? :: domains, sites :: Panel :: Açılır satırlar
+sub-mail :: GET /subscriptions/{}/mail, PUT /subscriptions/{}/mail/limit :: Abonelik bu kişinin mi? :: mailboxes, mail_stats_hourly :: cloudpanel-mail-limit :: Kutular ve karantina
+sub-db :: GET /subscriptions/{}/databases, POST /sites/{}/databases :: Site bu kişinin mi, plan hakkı, toplam boyut :: site_databases, jobs :: cloudpanel-db-helper → MariaDB :: Veritabanı; parola bir kez
+dbremote :: GET, PUT /sites/{}/databases/{}/remote :: Açma yetkisi: aboneliğin sahibi, bayisi, yönetici :: database_remote_hosts :: cloudpanel-db-helper + cloudpanel-firewall :: İzinli IP için açık kapı
+sub-docker :: GET, POST /subscriptions/{}/docker :: Plan: uygulama sayısı, RAM, açık port :: docker_apps, docker_stacks, docker_proxies :: cloudpanel-apps → Docker + nginx :: Çalışan konteyner
+sub-stats :: GET /subscriptions/{}, POST /subscriptions/{}/disk/measure :: Abonelik bu kişinin mi? :: site_disk, domain_stats_hourly, mail_stats_hourly :: Zamanlayıcılar doldurur :: Kullanım
+sub-cron :: GET /subscriptions/{}/cron, POST /sites/{}/cron :: Plan: görev sayısı, izinli tür :: site_cron_jobs :: cloudpanel-cron, site kullanıcısıyla :: Zamanı gelince çalışır
+sub-backups :: GET /sites/{}/backups :: Site bu kişinin mi? :: backup_runs, backup_site_coverage :: cloudpanel-backup :: Yedek listesi
+sub-billing :: GET, PATCH /billing/subscriptions/{} :: Değiştirme: yönetici ya da satıcı bayi :: subscriptions, invoices :: Panel :: Dönem ve fiyat
+sub-account :: GET /subscriptions/{}, POST /subscriptions/{}/sync-plan, /subscriptions/{}/addons :: Değiştirme: yönetici :: subscriptions, service_addons :: php-hardening, cloudpanel-quota :: Yeni sınırlar
+plans :: GET, POST /service-plans :: Bayi yalnız izinli planları görür; yazma yöneticide :: service_plans, service_addons, billing_plan_prices :: Panel :: Plan şablonu
+billing :: GET /billing/invoices, /billing/summary :: Müşteri kendisininkini, bayi müşterilerininkini görür :: invoices, invoice_lines, payments :: Panel içindeki ödeme döngüsü :: Bildirimler
+invoice :: GET /billing/invoices/{}, POST /billing/invoices/{}/payments :: Yetkili satıcı mı? :: invoices, payments, payment_refunds, billing_credit_entries :: Panel; borç bitince askı kalkar :: Ödendi
+jobs :: GET /ui/operations :: Role göre kendi işleri :: jobs, releases, backup_runs, waf_soak_audit :: Panel :: Zaman çizelgesi
+settings :: GET, PUT /admin/panel-access, /admin/2fa/policy, /admin/branding :: Yalnız yönetici :: panel_access, auth_policy, branding :: cloudpanel-panel-access → nginx :: Yeni ayar
+set-dns :: GET, PUT /admin/dns/template, POST /admin/dns/template/apply :: Yalnız yönetici :: dns_template_records :: cloudpanel-dns, cloudpanel-cfdns :: Şablon
+metrics :: GET /admin/server/stats, /admin/metrics/live :: Yalnız yönetici :: Ölçüm geçmişi (30 gün) :: metrics-collect, metrics-history :: Grafikler
+extensions :: Var olan uçların özeti :: Yalnız yönetici :: — :: Panel :: Durum kartları
+wordpress :: GET /admin/wordpress :: Yalnız yönetici :: site_wordpress, wp_scan_results :: cloudpanel-wp :: Envanter
+health :: GET /admin/health/overview, /admin/alerts, /admin/resources, /admin/uptime :: Yalnız yönetici :: alerts, metric_thresholds + ölçüm :: Ölçüm servisi :: Uyarılar ve tablolar
+security-overview :: GET /admin/security/overview :: Yalnız yönetici :: users, user_totp, alerts, backup_runs, site_php_settings :: Panel hesaplar :: Puan ve yapılacaklar
+firewall :: GET /admin/firewall ve alt uçları :: Yalnız yönetici; tehlikeli değişiklik 60 sn onay bekler :: ip_blocks, firewall_findings, firewall_settings, outbound_daily :: cloudpanel-firewall → ufw, nftables, nginx :: Uygulanan kural
+host-services :: GET, POST /admin/host/services :: Yalnız yönetici, yalnız listedeki servisler :: systemd durumu :: cloudpanel-hostctl :: Servis durumu
+updates :: GET /system/updates, POST /system/updates/apply :: Yalnız yönetici, sunucu adı onayı :: jobs, auth_events :: cloudpanel-updates-helper, ayrı systemd işi :: Güncel sistem
+email-notifications :: GET /admin/notifications, PUT /admin/notifications/smtp :: Yalnız yönetici :: notification_settings, mail_outbox, telegram_settings :: cloudpanel-smtp-secret (parola), mailer (30 sn) :: Giden e-posta
+nodejs :: GET /node/apps, /node/versions :: Bayi kendi sitelerini; sürüm yalnız yönetici :: site_node_apps :: cloudpanel-node :: Uygulama listesi
+python :: GET /python/apps, /python/versions :: Bayi kendi sitelerini; sürüm yalnız yönetici :: site_python_apps :: cloudpanel-node :: Uygulama listesi
+dotnet :: GET /dotnet/apps, /dotnet/versions :: Bayi kendi sitelerini; sürüm yalnız yönetici :: site_dotnet_apps :: cloudpanel-node :: Uygulama listesi
+docker :: GET, POST /docker-admin/{} :: Yalnız yönetici :: docker_apps, docker_proxies + Docker’ın kendisi :: cloudpanel-docker-admin :: Konteynerler
+files :: GET /admin/disk-usage, /admin/disk-usage/folder :: Yalnız yönetici :: Ölçüm dosyası :: cloudpanel-disk-usage (2 saatte bir) :: Dağılım
+profile :: GET /auth/profile, /auth/sessions, PUT /me/preferences :: Yalnız kendi hesabı :: users, sessions, user_preferences :: Panel :: Tercihler
+password :: POST /auth/password :: Mevcut parola doğru mu? :: users, sessions :: Panel :: Yeni parola
+security :: POST /auth/2fa/setup, /auth/2fa/confirm :: Yalnız kendi hesabı :: user_totp, user_recovery_codes :: Panel :: 2FA açık
+backups :: GET /admin/backups, POST /admin/backups/run :: Yalnız yönetici :: backup_runs, backup_artifacts, jobs :: cloudpanel-backup → yerel disk ve R2 :: Yedek
+mail :: GET /admin/mail/status, /admin/mail/queue :: Yalnız yönetici :: mail_domains, mailboxes, mail_service_state :: cloudpanel-mail-helper :: Posta durumu
+sites :: GET /sites :: Role göre kendi siteleri :: sites, jobs :: Panel :: Site kartları
+databases :: GET /subscriptions/{}/databases :: Role göre kendi siteleri :: site_databases :: Panel :: Sayılar
+audit :: GET /admin/audit :: Yalnız yönetici :: auth_events, mail_events, waf_events :: Panel :: Olay listesi
+reconcile :: GET /admin/reconcile :: Yalnız yönetici :: sites, site_databases, subscriptions :: cloudpanel-db-helper :: Fark listesi
+waf :: GET /admin/waf, /admin/waf/soak, POST /admin/waf/mode :: Yalnız yönetici :: waf_events, waf_exceptions, waf_rule_hits :: cloudpanel-waf-nginx, cloudpanel-waf-soak → nginx :: WAF modu
+users :: GET, POST /users :: Yönetici hepsini, bayi kendi müşterilerini görür :: users, reseller_quotas :: Panel :: Hesap listesi
+</script>
+<script type="text/plain" id="d-flow">
+@istek Panelde bir düğmeye basınca | Her sayfada aynı yol izlenir. Kutuların rengi işin nerede yapıldığını gösterir.
+E Düğmeye basılır | Ekran isteği hazırlar, yanına gizli güvenlik anahtarını (CSRF) koyar.
+A nginx isteği alır | https adresi, panele giriş izinli IP listesi.
+F Oturum geçerli mi? | Değilse giriş ekranına döner.
+F Güvenlik anahtarı doğru mu? | Değilse istek reddedilir.
+F Rolün yetkisi var mı? | Yoksa “yetki yok” der.
+F Kayıt bu kişinin mi? | Değilse “bulunamadı” der; var olduğunu bile söylemez.
+F Yazılan bilgi doğru mu, plan hakkı var mı? | Değilse neyin yanlış olduğunu yazar.
+V PostgreSQL’e yazılır | Panelin kendi veritabanı.
+S Root yardımcısı çalışır | Yalnız izin listesindeki komutlar. Panelin kendisi root değildir.
+R Sonuç ekrana döner | Uzun işler İşlem Listesi’ne düşer, üst çubukta sayaç görünür.
+@ziyaretci Bir ziyaretçi siteye girince | Panel devrede değildir; panel kapalı olsa da siteler açılır.
+E Ziyaretçi adresi yazar | DNS adresi sunucumuza çevirir (arada Cloudflare olabilir).
+F IP engelli mi? | Engelliyse bağlantı sunucunun kapısında düşer. Cloudflare’den gelende aynı listeye nginx bakar.
+F Ülke ya da hazır listede mi? | Evetse geri çevrilir.
+S nginx siteyi bulur | Gerçek IP burada okunur.
+F Abonelik askıda mı, bakım açık mı? | Evetse askı ya da bakım sayfası.
+F WAF ve web kuralları izin veriyor mu? | Vermiyorsa 403. Yönlendirme varsa yeni adrese.
+S Site türüne göre iletilir | PHP → PHP-FPM. Node.js, Python, .NET → PM2. Docker → konteyner.
+V Site kendi veritabanını okur | MariaDB; her site yalnız kendisininkini görür.
+R Sayfa ziyaretçiye gider | İstek nginx günlüğüne yazılır.
+S Günlük okunur | Dakikada bir saldırgan arar, 5 dakikada bir istatistiğe ekler.
+@giris Panele giriş |
+E Kullanıcı adı ve parola yazılır |
+F Adres izinli mi? | Giriş adresi sınırı açıksa ve IP listede değilse açılmaz.
+F Çok mu deneme yapıldı? | Evetse bir süre beklenir.
+F Parola doğru mu? | Değilse hata; deneme sayılır.
+F 2FA açık mı? | Açıksa kod ya da kurtarma kodu sorulur.
+V Oturum kaydı açılır | sessions tablosu; olay denetim kaydına da yazılır.
+R Seçili açılış sayfası açılır | Değiştirilmediyse Anasayfa.
+@abonelik Yeni abonelik açma | Müşteriye paket vermek.
+E Sihirbaz doldurulur | Alan adı, site türü, plan, sahip, mail, DNS.
+F Alan adı boşta mı? | Başka müşterideyse ya da panelin adıysa reddedilir.
+F Plan bu bayiye açık mı, sunucuda yer var mı? | Değilse nedeni yazılır.
+V Kayıtlar yazılır | subscriptions, domains, sites. Plan sınırları aboneliğe kopyalanır.
+V İş sıraya girer | jobs tablosu; durum “Kuruluyor”.
+S Site kurulur | Ayrı Linux kullanıcısı, klasör, nginx kaydı, çalışma ortamı.
+F Site cevap veriyor mu? | Vermiyorsa durum “Hata”; “Kurulumu yeniden dene” düğmesi çıkar.
+S DNS ve posta hazırlanır | Arka planda: DNS kayıtları, sonra mail ve webmail.
+R Durum “Aktif” olur | Sayfa 4 saniyede bir kendisi yoklar.
+@alanadi Alan adı ekleme |
+E Tür seçilir | Alt alan adı, ek alan adı ya da takma ad.
+F Planda hak var mı? | Yoksa “Limit dolu”.
+F Ad boşta mı? | Değilse reddedilir.
+F Takma ad mı? | Evetse yeni site kurulmaz; var olan siteye bağlanır ve biter.
+V Alan adı ve site kaydı yazılır | domains, sites, jobs.
+S Site kurulur | Kendi kullanıcısı, kendi klasörü, kendi türü.
+S WordPress / Laravel kurulur | Seçildiyse.
+S DNS kaydı eklenir | Alt alan adında üst adın DNS’ine yazılır.
+R Alan adı panosu hazır | Araçlar site türüne göre görünür.
+@tur Site türünü değiştirme | Dosyalara hiç dokunulmaz.
+E Yeni tür seçilir | Pencere neyin kalacağını, neyin kapanacağını listeler.
+F Yönetici ya da bayi mi? | Müşteri değiştiremez.
+F Engel var mı? | Süren iş varsa ya da plan türe izin vermiyorsa nedeni yazılır.
+V İstek kaydedilir | site_type_switches.
+S Eski hal yedeklenir, geçiş yapılır | nginx, PHP-FPM ya da PM2 değişir.
+F Hata oldu mu? | Olduysa eski türe kendisi döner.
+R Pano yeni araçlarla açılır | Node.js’te Node sekmesi, PHP’de PHP sekmesi gibi.
+@aski Askıya alma ve açma |
+E Askıya al denir | Elle ya da ödenmeyen bildirim yüzünden kendiliğinden.
+V Durum “Askıda” yazılır | Nedeni de saklanır: elle ya da ödeme.
+S nginx askı sayfasını gösterir | Docker uygulamaları, SFTP ve görevler de durur.
+R Hiçbir şey silinmez | Etkinleştirince aynı yerden devam eder.
+@sil Silme | Kalıcıdır, arşiv tutulmaz.
+E Silme penceresi açılır |
+F Adı doğru yazıldı mı? | Yazılmadıysa silmez.
+F Silinebilir mi? | Birincil alan adı tek başına silinmez; abonelik silinir.
+S Çalışanlar durdurulur | Docker, uygulama, görevler, SFTP hesapları.
+S Site kaldırılır | nginx kaydı, Linux kullanıcısı, dosyalar, sertifika.
+S Veritabanı, posta ve DNS kaldırılır |
+V Kayıtlar temizlenir | Ne yapıldığı denetim kaydında kalır.
+R Listeden çıkar | Eski yedekler saklama süresi dolana kadar durur.
+@plan Plan değişince ne olur |
+E Plan düzenlenir | Servis Planları sayfası.
+V Yalnız şablon değişir | Var olan abonelikler eski sınırla devam eder.
+E Abonelikte “Planı eşitle” denir | Önce fark gösterilir. Yalnız yönetici.
+F Kullanım yeni sınırı aşıyor mu? | Aşıyorsa durur; “Zorla uygula” ile geçilir.
+V Abonelik sınırları güncellenir | subscriptions.
+S Siteler yeni sınıra alınır | PHP ayarları, uygulama belleği, disk kotası.
+R Yeni sınırlar geçerli |
+@odeme Ödeme takibi | Panel içinde düzenli çalışan döngü.
+V Dönemi gelen abonelik bulunur | Ödeme takibi açık ve aktif olanlar.
+V Bildirim oluşur | Kalemler, vergi, toplam; müşteriye e-posta.
+F Vade geçti mi? | Geçmediyse beklenir.
+S Uyarı gönderilir | Ayarlardaki uyarı gününde.
+F Askı günü geldi mi? | Gelmediyse beklenir.
+S Abonelik askıya alınır | Neden: ödeme.
+E Ödeme kaydedilir | Yönetici ya da satıcı bayi elle girer.
+F Askı gerektiren borç kaldı mı? | Kaldıysa askıda kalır.
+R Askı kendiliğinden kalkar |
+@db Veritabanı ve phpMyAdmin |
+E Veritabanı ekle denir | Site ve ad seçilir.
+F Plan hakkı ve boyut uygun mu? | Değilse reddedilir.
+S MariaDB’de açılır | Veritabanı ve ona özel kullanıcı.
+E Parola bir kez gösterilir | Panelde saklanıp gösterilmez; kaybolursa yenilenir.
+E phpMyAdmin’e basılır |
+V Tek kullanımlık giriş açılır | db_web_sessions.
+S phpMyAdmin o girişi panelden doğrular | Dışarıdan doğrudan girilemez.
+R Yalnız o veritabanı görünür |
+@uzakdb Uzaktan veritabanı bağlantısı | DBeaver, HeidiSQL ya da yerel proje.
+E Uzaktan erişim açılır | Varsayılan kapalı. İzinli IP yazılır.
+F Adres uygun mu? | “Her yerden” yalnız yöneticide.
+V Liste kaydedilir | database_remote_hosts.
+S MariaDB’de o IP’ye izin verilir | Şifreli bağlantı (TLS) zorunlu.
+S Güvenlik duvarında kapı açılır | Yalnız listedeki IP için.
+E Program bağlanır | Sunucu, port, kullanıcı, .env’deki parola.
+F IP listede ve bağlantı şifreli mi? | Değilse bağlanamaz.
+R Yalnız kendi veritabanını görür | Kapatınca açık bağlantı da kesilir.
+@dosya Dosya yükleme |
+E Dosya sürüklenir | Büyük dosya parçalara bölünür; yarım kalırsa devam eder.
+F Yol site klasöründe mi? | Dışına çıkamaz.
+S Yardımcı dosyayı yerleştirir | Sitenin kendi Linux kullanıcısıyla.
+F Disk kotası doldu mu? | Dolduysa yazılmaz.
+R Listede görünür |
+S Taramaya girer | 15 dakikada bir şüpheli PHP aranır; bulunursa uyarı.
+@ssl SSL sertifikası |
+E Sertifika istenir | Yeni alan adında kendiliğinden ya da elle.
+F Alan adı bize mi bakıyor? | Bakmıyorsa önce DNS düzeltilir.
+S Let’s Encrypt doğrular | Takma adlar da eklenebilir.
+S nginx yeni sertifikayı yükler |
+R Kilit simgesi çıkar | Süresi dolmadan kendisi yenilenir.
+@posta Posta gelince ve gidince |
+E Dışarıdan posta gelir | MX kaydı sunucumuzu gösterir.
+S Postfix karşılar |
+F Kutu, takma ad ya da yönlendirme var mı? | Yoksa “tümünü yakala”ya bakar; o da yoksa reddeder.
+S Rspamd puanlar | Yüksek puan Spam klasörüne.
+R Kutuya düşer | Dovecot; webmail, telefon ya da Outlook okur.
+E Kullanıcı posta gönderir |
+F Yalnız kendi adresinden mi? | Başkası adına gönderemez.
+F Saatlik sınır aşıldı mı? | Aştıysa karantinaya alınır.
+S DKIM ile imzalanır ve gider | Sonuç Teslim günlüğünde.
+@git Git ile yayın |
+E Depo bağlanır | Webhook adresi ve sırrı bir kez gösterilir.
+E Kod GitHub’a gönderilir | Ya da panelde “Şimdi dağıt”.
+F İmza doğru mu, dal izlenen dal mı? | Değilse yok sayılır.
+V Dağıtım sıraya girer | git_deployments, jobs.
+S Kod çekilir ve derlenir | Sitenin kullanıcısıyla.
+F Site çalışıyor mu? | PHP’de çalışmazsa eski sürüm kalır.
+R Yeni sürüm yayında | Çıktı Dağıtım logunda.
+@docker Docker uygulaması kurma |
+E Hazır uygulama, imaj ya da Compose seçilir |
+F Plan izin veriyor mu? | Uygulama sayısı, RAM, açık port.
+V Ayarlar kaydedilir | docker_apps. Klasör yoksa açılır.
+S Konteyner kısıtlı çalışır | Sunucuya ve diğer müşterilere ulaşamaz.
+F Alan adı bağlandı mı? | Bağlanmadıysa dışarıdan açılmaz.
+S nginx adresi uygulamaya verir, SSL alınır |
+R Uygulama adreste açılır | Uygulama silinse de dosyaları kalır.
+@yedek Yedek alma |
+E Gece 03:40 (UTC) ya da “Yedekle” |
+V İş sıraya girer | jobs, backup_runs.
+S Dosya, veritabanı, posta ve ayarlar toplanır | Tam ya da artımlı.
+F Şifreleme açık mı? | Açıksa paketler şifrelenir.
+S Yerel diske, seçiliyse R2’ye yazılır |
+S Eskiler silinir | Saklama kuralına göre.
+S Doğrulama | Yedek açılıyor mu diye ayrıca denenir.
+R Yedekler sayfasında görünür | Başarısızsa uyarı çıkar.
+@geri Yedekten geri yükleme |
+E Yedek seçilir | Bütün site, tek dosya ya da veritabanı.
+S Ön kontrol | Yer var mı, yedekte ne var, şu an ne var.
+F Alan adı doğru yazıldı mı? | Yazılmadıysa başlamaz.
+S Şimdiki halin kopyası alınır | Geri dönüş kopyası.
+S Yedek açılır ve yerleştirilir |
+F Site çalışıyor mu? | Çalışmıyorsa eski hale döner.
+R Geri yükleme geçmişine yazılır |
+@saldiri Saldırgan yakalama |
+S Her dakika site günlükleri okunur | Yalnız yeni satırlar.
+F Davranış saldırıya benziyor mu? | Benzemiyorsa geçilir.
+F Güvenli mi? | Siz, sunucunun kendisi, Cloudflare ve gerçek Google botu engellenmez.
+V Yakalananlara yazılır | firewall_findings.
+F Mod “Engelle” mi? | “İzle” ise yalnız listelenir.
+V Engel listesine girer | ip_blocks, süreli.
+S Kapıda ve nginx’te engellenir | Cloudflare arkasındaki gerçek IP de.
+R Güvenlik Duvarı’nda görünür | Yanlışsa “Engeli kaldır” ya da “Güvenli say”.
+@uyari Uyarı nasıl oluşur |
+S Ölçüm alınır | Dakikada bir: RAM, işlemci, disk, servisler, siteler.
+F Eşik iki kez üst üste aşıldı mı? | Aşılmadıysa uyarı açılmaz.
+V Uyarı açılır | alerts.
+R Ekranda çıkar | Zil, Anasayfa, Monitoring; müşteride Uyarılar.
+F Bu tür için bildirim açık mı? | Açıksa e-posta ve Telegram gider.
+F Düzeldi mi? | Düzeldiyse kendisi kapanır.
+</script>
+<script type="text/plain" id="d-time">
+30 saniye|cloudpanel-mailer|Bekleyen e-postaları ve Telegram mesajlarını gönderir|email-notifications
+30 saniye|cloudpanel-mail-limit|Sınırı aşan site postalarını karantinaya alır|sub-mail
+1 dakika|cloudpanel-metrics-collect|RAM, işlemci, disk, servis ve site ölçümü|health
+1 dakika|cloudpanel-guard|Site günlüklerinde saldırgan arar|firewall
+1 dakika|cloudpanel-outbound|Sitelerin nereye bağlandığını sayar|firewall
+1 dakika|cloudpanel-login-watch|Sunucuya SSH girişlerini kaydeder|audit
+1 dakika|cloudpanel-sftp-sync|SFTP hesaplarını eşitler, süresi dolanı kapatır|dt-sftp
+1 dakika|cloudpanel-php-hardening-reconcile|PHP sınırlarını her sitede yerinde tutar|dt-php
+1 dakika|cloudpanel-apps|Docker uygulamalarında askı, disk ve adres kontrolü|sub-docker
+2 dakika|cloudpanel-node-sync|Node.js, Python, .NET uygulamalarını eşitler|dt-node
+2 dakika|cloudpanel-tasks-sync|Sürekli çalışan işleri eşitler|dt-commands
+2 dakika|cloudpanel-backup-verify-queue|Sıradaki yedek ve doğrulama işlerini yürütür|backups
+2 dakika|cloudpanel-mail-status|Posta servislerinin durumunu yazar|mail
+5 dakika|cloudpanel-blocks|Engel listesini güvenlik duvarına yükler|firewall
+5 dakika|cloudpanel-logstats|Ziyaretçi ve trafik sayımı|dt-stats
+5 dakika|cloudpanel-mailstats|Posta trafiği sayımı|sub-stats
+5 dakika|cloudpanel-metrics-history|30 günlük grafik verisi|metrics
+5 dakika|cloudpanel-mail-reconcile|Posta ayarlarındaki sapmayı düzeltir|mail
+5 dakika|cloudpanel-waf-memory|nginx bellek kaçağı kontrolü|health
+10 dakika|cloudpanel-web-rules|Web kurallarını nginx’te yerinde tutar|dt-webrules
+10 dakika|cloudpanel-waf-soak|WAF olaylarını tarar|jobs
+15 dakika|cloudpanel-security-scan|Şüpheli ve değişen PHP dosyası arar|alerts
+15 dakika|cloudpanel-host-hardening|Sunucu güvenlik ayarlarını korur|security-overview
+15 dakika|cloudpanel-site-dns-reconcile|Cloudflare tünel kayıtlarını eşitler|dt-dns
+Saatlik|cloudpanel-php-versions|Kullanılmayan eski PHP sürümlerini uyutur|dt-php
+Saatlik|cloudpanel-mail-names|mail, imap, smtp adlarının sertifikaları|dt-mail
+Saatlik|cloudpanel-artifact-gc|Kullanılmayan eski sürüm paketlerini siler|dt-deploy
+2 saat|cloudpanel-disk-usage|Disk dağılımını ölçer|files
+Gece|cloudpanel-backup|Yedek (03:40 UTC)|backups
+Gece|cloudpanel-backup-verify|Yedekleri dener (04:30 UTC)|backups
+Gece|cloudpanel-backup-modes|CloudPanel’in kendi yedeklerinin izinlerini korur (04:45 UTC)|backups
+Gece|cloudpanel-shot|Site önizleme görüntüleri (04:40)|domdetail
+Gece|cloudpanel-webmail-acme|Webmail sertifikaları (03:20)|dt-mail
+Gece|cloudpanel-domain-ssl-renew|DNS ile alınan site sertifikaları (03:50)|dt-ssl
+Gece|cloudpanel-mail-acme|Posta sunucusu sertifikası (03:50)|mail
+Gece|cloudpanel-mail-dkim-expire|Süresi dolan DKIM anahtarları (03:30)|dt-mail
+Günlük|cloudpanel-mail-rbl|Sunucu IP’si kara listede mi|mail
+Haftalık|cloudpanel-cloudflare-ips|Cloudflare IP listesini tazeler|firewall
+</script>
+<script>
+(function(){
+'use strict';
+var $=function(i){return document.getElementById(i)};
+function el(tag,cls,text){var e=document.createElement(tag);if(cls)e.className=cls;if(text!=null)e.textContent=text;return e}
+function btn(text,fn,cls){var b=el('button',cls,text);b.type='button';b.onclick=fn;return b}
+var KIND={k:'Panel',g:'Menü grubu',s:'Sayfa',t:'Sekme',b:'Bölüm',p:'Pencere',d:'Düğme',a:'Ayar',h:'Yardım'};
+var ROLE={S:'Yönetici',B:'Bayi',M:'Müşteri'};
+var LAYER={E:'Ekran',A:'nginx',F:'Kontrol',V:'Veri',S:'Sunucu',R:'Sonuç'};
+var all=[],ids={},root=null,stack=[];
+$('d-tree').textContent.split('\n').forEach(function(line){
+ if(!line.trim())return;
+ var depth=line.match(/^ */)[0].length,p=line.trim().split(' | '),n={type:p[0][0],name:p[0].slice(2),desc:p[1]||'',go:[],kids:[],roles:'',depth:depth,open:depth<2};
+ var meta=p.slice(2).join(' '),w=meta.indexOf('!');if(w>=0){n.warn=meta.slice(w+1);meta=meta.slice(0,w)}
+ meta.split(/\s+/).forEach(function(x){var v=x.slice(1);if(x[0]==='#')n.id=v;else if(x[0]==='@')n.roles=v;else if(x[0]==='>')n.go=v.split(',');else if(x[0]==='~')n.flow=v});
+ n.up=depth?stack[depth-1]:null;stack[depth]=n;
+ if(n.up){n.up.kids.push(n);var a=n.up.roles||'SBM',b=n.roles||'SBM';n.roles=a.split('').filter(function(r){return b.indexOf(r)>=0}).join('')}else{root=n;n.roles='SBM'}
+ if(n.id)ids[n.id]=n;all.push(n);
+});
+var data={};$('d-data').textContent.split('\n').forEach(function(l){var p=l.trim().split(' :: ');if(p.length>1)data[p[0]]=p.slice(1)});
+var flows=[];$('d-flow').textContent.split('\n').forEach(function(l){l=l.trim();if(!l)return;
+ if(l[0]==='@'){var i=l.indexOf(' '),p=l.slice(i+1).split(' |');flows.push({id:l.slice(1,i),name:p[0].trim(),desc:(p[1]||'').trim(),steps:[]})}
+ else{var q=l.slice(2).split(' |');flows[flows.length-1].steps.push({l:l[0],name:q[0].trim(),desc:(q[1]||'').trim()})}});
+function path(n){var o=[];for(var x=n.up;x&&x.up;x=x.up)o.unshift(x.name);return o.join(' › ')}
+var role='',query='',sel=root,hits=new Set(),keep=null;
+function visible(n){return(!role||n.roles.indexOf(role)>=0)&&(!keep||keep.has(n))}
+function draw(){
+ function item(n){var li=el('li');var kids=n.kids.filter(visible);
+  var b=btn('',function(){if(sel===n||!n.open)n.open=!n.open;pick(n)},'nd '+n.type+' T-'+n.type+(n===sel?' on':'')+(hits.has(n)?' hit':'')+(n.warn?' bad':''));
+  b.append(el('span','',n.name));if(kids.length){b.append(el('span','n',(n.open?'− ':'+ ')+kids.length));b.setAttribute('aria-expanded',String(n.open))}
+  li.append(b);n.el=b;if(n.open&&kids.length){var ul=el('ul');kids.forEach(function(k){ul.append(item(k))});li.append(ul)}return li}
+ all.forEach(function(n){n.el=null});
+ $('tree').replaceChildren(item(root));
+ var seen=all.filter(visible);$('cnt').textContent=query?hits.size+' sonuç':seen.length+' öğe';
+}
+function show(n,scroll){for(var x=n.up;x;x=x.up)x.open=true;if(!visible(n)){role='';$('role').value='';clear()}pick(n);tab('map');
+ if(scroll!==false&&n.el){var c=$('canvas'),r=n.el.getBoundingClientRect(),q=c.getBoundingClientRect();c.scrollTo(c.scrollLeft+r.left-q.left-60,c.scrollTop+r.top-q.top-q.height/3)}}
+function clear(){query='';$('q').value='';hits.clear();keep=null}
+function pick(n){sel=n;draw();side()}
+function goList(h,list){var box=el('div','links');list.forEach(function(x){box.append(btn(x.name,function(){show(x)}))});return[el('h3','',h),box]}
+function side(){var n=sel,s=$('side'),o=[];
+ if(path(n))o.push(el('div','path',path(n)));o.push(el('h2','',n.name));var k=el('span','kind T-'+n.type,KIND[n.type]);o.push(k);
+ if(n.desc)o.push(el('p','',n.desc));
+ if(n.warn)o.push(el('div','warn','Kopuk: '+n.warn));
+ o.push(el('h3','','Kim görür'));o.push(el('p','',n.roles.split('').map(function(r){return ROLE[r]}).join(', ')));
+ if(n.go.length)o=o.concat(goList('Buradan gidilir',n.go.map(function(i){return ids[i]})));
+ if(n.id){var from=all.filter(function(x){return x.go.indexOf(n.id)>=0});if(from.length)o=o.concat(goList('Buraya gelinir',from))}
+ var d=null,x=n;while(x&&!d){d=x.id&&data[x.id];if(!d)x=x.up}
+ if(d){o.push(el('h3','',x===n?'Veri nasıl gelir':'Veri nasıl gelir ('+x.name+')'));var ol=el('ol','pipe');
+  [['E','Ekranın isteği'],['F','Kontrol'],['V','Nerede durur'],['S','Kim uygular'],['R','Sonuç']].forEach(function(y,i){if(!d[i]||d[i]==='—')return;var li=el('li','L-'+y[0]);li.append(el('b','',y[1]),document.createTextNode(d[i]));ol.append(li)});o.push(ol)}
+ var f=null;for(x=n;x&&!f;x=x.up)f=x.flow;
+ if(f){var fl=flows.filter(function(y){return y.id===f})[0];o.push(el('h3','','Adım adım'));var w=el('div','links');w.append(btn(fl.name,function(){flow(f);tab('flow')}));o.push(w)}
+ s.replaceChildren.apply(s,o);s.scrollTop=0}
+function flow(id){var f=flows.filter(function(x){return x.id===id})[0];
+ Array.prototype.forEach.call($('pick').children,function(b){b.setAttribute('aria-current',String(b.dataset.id===id))});$('pickm').value=id;
+ var ol=el('ol','steps');f.steps.forEach(function(s){var li=el('li','L-'+s.l),b=el('div','st');b.append(el('small','',LAYER[s.l]),document.createTextNode(s.name));li.append(b);
+  if(s.desc){if(s.l==='F')li.append(el('span','arr'),el('div','no',s.desc));else li.append(el('div','note',s.desc))}ol.append(li)});
+ var o=[el('h2','',f.name)];if(f.desc)o.push(el('p','lead',f.desc));o.push(ol);$('flow').replaceChildren.apply($('flow'),o)}
+var TABS=[['map','Ekran haritası'],['big','Büyük resim'],['flow','İşlem akışları'],['link','Kim nereye gider'],['time','Kendiliğinden çalışanlar']];
+function tab(id){TABS.forEach(function(x){$('v-'+x[0]).hidden=x[0]!==id});Array.prototype.forEach.call($('tabs').children,function(b){b.setAttribute('aria-selected',String(b.dataset.id===id))})}
+TABS.forEach(function(x){var b=btn(x[1],function(){tab(x[0])});b.dataset.id=x[0];b.setAttribute('role','tab');$('tabs').append(b)});
+flows.forEach(function(f){var b=btn(f.name,function(){flow(f.id)});b.dataset.id=f.id;$('pick').append(b);var o=el('option','',f.name);o.value=f.id;$('pickm').append(o)});
+$('pickm').onchange=function(){flow(this.value)};
+['g','s','t','b','p','d','a'].forEach(function(k){var s=el('span','T-'+k);s.append(el('i'),document.createTextNode(KIND[k]));$('lg').append(s)});
+function low(s){return s.toLocaleLowerCase('tr')}
+function only(test){hits=new Set(all.filter(test));keep=new Set();hits.forEach(function(n){for(var x=n;x;x=x.up){keep.add(x);if(x!==n)x.open=true}(function add(y){y.kids.forEach(function(z){keep.add(z);add(z)})})(n)})}
+$('q').oninput=function(){query=this.value.trim();if(!query){clear();draw();return}var q=low(query);only(function(n){return low(n.name+' '+n.desc).indexOf(q)>=0});draw()};
+$('role').onchange=function(){role=this.value;if(!visible(sel))sel=root;draw();side()};
+$('open').onclick=function(){all.forEach(function(n){n.open=true});draw()};
+$('close').onclick=function(){clear();all.forEach(function(n){n.open=n.depth<2});sel=root;draw();side();$('canvas').scrollTo(0,0)};
+$('bad').hidden=!all.some(function(n){return n.warn});
+$('bad').onclick=function(){clear();query='!';only(function(n){return n.warn});$('canvas').scrollTo(0,0);draw()};
+all.forEach(function(n){if(!n.go.length)return;var tr=el('tr'),a=el('td'),b=el('td'),c=el('td');var page=n;while(page.up&&page.type!=='s'&&page.type!=='g')page=page.up;
+ a.append(btn(page.name,function(){show(page)},'lk'));b.append(page===n?document.createTextNode('sayfanın kendisi'):btn(n.name,function(){show(n)},'lk'));
+ n.go.forEach(function(i,j){if(j)c.append(', ');c.append(btn(ids[i].name,function(){show(ids[i])},'lk'))});tr.append(a,b,c);$('links').append(tr)});
+$('d-time').textContent.split('\n').forEach(function(l){var p=l.trim().split('|');if(p.length<4)return;var tr=el('tr'),d=el('td');d.append(btn(ids[p[3]].name,function(){show(ids[p[3]])},'lk'));var c=el('td');c.append(el('code','',p[1]));tr.append(el('td','',p[0]),el('td','',p[2]),d,c);$('timers').append(tr)});
+var dark=matchMedia('(prefers-color-scheme: dark)').matches;function theme(){document.documentElement.dataset.theme=dark?'dark':'light'}theme();$('theme').onclick=function(){dark=!dark;theme()};
+flow(flows[0].id);tab('map');draw();side();
+window.PANEL_HARITASI={all:all,ids:ids,flows:flows,data:data};
+})();
+</script>
+</body>
+</html>

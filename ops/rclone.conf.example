@@ -1,0 +1,50 @@
+# CloudPanel offsite backup remote (template). Install as
+# /etc/cloudpanel-control/rclone.conf, owned root:root, mode 0600.
+#
+# The helper only passes `--config /etc/cloudpanel-control/rclone.conf` plus a
+# relative object key. Credentials live here, never in argv, the manifest, the
+# control API or a log line. Keep this file out of git and backups of /etc that
+# are not encrypted.
+#
+# Verify: rclone --config /etc/cloudpanel-control/rclone.conf lsd minio:
+# Rotate: replace access_key_id/secret_access_key, then run
+#         `systemctl start cloudpanel-backup-verify.service` (remote verify).
+
+[minio]
+# S3/MinIO example (local lab endpoint; use https://s3.<region>.amazonaws.com
+# and provider = AWS for real S3, or your provider's endpoint).
+type = s3
+provider = Minio
+access_key_id = REPLACE_WITH_ACCESS_KEY
+secret_access_key = REPLACE_WITH_SECRET_KEY
+endpoint = http://127.0.0.1:9000
+region = us-east-1
+# MinIO and most self-hosted gateways need path-style addressing.
+force_path_style = true
+
+# SFTP example (any remote works through the same backup_targets/rclone.py):
+#
+# [offsite-sftp]
+# type = sftp
+# host = backup.example.net
+# user = cloudpanel
+# port = 22
+# key_file = /etc/cloudpanel-control/id_ed25519
+# known_hosts_file = /etc/cloudpanel-control/known_hosts
+
+# FTP/FTPS example:
+#
+# [offsite-ftp]
+# type = ftp
+# host = backup.example.net
+# user = cloudpanel
+# pass = REPLACE_WITH_PASSWORD
+# tls = true
+
+# Google Drive example (token is created by `rclone config`, keep it 0600):
+#
+# [gdrive]
+# type = drive
+# scope = drive
+# token = {"access_token":"...","refresh_token":"..."}
+# root_folder_id = REPLACE_WITH_FOLDER_ID

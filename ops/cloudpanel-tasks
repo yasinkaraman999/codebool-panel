@@ -1,0 +1,680 @@
+#!/usr/bin/env python3
+"""Commands and always-running jobs of PHP sites (root helper).
+
+* one-off commands (composer, artisan, a PHP file): one at a time per site,
+  output kept in /var/lib/katman-tasks/<site>/ for the panel;
+* workers (``site_workers``): ``php artisan queue:work`` and the like as
+  systemd services that are started again when they end.
+
+* ``install``: WordPress or Laravel into the empty folder of a new site
+  (docs/php-apps.md); its output is kept like that of a command.
+
+All run as the site's own Linux user inside a systemd sandbox, in the site's
+slice (its memory and CPU share). The web pool forbids starting processes and
+fences PHP with open_basedir; Composer, the scheduler and Horizon need child
+processes, so here the fence is the mount namespace instead: of /home only the
+site's own home exists, /run holds only the database sockets and the resolver,
+the system is read-only. Network rules follow the user id (cloudpanel-egress).
+
+The top of a site folder belongs to root. While Composer runs it is opened the
+way cloudpanel-sftp does it (sticky, 1775) and closed right after.
+
+Usage (root):
+  cloudpanel-tasks sync                 make workers match the database (timer)
+  cloudpanel-tasks apply                the same, on behalf of the API
+  cloudpanel-tasks status|start|stop|restart|install     {"site": ...} on stdin
+  cloudpanel-tasks exec <site>          internal: supervises one command
+"""
+from __future__ import annotations
+
+import fcntl
+import grp
+import importlib.machinery
+import importlib.util
+import json
+import os
+import pwd
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import time
+from pathlib import Path
+from uuid import UUID
+
+HERE = Path(__file__).resolve().parent
+for _candidate in (Path('/usr/local/lib/cloudpanel'), HERE.parent / 'services' / 'control-api'):
+    if (_candidate / 'site_commands.py').is_file():
+        sys.path.insert(0, str(_candidate))
+        break
+import site_commands  # noqa: E402
+import site_pages  # noqa: E402
+
+SELF = '/usr/local/sbin/cloudpanel-tasks'
+STATE = Path('/var/lib/katman-tasks')
+OPEN = Path('/run/katman-tasks-open')
+MALWARE = '/usr/local/sbin/cloudpanel-malware-scan'
+UNITS = Path('/etc/systemd/system')
+HOME = Path('/home')
+LOCK = '/run/lock/katman-tasks.lock'
+SYSTEMCTL = '/usr/bin/systemctl'
+WORDPRESS = '/usr/local/sbin/cloudpanel-wp'
+LARAVEL = '/usr/local/lib/cloudpanel/laravel_install.py'
+# What the panel itself puts into a site folder.
+OWN_ENTRIES = {'.well-known', '.cpfm-trash'}
+MARK_RE = re.compile(r'(?m)^@@(version|error) (.*)$\n?')
+ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C.UTF-8', 'LC_ALL': 'C.UTF-8'}
+COMMAND_SECONDS = 1800
+LOG_BYTES = 200000
+VERSION_RE = re.compile(r'\A[78]\.[0-9]\Z')
+UNIT_RE = re.compile(r'\Akatman-worker-([0-9a-f-]{36})@\.service\Z')
+SKIP = {'node_modules', 'vendor', 'storage', 'bootstrap', 'public', 'wp-admin', 'wp-content', 'wp-includes'}
+ANSI_RE = re.compile(r'\x1b\[[0-9;?]*[A-Za-z]|[\x00-\x08\x0b-\x1f\x7f]')
+
+ACTIVE = ("s.kind='php' AND s.state='ready' AND (sub.id IS NULL OR sub.status='active')"
+          " AND NOT EXISTS (SELECT 1 FROM domains d WHERE d.site_id::text=s.id AND d.hostname=s.domain"
+          " AND (d.status='suspended' OR (to_jsonb(d)->>'docker_mode')::boolean))")       # Docker answers instead
+SITE_JSON = ("'site',s.id,'domain',s.domain,'version',coalesce((SELECT p.php_version FROM site_php_settings p"
+             " WHERE p.site_id=s.id),'8.3')")
+
+
+class TaskError(Exception):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def sibling(name):
+    """Another helper as a module: same folder rules, one implementation."""
+    loader = importlib.machinery.SourceFileLoader(name.replace('-', '_'), str(HERE / name))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    sys.dont_write_bytecode = True
+    loader.exec_module(module)
+    return module
+
+
+def run(args, stdin=None, check=True, timeout=60):
+    out = subprocess.run(args, input=stdin, capture_output=True, timeout=timeout, env=ENV, check=False, cwd='/')
+    if check and out.returncode:
+        raise TaskError('command_failed', '%s: %s' % (
+            os.path.basename(args[0]), (out.stderr or out.stdout).decode('utf-8', 'replace').strip()[:300]))
+    return out
+
+
+def psql(query):
+    return run(['/usr/sbin/runuser', '-u', 'postgres', '--', '/usr/bin/psql', '-X', '-A', '-t', '-q',
+                '-v', 'ON_ERROR_STOP=1', '-d', 'cloudpanel_control'], query.encode()).stdout.decode().strip()
+
+
+# -- the site ---------------------------------------------------------------
+
+def load_site(site_id, active=True):
+    site_id = str(UUID(str(site_id)))
+    raw = psql('SELECT json_build_object(%s) FROM sites s LEFT JOIN subscriptions sub ON sub.id=s.subscription_id'
+               " WHERE s.id='%s' AND s.kind='php'%s;" % (SITE_JSON, site_id, ' AND ' + ACTIVE if active else ''))
+    if not raw:
+        raise TaskError('not_available', 'Site hazır değil, askıda ya da PHP sitesi değil')
+    return complete(json.loads(raw))
+
+
+def complete(row):
+    """Paths and account of a database row, checked against the host."""
+    site = str(UUID(row['site']))
+    user = 'ks' + UUID(site).hex[:18]
+    if not VERSION_RE.match(row['version']) or not os.path.exists('/usr/bin/php' + row['version']):
+        raise TaskError('no_php', 'PHP %s sunucuda kurulu değil' % row['version'])
+    try:
+        entry = pwd.getpwnam(user)
+    except KeyError:
+        raise TaskError('not_available', 'Site kullanıcısı yok') from None
+    rules = sibling('cloudpanel-web-rules')
+    vhost = rules.vhost_path(rules.valid_host(row['domain']))
+    project = rules.project_root(rules.strip_managed(vhost.read_text()))
+    if not project or not (project.startswith('/home/%s/htdocs/' % user)
+                           or project.startswith('/opt/cloudpanel-releases/%s/' % site)):
+        raise TaskError('not_available', 'Proje klasörü bulunamadı')
+    return dict(row, site=site, user=user, uid=entry.pw_uid, gid=entry.pw_gid, project=project)
+
+
+def folders(project):
+    """Folders of the project with an artisan or composer.json, two levels."""
+    found = []
+
+    def look(relative, depth):
+        fd = None
+        try:
+            for part in [project] + [p for p in relative.split('/') if p]:
+                nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                if fd is not None:
+                    os.close(fd)
+                fd = nxt
+            with os.scandir(fd) as items:
+                names = {item.name: item.is_dir(follow_symlinks=False) for item in items}
+        except OSError:
+            return
+        finally:
+            if fd is not None:
+                os.close(fd)
+        kinds = {'artisan': names.get('artisan') is False, 'composer': names.get('composer.json') is False}
+        if any(kinds.values()) or not relative:
+            found.append(dict(kinds, path=relative))
+        if depth:
+            for name, is_dir in sorted(names.items()):
+                if is_dir and name not in SKIP and site_commands.FOLDER_RE.match('/' + name) and len(found) < 50:
+                    look(relative + '/' + name, depth - 1)
+    look('', 2)
+    return found
+
+
+# -- the sandbox ------------------------------------------------------------
+
+def sandbox(site, folder):
+    home = '/home/' + site['user']
+    return [
+        ('Slice', 'cloudpanel-%s.slice' % site['user']), ('User', site['user']), ('Group', site['user']),
+        ('WorkingDirectory', site['project'] + folder),
+        ('NoNewPrivileges', 'yes'), ('CapabilityBoundingSet', ''), ('PrivateTmp', 'yes'), ('PrivateDevices', 'yes'),
+        ('ProtectSystem', 'strict'), ('ProtectHome', 'tmpfs'), ('BindPaths', home),
+        ('TemporaryFileSystem', '/run:ro /opt:ro'),
+        ('BindReadOnlyPaths', '-/run/mysqld -/run/postgresql -/run/systemd/resolve -/opt/cloudpanel-releases/' + site['site']),
+        ('InaccessiblePaths', '-/etc/nginx -/etc/cloudpanel-control -/var/log -/var/lib/katman-tasks -/etc/cron.d'),
+        ('ProtectProc', 'invisible'), ('ProtectKernelTunables', 'yes'), ('ProtectKernelModules', 'yes'),
+        ('ProtectKernelLogs', 'yes'), ('ProtectControlGroups', 'yes'), ('ProtectClock', 'yes'),
+        ('ProtectHostname', 'yes'), ('LockPersonality', 'yes'), ('RestrictRealtime', 'yes'),
+        ('RestrictSUIDSGID', 'yes'), ('RestrictNamespaces', 'yes'),
+        ('RestrictAddressFamilies', 'AF_UNIX AF_INET AF_INET6'),
+        ('SystemCallFilter', '@system-service'), ('SystemCallErrorNumber', 'EPERM'),
+        ('UMask', '0022'), ('OOMScoreAdjust', '500'), ('LimitCORE', '0')]
+
+
+def environment(site):
+    home = '/home/' + site['user']
+    return {'HOME': home, 'COMPOSER_HOME': home + '/.composer', 'COMPOSER_MEMORY_LIMIT': '-1',
+            'PATH': '/usr/local/bin:/usr/bin:/bin', 'LANG': 'C.UTF-8', 'TERM': 'dumb'}
+
+
+def quoted(text):
+    """One word of a unit file: no specifiers, no variables."""
+    return '"' + text.replace('\\', '\\\\').replace('"', '\\"').replace('%', '%%').replace('$', '$$') + '"'
+
+
+# -- site folder: open for Composer, closed again ---------------------------
+
+def close_folders():
+    """Top levels nobody needs open any more (also after a crash)."""
+    for mark in OPEN.glob('ks*'):
+        if not working(mark.name):                          # its supervisor was killed
+            mark.unlink(missing_ok=True)
+            run([SYSTEMCTL, 'reset-failed', 'katman-cmd-%s.service' % mark.name], check=False)
+    sftp = sibling('cloudpanel-sftp')
+    try:
+        names = grp.getgrnam(sftp.GROUP).gr_mem
+    except KeyError:
+        names = []
+    in_use = set()
+    for name in names:
+        try:
+            in_use.add(pwd.getpwnam(name).pw_uid)
+        except KeyError:
+            continue
+    for docroot in HOME.glob('ks*/htdocs/*'):
+        user = docroot.parts[-3]
+        try:
+            entry = pwd.getpwnam(user)
+            if (os.lstat(docroot).st_mode & stat.S_ISVTX and entry.pw_uid not in in_use
+                    and not (OPEN / user).exists() and not (sftp.NODE_APPS / (user + '.json')).exists()):
+                sftp.set_docroot(user, docroot.name, entry.pw_uid, entry.pw_gid, False)
+        except (OSError, KeyError):
+            continue
+
+
+# -- one-off commands -------------------------------------------------------
+
+def state_dir(site_id):
+    path = STATE / str(UUID(site_id))
+    STATE.mkdir(mode=0o700, exist_ok=True)
+    path.mkdir(mode=0o700, exist_ok=True)
+    return path
+
+
+def write(path, data, mode=0o644):
+    temp = path.with_name('.' + path.name + '.new')
+    temp.unlink(missing_ok=True)
+    with os.fdopen(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode), 'wb') as out:
+        out.write(data)
+    os.replace(temp, path)
+
+
+def read_run(site_id):
+    try:
+        out = json.loads((STATE / site_id / 'run.json').read_bytes())
+    except (OSError, ValueError):
+        return None
+    user = 'ks' + UUID(site_id).hex[:18]
+    if out.get('status') == 'running' and not working(user):
+        out['status'] = 'failed'                            # the server restarted in between
+        out['reason'] = 'interrupted'
+    try:
+        out['output'] = (STATE / site_id / 'run.log').read_bytes().decode('utf-8', 'replace')
+    except OSError:
+        out['output'] = ''
+    return out
+
+
+def unit_active(unit):
+    state = run([SYSTEMCTL, 'show', '-p', 'ActiveState', '--value', unit], check=False).stdout.decode().strip()
+    return state in ('active', 'activating', 'deactivating')
+
+
+def working(user):
+    """The supervisor of a command, or a command that is still being ended after it."""
+    return unit_active('katman-run-%s.service' % user) or unit_active('katman-cmd-%s.service' % user)
+
+
+def start(payload):
+    site = load_site(payload.get('site'))
+    tool, folder = payload.get('tool'), str(payload.get('folder') or '')
+    args = site_commands.parse(tool, payload.get('args'))
+    check_folder(site, tool, folder)
+    if tool == 'composer' and not site['project'].startswith('/home/'):
+        raise TaskError('release', 'Bu site Dağıtım ile yayınlanıyor, dosyaları değiştirilemez; Composer’ı Git sekmesindeki derleme komutuna yazın')
+    if working(site['user']):
+        raise TaskError('busy', 'Bu sitede bir komut zaten çalışıyor')
+    path = state_dir(site['site'])
+    write(path / 'run.log', b'')
+    (path / 'stopped').unlink(missing_ok=True)
+    write(path / 'run.json', json.dumps({
+        'status': 'running', 'tool': tool, 'args': args, 'folder': folder, 'started_at': int(time.time())}).encode())
+    run([SYSTEMCTL, 'reset-failed', 'katman-run-%s.service' % site['user']], check=False)
+    run(['/usr/bin/systemd-run', '--quiet', '--collect', '--unit=katman-run-' + site['user'],
+         '--property=CPUWeight=50', SELF, 'exec', site['site']])
+    return {'status': 'ok'}
+
+
+def check_folder(site, tool, folder):
+    if not site_commands.FOLDER_RE.match(folder):
+        raise TaskError('invalid', 'Klasör geçersiz')
+    found = next((f for f in folders(site['project']) if f['path'] == folder), None)
+    if tool == 'artisan' and not (found and found['artisan']):
+        raise TaskError('no_project', 'Bu klasörde artisan dosyası yok')
+    if tool == 'composer' and not (found and found['composer']):
+        raise TaskError('no_project', 'Bu klasörde composer.json yok')
+    if tool == 'php' and not found:
+        raise TaskError('no_project', 'Klasör bulunamadı')
+
+
+def supervise(site_id):
+    """Runs the stored command and keeps the end of its output."""
+    site = load_site(site_id)
+    path = state_dir(site['site'])
+    info = json.loads((path / 'run.json').read_bytes())
+    if info['tool'] in INSTALLS:
+        return supervise_install(site, path, info)
+    unit = 'katman-cmd-' + site['user']
+    command = ['/usr/bin/systemd-run', '--quiet', '--wait', '--pipe', '--unit=' + unit, '--expand-environment=no',
+               '-p', 'RuntimeMaxSec=%d' % COMMAND_SECONDS, '-p', 'MemoryMax=768M', '-p', 'TasksMax=60',
+               '-p', 'TimeoutStopSec=10'] + bound(site)
+    for key, value in sandbox(site, info['folder']):
+        command += ['-p', '%s=%s' % (key, value)]
+    for key, value in environment(site).items():
+        command.append('--setenv=%s=%s' % (key, value))
+    command += ['--'] + site_commands.argv(info['tool'], info['args'], site['version'])
+    opened = info['tool'] == 'composer'
+    log = b''
+    result, code = 'failed', None
+    try:
+        if opened:
+            OPEN.mkdir(mode=0o755, exist_ok=True)
+            (OPEN / site['user']).touch()
+            sibling('cloudpanel-sftp').set_docroot(site['user'], site['domain'], site['uid'], site['gid'], True)
+        run([SYSTEMCTL, 'reset-failed', unit + '.service'], check=False)
+        for log, code in follow(command, path):
+            pass
+        result = run([SYSTEMCTL, 'show', '-p', 'Result', '--value', unit + '.service'],
+                     check=False).stdout.decode().strip() or 'success'
+        run([SYSTEMCTL, 'reset-failed', unit + '.service'], check=False)
+    finally:
+        if (path / 'stopped').exists():
+            result, code = 'signal', None
+        if opened:
+            (OPEN / site['user']).unlink(missing_ok=True)
+            close_folders()
+        write(path / 'run.log', clean(log))
+        info.update(status='ok' if code == 0 else 'failed', exit=code, finished_at=int(time.time()),
+                    reason=result if result in ('timeout', 'oom-kill', 'signal') else None)
+        write(path / 'run.json', json.dumps(info).encode())
+    return {'status': 'ok'}
+
+
+def bound(site):
+    """The command ends with its supervisor: nobody would close the folder or note the result."""
+    unit = 'katman-run-%s.service' % site['user']
+    return ['-p', 'BindsTo=' + unit, '-p', 'After=' + unit]
+
+
+def follow(command, path, stdin=None):
+    """Runs a command; yields (output so far, exit code or None) and keeps the output readable."""
+    process = subprocess.Popen(command, stdin=subprocess.DEVNULL if stdin is None else subprocess.PIPE,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=ENV, cwd='/')
+    if stdin is not None:
+        process.stdin.write(stdin)
+        process.stdin.close()
+    log, written = b'', 0.0
+    while True:
+        chunk = os.read(process.stdout.fileno(), 65536)
+        if not chunk:
+            break
+        log = (log + chunk)[-LOG_BYTES:]
+        if time.monotonic() - written > 1:
+            write(path / 'run.log', clean(log))
+            written = time.monotonic()
+        yield log, None
+    yield log, process.wait()
+
+
+def clean(raw):
+    text = raw.decode('utf-8', 'replace').replace('\r\n', '\n').replace('\r', '\n')
+    return ANSI_RE.sub('', text).encode()
+
+
+def stop(payload):
+    site = load_site(payload.get('site'), active=False)
+    # A program that ends on SIGTERM counts as a success for systemd.
+    (state_dir(site['site']) / 'stopped').touch()
+    run([SYSTEMCTL, 'stop', 'katman-cmd-%s.service' % site['user']], check=False)
+    return {'status': 'ok'}
+
+
+# -- WordPress or Laravel into an empty site --------------------------------
+
+def is_starter(folder):
+    """Is index.php still the page the panel put there?"""
+    try:
+        fd = os.open('index.php', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+    except OSError:
+        return False
+    with os.fdopen(fd, 'rb') as page:
+        return stat.S_ISREG(os.fstat(fd).st_mode) and site_pages.is_starter(page.read(site_pages.STARTER_BYTES))
+
+
+def occupied(site):
+    """Names somebody put into the site folder."""
+    if site['project'] != '/home/%s/htdocs/%s' % (site['user'], site['domain']):
+        return ['release']
+    fd = os.open(site['project'], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        names = set(os.listdir(fd)) - OWN_ENTRIES
+        if 'index.php' in names and is_starter(fd):
+            names.discard('index.php')
+    finally:
+        os.close(fd)
+    return sorted(names)
+
+
+def install(payload):
+    site = load_site(payload.get('site'))
+    tool, data = payload.get('app'), payload.get('data')
+    if tool not in INSTALLS or not isinstance(data, dict):
+        raise TaskError('invalid', 'Kurulum isteği geçersiz')
+    if occupied(site):
+        raise TaskError('not_empty', 'Site klasöründe dosya var; kurulum yalnız boş klasöre yapılır')
+    if working(site['user']):
+        raise TaskError('busy', 'Bu sitede bir komut zaten çalışıyor')
+    path = state_dir(site['site'])
+    write(path / 'run.log', b'')
+    (path / 'stopped').unlink(missing_ok=True)
+    write(path / 'install.json', json.dumps(data).encode(), 0o600)
+    write(path / 'run.json', json.dumps({
+        'status': 'running', 'tool': tool, 'args': [], 'folder': '', 'started_at': int(time.time())}).encode())
+    run([SYSTEMCTL, 'reset-failed', 'katman-run-%s.service' % site['user']], check=False)
+    run(['/usr/bin/systemd-run', '--quiet', '--collect', '--unit=katman-run-' + site['user'],
+         '--property=CPUWeight=50', SELF, 'exec', site['site']])
+    return {'status': 'ok'}
+
+
+def supervise_install(site, path, info):
+    result = {'message': 'Kurulum yarım kaldı'}
+    try:
+        try:
+            data = json.loads((path / 'install.json').read_bytes())
+        finally:                                            # it holds passwords
+            (path / 'install.json').unlink(missing_ok=True)
+        result = INSTALLS[info['tool']](site, path, data)
+        if not result.get('message'):                       # else the security scan reports every file as new
+            run(['/usr/bin/systemd-run', '--quiet', '--collect', '--unit=katman-baseline-' + site['user'], '--property=Nice=10',
+                 MALWARE, 'baseline', '--site', site['domain']], check=False)
+    except TaskError as error:
+        result = {'message': error.message}
+    finally:
+        info.update(status='failed' if result.get('message') else 'ok', exit=None, reason=None,
+                    finished_at=int(time.time()), **result)
+        write(path / 'run.json', json.dumps(info).encode())
+    return {'status': 'ok'}
+
+
+def install_wordpress(site, path, data):
+    write(path / 'run.log', 'WordPress indiriliyor ve kuruluyor…\n'.encode())
+    out = subprocess.run([WORDPRESS, 'install'], input=json.dumps(dict(data, site_id=site['site'], domain=site['domain'])).encode(),
+                         capture_output=True, timeout=COMMAND_SECONDS, env=ENV, check=False, cwd='/')
+    try:
+        answer = json.loads(out.stdout)
+    except ValueError:
+        answer = {}
+    if out.returncode == 0 and answer.get('installed'):
+        write(path / 'run.log', ('WordPress %s kuruldu.\n' % answer.get('version', '')).encode())
+        return {'version': answer.get('version') or '', 'locale': answer.get('locale') or ''}
+    write(path / 'run.log', clean(str(answer.get('message') or 'WordPress kurulamadı').encode()))
+    return {'message': 'Site klasöründe dosya var; kurulum yalnız boş klasöre yapılır' if answer.get('code') == 'conflict'
+            else 'WordPress kurulamadı'}
+
+
+def install_laravel(site, path, data):
+    """Everything runs as the site user (laravel_install.py); here the folder is opened and closed."""
+    unit = 'katman-cmd-' + site['user']
+    command = ['/usr/bin/systemd-run', '--quiet', '--wait', '--pipe', '--unit=' + unit, '--expand-environment=no',
+               '-p', 'RuntimeMaxSec=%d' % COMMAND_SECONDS, '-p', 'MemoryMax=1G', '-p', 'TasksMax=60', '-p', 'TimeoutStopSec=10'] + bound(site)
+    # Not in the site's slice: a small plan's memory is not enough for Composer.
+    for key, value in sandbox(site, '')[1:]:
+        command += ['-p', '%s=%s' % (key, value)]
+    for key, value in environment(site).items():
+        command.append('--setenv=%s=%s' % (key, value))
+    command += ['--', '/usr/bin/python3', '-I', LARAVEL]
+    order = dict(data, php=site['version'], project=site['project'], home='/home/' + site['user'])
+    log, code = b'', None
+    try:
+        OPEN.mkdir(mode=0o755, exist_ok=True)
+        (OPEN / site['user']).touch()
+        sibling('cloudpanel-sftp').set_docroot(site['user'], site['domain'], site['uid'], site['gid'], True)
+        run([SYSTEMCTL, 'reset-failed', unit + '.service'], check=False)
+        for log, code in follow(command, path, json.dumps(order).encode()):
+            pass
+        run([SYSTEMCTL, 'reset-failed', unit + '.service'], check=False)
+        if code == 0:                                       # the panel's page would be left beside the project
+            fd = os.open(site['project'], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                if is_starter(fd):
+                    os.unlink('index.php', dir_fd=fd)
+            finally:
+                os.close(fd)
+    finally:
+        (OPEN / site['user']).unlink(missing_ok=True)
+        close_folders()
+        text = clean(log).decode('utf-8', 'replace')
+        marks = dict(MARK_RE.findall(text))
+        write(path / 'run.log', MARK_RE.sub('', text).encode())
+    if code == 0:
+        return {'version': marks.get('version', '')[:20]}
+    return {'message': marks.get('error', '')[:300] or 'Laravel kurulamadı'}
+
+
+INSTALLS = {'wordpress': install_wordpress, 'laravel': install_laravel}
+
+
+# -- workers ----------------------------------------------------------------
+
+def worker_unit(site, item):
+    args = site_commands.argv(item['tool'], site_commands.parse(item['tool'], item['args']), site['version'])
+    lines = ['# Managed by cloudpanel-tasks; do not edit.', '[Unit]',
+             'Description=Site worker %s of %s' % (item['id'], site['domain']),
+             'After=network.target mariadb.service postgresql.service', 'StartLimitIntervalSec=0', '', '[Service]',
+             'Type=exec', 'ExecStart=' + ' '.join(quoted(arg) for arg in args), 'Restart=always', 'RestartSec=5',
+             'TimeoutStopSec=60', 'MemoryMax=384M', 'TasksMax=40', 'SyslogIdentifier=katman-worker',
+             'LogRateLimitIntervalSec=30', 'LogRateLimitBurst=200']
+    lines += ['%s=%s' % pair for pair in sandbox(site, item['folder'])]
+    lines += ['Environment=%s=%s' % pair for pair in environment(site).items()]
+    return '\n'.join(lines) + '\n'
+
+
+def sync():
+    rows = json.loads(psql(
+        "SELECT coalesce(json_agg(json_build_object(%s,'id',w.id,'tool',w.tool,'args',w.args,'folder',w.folder,"
+        "'processes',w.processes) ORDER BY w.id),'[]') FROM site_workers w JOIN sites s ON s.id=w.site_id"
+        ' LEFT JOIN subscriptions sub ON sub.id=s.subscription_id WHERE w.enabled AND %s;' % (SITE_JSON, ACTIVE)) or '[]')
+    ready = set(json.loads(psql("SELECT coalesce(json_agg(w.id),'[]') FROM site_workers w JOIN sites s ON s.id=w.site_id"
+                                " WHERE s.state='ready';") or '[]'))
+    wanted, failed = {}, []
+    for row in rows:
+        try:
+            site = complete(row)
+            check_folder(site, row['tool'], row['folder'])
+            wanted[str(UUID(row['id']))] = (worker_unit(site, row), min(max(int(row['processes']), 1), 4))
+        except (TaskError, site_commands.CommandError, OSError) as error:
+            failed.append({'id': row['id'], 'message': getattr(error, 'message', None) or str(error)[:200]})
+    changed, present = set(), set()
+    for path in UNITS.glob('katman-worker-*@.service'):
+        found = UNIT_RE.match(path.name)
+        if not found:
+            continue
+        if found[1] in wanted:
+            present.add(found[1])
+            continue
+        if found[1] not in ready:                           # the site is being removed: do not wait
+            run([SYSTEMCTL, 'kill', '--signal=SIGKILL', 'katman-worker-%s@*.service' % found[1]], check=False)
+            run([SYSTEMCTL, 'stop', 'katman-worker-%s@*.service' % found[1]], check=False)
+        else:
+            run([SYSTEMCTL, 'stop', '--no-block', 'katman-worker-%s@*.service' % found[1]], check=False)
+            if not stopped(found[1]):
+                continue                                    # finishing its job; the next run removes the file
+        path.unlink()
+        run([SYSTEMCTL, 'reset-failed', 'katman-worker-%s@*.service' % found[1]], check=False)
+        changed.add(found[1])
+    for key, (text, _) in wanted.items():
+        path = UNITS / ('katman-worker-%s@.service' % key)
+        if key not in present or path.read_text() != text:
+            write(path, text.encode())
+            os.chmod(path, 0o644)
+            changed.add(key)
+    if changed:
+        run([SYSTEMCTL, 'daemon-reload'])
+    for key, (_, count) in wanted.items():
+        for number in range(1, 5):
+            unit = 'katman-worker-%s@%d.service' % (key, number)
+            active = unit_active(unit)
+            if number > count:
+                if active:
+                    run([SYSTEMCTL, 'stop', '--no-block', unit], check=False)
+            elif key in changed or not active:
+                run([SYSTEMCTL, 'restart', '--no-block', unit], check=False)
+    close_folders()
+    if STATE.is_dir():
+        known = set(json.loads(psql("SELECT coalesce(json_agg(id),'[]') FROM sites;") or '[]'))
+        for path in STATE.iterdir():
+            if path.is_dir() and path.name not in known:
+                shutil.rmtree(path)
+    return {'status': 'ok', 'workers': len(wanted), 'failed': failed}
+
+
+def stopped(key):
+    for _ in range(10):
+        if not any(unit_active('katman-worker-%s@%d.service' % (key, number)) for number in range(1, 5)):
+            return True
+        time.sleep(0.5)
+    return False
+
+
+def own_workers(site_id):
+    return json.loads(psql("SELECT coalesce(json_agg(id ORDER BY created_at),'[]') FROM site_workers"
+                           " WHERE site_id='%s';" % site_id) or '[]')
+
+
+def worker_state(key):
+    processes = []
+    for number in range(1, 5):
+        raw = run([SYSTEMCTL, 'show', '-p', 'ActiveState,SubState,NRestarts,ActiveEnterTimestampMonotonic,MemoryCurrent',
+                   'katman-worker-%s@%d.service' % (key, number)], check=False).stdout.decode()
+        info = dict(line.split('=', 1) for line in raw.splitlines() if '=' in line)
+        if info.get('ActiveState') not in ('active', 'activating', 'deactivating'):
+            continue
+        up = 0
+        if info.get('SubState') == 'running':
+            up = max(0, int(time.monotonic() - int(info.get('ActiveEnterTimestampMonotonic') or 0) / 1e6))
+        memory = info.get('MemoryCurrent', '')
+        processes.append({'state': info.get('SubState'), 'seconds': up, 'restarts': int(info.get('NRestarts') or 0),
+                          'memory': int(memory) if memory.isdigit() and len(memory) < 16 else None})
+    log = run(['/usr/bin/journalctl', '-u', 'katman-worker-%s@*.service' % key, '-t', 'katman-worker', '-o', 'cat',
+               '-n', '60', '--no-pager'], check=False).stdout
+    return {'id': key, 'processes': processes, 'log': clean(log).decode()[-12000:]}
+
+
+def status(payload):
+    site_id = str(UUID(str(payload.get('site'))))
+    out = {'status': 'ok', 'run': read_run(site_id), 'folders': [], 'release': False,
+           'workers': [worker_state(str(UUID(key))) for key in own_workers(site_id)]}
+    if payload.get('folders'):
+        try:
+            site = load_site(site_id, active=False)
+            out.update(folders=folders(site['project']), version=site['version'],
+                       release=not site['project'].startswith('/home/'))
+        except TaskError as error:
+            out['message'] = error.message
+    if payload.get('empty'):
+        try:
+            out['empty'] = not occupied(load_site(site_id))
+        except (TaskError, OSError):
+            out['empty'] = False
+    return out
+
+
+def restart(payload):
+    site_id, key = str(UUID(str(payload.get('site')))), str(UUID(str(payload.get('worker'))))
+    if key not in own_workers(site_id):
+        raise TaskError('not_available', 'İş bulunamadı')
+    run([SYSTEMCTL, 'try-restart', '--no-block', 'katman-worker-%s@*.service' % key], check=False)
+    return {'status': 'ok'}
+
+
+def locked_sync():
+    fd = os.open(LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    return sync()
+
+
+def main(argv):
+    verbs = {'status': status, 'start': start, 'stop': stop, 'restart': restart, 'install': install}
+    try:
+        if os.geteuid() != 0:
+            raise TaskError('not_root', 'must run as root')
+        if argv in (['sync'], ['apply']):
+            result = locked_sync()
+        elif len(argv) == 2 and argv[0] == 'exec':
+            result = supervise(argv[1])
+        elif len(argv) == 1 and argv[0] in verbs:
+            payload = json.loads(sys.stdin.buffer.read(8192) or b'{}')
+            result = verbs[argv[0]](payload if isinstance(payload, dict) else {})
+        else:
+            print(__doc__.strip())
+            return 2
+    except TaskError as error:
+        result = {'status': 'error', 'code': error.code, 'message': error.message}
+    except site_commands.CommandError as error:
+        result = {'status': 'error', 'code': 'invalid', 'message': str(error)}
+    except Exception as error:  # noqa: BLE001 - always one JSON line
+        result = {'status': 'error', 'code': 'internal', 'message': type(error).__name__}
+    print(json.dumps(result, sort_keys=True))
+    return 0 if result.get('status') == 'ok' else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

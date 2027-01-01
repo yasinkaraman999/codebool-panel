@@ -1,0 +1,12 @@
+[Unit]
+Description=Warn when nginx cgroup memory exceeds 600 MB (ModSecurity generations)
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=5min
+AccuracySec=30s
+Persistent=false
+Unit=cloudpanel-waf-memory.service
+
+[Install]
+WantedBy=timers.target

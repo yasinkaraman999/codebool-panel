@@ -1,0 +1,21 @@
+[Unit]
+Description=CloudPanel mail TLS renewal (acme.sh DNS-01)
+Documentation=file:/usr/local/sbin/cloudpanel-mail-tls
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/usr/local/sbin/cloudpanel-mail-tls
+# When mail TLS is copied from the panel's certificate (tls-source.conf,
+# cloudpanel-mail-tls-sync.path), DNS-01 renewal has nothing to do: skip,
+# which systemd records as a condition, not a failure.
+ConditionPathExists=!/etc/cloudpanel-mail/tls-source.conf
+# DNS-01 needs the Cloudflare token; without it there is nothing to renew (a
+# fresh install runs this timer before the mail phase chooses a TLS source).
+ConditionPathExists=/etc/cloudpanel-control/cloudflare.env
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/cloudpanel-mail-tls --renew
+Nice=10
+MemoryMax=128M
+TimeoutStartSec=600
+UMask=0077

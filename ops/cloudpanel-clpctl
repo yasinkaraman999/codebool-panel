@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Non-interactive `clpctl site:delete` from automation: inject --force only when
+# stdin is not a TTY. An operator at an interactive terminal still gets the
+# "Confirm to delete the site" prompt. Every other command is forwarded intact.
+set -euo pipefail
+args=("$@")
+if [[ ${1:-} == site:delete && ! -t 0 ]]; then
+  force=0
+  for arg in "${args[@]}"; do
+    [[ $arg == --force ]] && force=1
+  done
+  if (( ! force )); then
+    args=(site:delete --force "${args[@]:1}")
+  fi
+fi
+exec /usr/bin/clpctl "${args[@]}"

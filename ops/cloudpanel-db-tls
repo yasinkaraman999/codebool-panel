@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# Give MariaDB the panel host's Let's Encrypt certificate, so programs that
+# connect from outside (docs/database-remote.md) can check who they talk to.
+#
+# The first run adds one option file and restarts MariaDB; if it does not come
+# back, the file is removed again. A renewed certificate is only reloaded.
+# Without a usable certificate MariaDB keeps its own self-made one.
+# Run by every deploy and by cloudpanel-db-tls.path.
+set -euo pipefail
+SRC_DIR="${DB_TLS_SOURCE_DIR:-/etc/nginx/ssl-certificates}"
+DST_DIR="${DB_TLS_DIR:-/etc/mysql/katman-tls}"
+CNF="${DB_TLS_CNF:-/etc/mysql/mariadb.conf.d/120-cloudpanel-tls.cnf}"
+PANEL="${DB_TLS_PANEL:-/etc/cloudpanel-control/dbadmin.json}"
+ADMIN="${DB_TLS_ADMIN:-/etc/cloudpanel-control/mariadb-admin.cnf}"
+[[ $(id -u) == 0 ]] || { echo 'Run as root' >&2; exit 1; }
+skip() { echo "db-tls: $1; left as it is"; exit 0; }
+HOST=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["host"])' "$PANEL" 2>/dev/null) || skip 'panel name unknown'
+[[ $HOST =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]] || skip 'panel name invalid'
+crt="$SRC_DIR/$HOST.crt"; key="$SRC_DIR/$HOST.key"
+[[ -f $crt && -f $key ]] || skip "no certificate for $HOST"
+openssl x509 -in "$crt" -noout -checkend 86400 >/dev/null || skip 'certificate expires within a day'
+openssl x509 -in "$crt" -noout -ext subjectAltName | grep -q "DNS:$HOST\b" || skip "certificate does not name $HOST"
+[[ $(openssl x509 -in "$crt" -noout -pubkey | sha256sum) == $(openssl pkey -in "$key" -pubout | sha256sum) ]] || skip 'key does not match certificate'
+if [[ -f $CNF ]] && cmp -s "$crt" "$DST_DIR/server.crt" && cmp -s "$key" "$DST_DIR/server.key"; then
+  echo "db-tls: $HOST unchanged"; exit 0
+fi
+install -d -o root -g mysql -m 750 "$DST_DIR"
+install -o root -g mysql -m 640 "$key" "$DST_DIR/server.key.new"
+install -o root -g mysql -m 640 "$crt" "$DST_DIR/server.crt.new"
+mv -f "$DST_DIR/server.key.new" "$DST_DIR/server.key"
+mv -f "$DST_DIR/server.crt.new" "$DST_DIR/server.crt"
+if [[ -f $CNF ]]; then
+  mariadb --defaults-extra-file="$ADMIN" -e 'FLUSH SSL'
+  echo "db-tls: renewed for $HOST"; exit 0
+fi
+printf '[mysqld]\nssl_cert = %s/server.crt\nssl_key = %s/server.key\n' "$DST_DIR" "$DST_DIR" > "$CNF.new"
+chmod 644 "$CNF.new"; mv -f "$CNF.new" "$CNF"
+if ! systemctl restart mariadb.service || ! systemctl is-active --quiet mariadb.service; then
+  rm -f "$CNF"
+  systemctl restart mariadb.service
+  echo 'db-tls: MariaDB refused the certificate; removed again' >&2; exit 1
+fi
+echo "db-tls: installed for $HOST"

@@ -1,0 +1,18 @@
+# Dovecot writes its own files (templates/dovecot.conf) and ships no rule.
+# delaycompress keeps .1 readable: cloudpanel-mailstats finishes it after a
+# rotation. The postrotate makes Dovecot open the new file.
+/var/log/dovecot.log /var/log/dovecot-info.log {
+    weekly
+    maxsize 50M
+    rotate 4
+    missingok
+    notifempty
+    compress
+    delaycompress
+    create 0600 root root
+    su root adm
+    sharedscripts
+    postrotate
+        /usr/bin/doveadm log reopen >/dev/null 2>&1 || true
+    endscript
+}

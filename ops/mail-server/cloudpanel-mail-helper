@@ -1,0 +1,3867 @@
+#!/usr/bin/env python3
+"""cloudpanel-mail-helper -- root-only mail stack appliance.
+
+Contract
+--------
+The helper reads a single JSON object from stdin (never argv) and writes one
+JSON object to stdout. Every verb is idempotent and serialised with flock.
+
+Verbs
+-----
+apply-config   render + validate + reload Postfix/Dovecot/OpenDKIM
+sync-maps      regenerate database-backed map files and DKIM tables
+service-state  {"service": "stack|postfix|dovecot|opendkim", "desired": bool}
+status         read-only probe (also refreshes mail_service_state.actual)
+dkim-generate  {"domain": "...", "selector": "mail"}
+mailbox-set    {"domain", "local_part", "password"?, "quota_mb"?, "active"?}
+mailbox-delete {"domain", "local_part"}
+domain-apply   {"domain", "selector"?}
+domain-delete  {"domain", "purge"?}
+reconcile      drift -> apply-config, also enforces desired service state
+queue-list     read-only `postqueue -j` summary (no lock)
+queue-action   {"action": flush|retry|delete|hold|release, "queue_id"?}
+log-query      {"hours", "domains"?, "status"?, "query"?, "limit"} delivery log
+names-apply    {"background"?} mail/imap/smtp/pop.<domain>: certificate, SNI, vhost
+names-reload   certificate renewal hook: rebuild the SNI table, reload services
+
+Secrets are only ever read from stdin; no command line contains a password and
+no log line includes one. Database access uses peer authentication as the
+``cloudpanel-mail`` role (see install.sh for the pg_ident mapping).
+"""
+from __future__ import annotations
+
+import fcntl
+import grp
+import hashlib
+import json
+import os
+import pwd
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+VERSION = '1.0.0'
+DEFAULT_CONF = '/etc/cloudpanel-mail/helper.json'
+SERVICES = ('postfix', 'dovecot', 'opendkim')
+STACK = ('stack',) + SERVICES
+DOMAIN_RE = re.compile(r'^(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$')
+LOCAL_RE = re.compile(r'^[a-z0-9][a-z0-9._-]{0,63}$')
+SELECTOR_RE = re.compile(r'^[a-z0-9][a-z0-9-]{0,30}$')
+HOST_RE = re.compile(r'^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$')
+VMAIL_UID = 5000
+VMAIL_GID = 5000
+
+DEFAULTS = {
+    'db_name': 'cloudpanel_control',
+    'mode': 'dev',
+    'hostname': 'mail.example.invalid',
+    'bind_address': '127.0.0.1',
+    'relayhost': '',
+    'relay_port': 587,
+    'relay_tls': True,
+    'message_size_limit_mb': 50,
+    'max_connections': 50,
+    'tls_cert': '/etc/ssl/mail/fullchain.pem',
+    'tls_key': '/etc/ssl/mail/privkey.pem',
+    'milter_port': 12301,
+    'rspamd_milter_port': 11332,
+    'template_dir': '/usr/local/share/cloudpanel-mail/templates',
+    'state_dir': '/var/lib/cloudpanel-mail',
+    'backup_dir': '/var/backups/cloudpanel-mail',
+    'vmail_home': '/var/vmail',
+    'dkim_dir': '/etc/opendkim/keys',
+    'firewall_source': '',
+    'webmail_port': 8888,
+    # One shared Roundcube for every mail domain (nonroot image: www-data, :8000).
+    'webmail_image': 'roundcube/roundcubemail:1.7.6-apache-nonroot@sha256:'
+                     '9e5c13055511b390688006533619f5709f11396b4598f90badcdc2b1be4a2a02',
+    'webmail_acme_dir': '/var/lib/cloudpanel-mail/webmail-acme',
+    'webmail_log_dir': '/var/log/cloudpanel-webmail',
+    'acme_bin': '/var/lib/cloudpanel-mail/acme/acme.sh',
+    'acme_home': '/var/lib/cloudpanel-mail/acme',
+    'le_directory': 'https://acme-v02.api.letsencrypt.org/directory',
+    'webmail_data': '/var/lib/cloudpanel-mail/webmail',
+    'webmail_tls_dir': '/etc/cloudpanel-mail/webmail',
+    'webmail_public_port': 8444,
+    # Certificates of mail/imap/smtp/pop.<domain> (one per mail domain).
+    'names_dir': '/etc/cloudpanel-mail/names',
+    'api_port': 18080,
+    'nginx_conf_dir': '/etc/nginx/sites-enabled',
+    'local_ca_crt': '/etc/cloudpanel-control/local-ca.crt',
+    'local_ca_key': '/var/lib/cloudpanel-local-network/ca/ca.key',
+}
+
+
+class HelperError(Exception):
+    def __init__(self, code: str, message: str, details=None):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.details = details or {}
+
+
+def log(msg: str) -> None:
+    # Structured, no caller-supplied values except pre-validated identifiers.
+    sys.stderr.write('cloudpanel-mail-helper: %s\n' % msg)
+
+
+def run(cmd, *, stdin=None, timeout=120, check=True, env=None):
+    """Run a command with an argv list. Never pass secrets in argv."""
+    proc = subprocess.run(cmd, input=stdin, capture_output=True, text=True,
+                          timeout=timeout, env=env)
+    if check and proc.returncode != 0:
+        raise HelperError('command_failed', '%s exited %d' % (cmd[0], proc.returncode),
+                          {'stdout': proc.stdout[-2000:], 'stderr': proc.stderr[-2000:]})
+    return proc
+
+
+def load_conf(path=None) -> dict:
+    path = path or os.environ.get('CLOUDPANEL_MAIL_CONF') or DEFAULT_CONF
+    conf = dict(DEFAULTS)
+    try:
+        with open(path, 'r', encoding='utf-8') as fh:
+            data = json.load(fh)
+        if not isinstance(data, dict):
+            raise HelperError('bad_config', 'helper config must be a JSON object')
+        conf.update({k: v for k, v in data.items() if k in DEFAULTS})
+    except FileNotFoundError:
+        pass
+    except json.JSONDecodeError as exc:
+        raise HelperError('bad_config', 'helper config is not valid JSON: %s' % exc)
+    return conf
+
+
+def as_bool(value, name='value'):
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str) and value.lower() in ('1', 'true', 'yes', 'on'):
+        return True
+    if isinstance(value, str) and value.lower() in ('0', 'false', 'no', 'off'):
+        return False
+    raise HelperError('bad_input', '%s must be a boolean' % name)
+
+
+def as_int(value, name, minimum, maximum):
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        raise HelperError('bad_input', '%s must be an integer' % name)
+    if not minimum <= number <= maximum:
+        raise HelperError('bad_input', '%s out of range' % name)
+    return number
+
+
+def valid_domain(domain: str) -> str:
+    if not isinstance(domain, str):
+        raise HelperError('bad_input', 'domain must be a string')
+    domain = domain.strip().lower().rstrip('.')
+    if not DOMAIN_RE.match(domain):
+        raise HelperError('bad_input', 'invalid domain')
+    return domain
+
+
+def valid_local(part: str) -> str:
+    part = (part or '').strip().lower()
+    if not LOCAL_RE.match(part):
+        raise HelperError('bad_input', 'invalid local_part')
+    return part
+
+
+def valid_selector(selector: str) -> str:
+    selector = (selector or 'mail').strip().lower()
+    if not SELECTOR_RE.match(selector):
+        raise HelperError('bad_input', 'invalid DKIM selector')
+    return selector
+
+
+def hostname(value: str) -> str:
+    value = (value or '').strip().lower()
+    if not HOST_RE.match(value) or '..' in value:
+        raise HelperError('bad_input', 'invalid hostname')
+    return value
+
+
+def sql_lit(value: str) -> str:
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def tokens(text: str, values: dict) -> str:
+    """Strict {{TOKEN}} substitution; an unknown token is a bug, not a default."""
+    def repl(match):
+        key = match.group(1)
+        if key not in values:
+            raise HelperError('template_error', 'unknown template token %s' % key)
+        return str(values[key])
+    rendered = re.sub(r'\{\{([A-Z0-9_]+)\}\}', repl, text)
+    if '{{' in rendered:
+        raise HelperError('template_error', 'unrendered template token')
+    return rendered
+
+
+def forward_loop(graph: dict, source: str, destinations, max_depth: int = 50,
+                 max_nodes: int = 10000) -> bool:
+    """True when adding ``source -> destinations`` closes a cycle.
+
+    The graph is the union of active aliases and forwarders. Traversal is
+    bounded both by depth and by distinct nodes so a malformed/huge map cannot
+    stall the request. Destinations outside the graph are terminal.
+    """
+    source = str(source).strip().lower()
+    edges = {str(key).strip().lower(): [str(item).strip().lower() for item in value]
+             for key, value in (graph or {}).items()}
+    for item in destinations:
+        item = str(item).strip().lower()
+        if item not in edges.setdefault(source, []):
+            edges[source].append(item)
+    seen = set()
+    stack = [(source, 0)]
+    while stack:
+        current, depth = stack.pop()
+        if depth > max_depth:
+            return True
+        for target in edges.get(current, []):
+            if target == source:
+                return True
+            if target in seen:
+                continue
+            seen.add(target)
+            if len(seen) > max_nodes:
+                return True
+            if target in edges:
+                stack.append((target, depth + 1))
+    return False
+
+
+def graph_has_cycle(graph: dict, max_depth: int = 50,
+                    max_nodes: int = 10000) -> bool:
+    """Bounded DFS colouring over the complete alias/forwarder graph."""
+    edges = {str(key).strip().lower(): [str(item).strip().lower() for item in value]
+             for key, value in (graph or {}).items()}
+    nodes = set(edges)
+    for values in edges.values():
+        nodes.update(values)
+    if len(nodes) > max_nodes:
+        return True
+    colour = {}
+    for start in nodes:
+        if colour.get(start) == 2:
+            continue
+        colour[start] = 1
+        stack = [(start, 0, iter(edges.get(start, [])))]
+        while stack:
+            node, depth, targets = stack[-1]
+            if depth > max_depth:
+                return True
+            try:
+                target = next(targets)
+            except StopIteration:
+                colour[node] = 2
+                stack.pop()
+                continue
+            state = colour.get(target, 0)
+            if state == 1:
+                return True
+            if state == 0 and target in edges:
+                colour[target] = 1
+                stack.append((target, depth + 1, iter(edges[target])))
+    return False
+
+
+# --------------------------------------------------------------------------- #
+# Database adapter
+# --------------------------------------------------------------------------- #
+
+class DB:
+    """Thin psql wrapper. The role and database names are config, not input."""
+
+    TABLES = ('mail_domains', 'mailboxes', 'mail_aliases', 'mail_settings',
+              'mail_hosting_settings', 'mail_service_state', 'mail_events',
+              'mail_forwarders', 'mail_autoresponders', 'mail_webmail_settings',
+              'mail_webmail_domains', 'mail_spam_settings', 'mail_spam_domains',
+              'mail_dkim_selectors', 'domains')
+
+    def __init__(self, conf: dict):
+        self.conf = conf
+        self.name = conf['db_name']
+        self.offline = None
+        if not re.match(r'^[a-z_][a-z0-9_]{0,62}$', self.name):
+            raise HelperError('bad_config', 'invalid db_name')
+
+    def _psql(self, sql: str, timeout=30) -> str:
+        cmd = ['psql', '-X', '-q', '-A', '-t', '-v', 'ON_ERROR_STOP=1',
+               '-d', self.name, '-f', '-']
+        if os.geteuid() == 0:
+            user = self.conf.get('db_os_user', 'cloudpanel-mail')
+            cmd = ['runuser', '-u', user, '--'] + cmd
+        proc = subprocess.run(cmd, input=sql, capture_output=True, text=True,
+                              timeout=timeout)
+        if proc.returncode != 0:
+            raise HelperError('db_error', 'database query failed',
+                              {'stderr': proc.stderr.strip()[-1000:]})
+        return proc.stdout.strip()
+
+    def rows(self, sql: str):
+        out = self._psql(sql)
+        if not out:
+            return []
+        try:
+            return json.loads(out)
+        except json.JSONDecodeError:
+            raise HelperError('db_error', 'unexpected database output')
+
+    def table_exists(self, table: str) -> bool:
+        if table not in self.TABLES:
+            return False
+        if self.offline:
+            return False
+        try:
+            out = self._psql("SELECT to_regclass('public.%s') IS NOT NULL;" % table)
+        except HelperError as exc:
+            self.offline = exc.message
+            return False
+        return out == 't'
+
+    def columns(self, table: str) -> set:
+        if self.offline:
+            return set()
+        out = self._psql(
+            "SELECT coalesce(json_agg(column_name), '[]') FROM information_schema.columns "
+            "WHERE table_schema='public' AND table_name=%s;" % sql_lit(table))
+        return set(json.loads(out or '[]'))
+
+    def forward_graph(self) -> dict:
+        """Active alias + forwarder edges: source address -> destinations."""
+        if not self.table_exists('mail_domains'):
+            return {}
+        dcols = self.columns('mail_domains')
+        dactive = ' AND d.active' if 'active' in dcols else ''
+        parts = []
+        if self.table_exists('mail_forwarders'):
+            fcols = self.columns('mail_forwarders')
+            if 'source_local' in fcols and 'domain_id' in fcols:
+                factive = ' AND f.active' if 'active' in fcols else ''
+                parts.append(
+                    "SELECT f.source_local || '@' || d.domain AS source, "
+                    "f.destination AS destination FROM mail_forwarders f "
+                    "JOIN mail_domains d ON d.id = f.domain_id "
+                    "WHERE true" + factive + dactive)
+        if self.table_exists('mail_aliases'):
+            acols = self.columns('mail_aliases')
+            if 'source_local' in acols and 'domain_id' in acols:
+                aactive = ' AND a.active' if 'active' in acols else ''
+                parts.append(
+                    "SELECT a.source_local || '@' || d.domain AS source, "
+                    "a.destination AS destination FROM mail_aliases a "
+                    "JOIN mail_domains d ON d.id = a.domain_id "
+                    "WHERE true" + aactive + dactive)
+        if not parts:
+            return {}
+        data = self.rows("SELECT coalesce(json_agg(t), '[]') FROM ("
+                         + ' UNION ALL '.join(parts) + ") t;")
+        graph = {}
+        for item in data:
+            if not isinstance(item, dict) or not item.get('source'):
+                continue
+            graph.setdefault(str(item['source']).lower(), []).append(
+                str(item.get('destination') or '').lower())
+        return graph
+
+    def settings(self) -> dict:
+        # Migration 017 owns `mail_settings` for the outbound platform mailer;
+        # migration 018 owns `mail_hosting_settings` for this stack.
+        for table in ('mail_hosting_settings', 'mail_settings'):
+            if not self.table_exists(table):
+                continue
+            cols = self.columns(table)
+            if 'hostname' not in cols or 'message_size_limit_mb' not in cols:
+                continue
+            rows = self.rows("SELECT coalesce(json_agg(t), '[]') FROM "
+                             "(SELECT * FROM %s LIMIT 1) t;" % table)
+            return rows[0] if rows else {}
+        return {}
+
+    def domains(self):
+        if not self.table_exists('mail_domains'):
+            return []
+        cols = self.columns('mail_domains')
+        fields = ['domain']
+        if 'active' in cols:
+            fields.append('active')
+        if 'dkim_selector' in cols:
+            fields.append('dkim_selector')
+        data = self.rows('SELECT coalesce(json_agg(t), \'[]\') FROM (SELECT %s FROM mail_domains) t;'
+                         % ', '.join(fields))
+        result = []
+        for row in data:
+            if not row.get('domain'):
+                continue
+            if 'active' in row and row['active'] is False:
+                continue
+            result.append({'domain': valid_domain(row['domain']),
+                           'selector': valid_selector(row.get('dkim_selector') or 'mail')})
+        return result
+
+    def site_hostnames(self) -> set:
+        """Addresses that are sites of the panel; no mail name may take one."""
+        if not self.table_exists('domains'):
+            return set()
+        return set(self.rows("SELECT coalesce(json_agg(lower(hostname::text)), '[]') "
+                             "FROM domains WHERE status <> 'deleted';"))
+
+    def save_names(self, names: dict):
+        """Tell the panel which own names a customer can already use."""
+        if 'tls_names' not in self.columns('mail_domains'):
+            return
+        for domain, items in names.items():
+            value = 'ARRAY[%s]::text[]' % ','.join(sql_lit(item) for item in items)
+            self._psql('UPDATE mail_domains SET tls_names=%s WHERE domain=%s '
+                       'AND tls_names IS DISTINCT FROM %s;' % (value, sql_lit(domain), value))
+
+    def service_desired(self):
+        if not self.table_exists('mail_service_state'):
+            return {}
+        rows = self.rows("SELECT coalesce(json_agg(t), '[]') FROM "
+                         "(SELECT service, desired, actual, last_error FROM mail_service_state) t;")
+        return {r['service']: r for r in rows}
+
+    def service_update(self, service: str, desired, state, error=None):
+        if not self.table_exists('mail_service_state'):
+            return
+        if state not in ('active', 'inactive', 'failed', 'unknown'):
+            state = 'unknown'
+        cols = self.columns('mail_service_state')
+        actual_type = 'text'
+        if 'actual' in cols:
+            out = self._psql("SELECT data_type FROM information_schema.columns "
+                             "WHERE table_schema='public' AND table_name='mail_service_state' "
+                             "AND column_name='actual';")
+            actual_type = out or 'text'
+        desired_sql = 'NULL' if desired is None else ('true' if desired else 'false')
+        if actual_type == 'boolean':
+            actual_sql = 'true' if state == 'active' else 'false'
+        else:
+            actual_sql = sql_lit(state)
+        error_sql = 'NULL' if not error else sql_lit(error[:300])
+        self._psql(
+            "INSERT INTO mail_service_state(service, desired, actual, last_error) "
+            "VALUES (%s, %s, %s, %s) "
+            "ON CONFLICT (service) DO UPDATE SET desired=EXCLUDED.desired, "
+            "actual=EXCLUDED.actual, last_error=EXCLUDED.last_error;"
+            % (sql_lit(service), desired_sql, actual_sql, error_sql))
+
+    def mailbox_addresses(self):
+        """Return [{domain, local_part}] for the status probe (read-only)."""
+        if not self.table_exists('mailboxes') or not self.table_exists('mail_domains'):
+            return []
+        mcols = self.columns('mailboxes')
+        if 'domain' in mcols:
+            sql = ("SELECT coalesce(json_agg(json_build_object('domain', m.domain, "
+                   "'local_part', m.local_part)), '[]') FROM mailboxes m")
+        elif 'domain_id' in mcols:
+            sql = ("SELECT coalesce(json_agg(json_build_object('domain', d.domain, "
+                   "'local_part', m.local_part)), '[]') FROM mailboxes m "
+                   "JOIN mail_domains d ON d.id = m.domain_id")
+        else:
+            return []
+        if 'active' in mcols:
+            sql += ' WHERE m.active'
+        out = self._psql(sql)
+        try:
+            return json.loads(out or '[]')
+        except json.JSONDecodeError:
+            return []
+
+    def webmail_settings(self) -> dict:
+        """Global SnappyMail settings plus the effective per-domain rows."""
+        result = {'enabled': False, 'image': '',
+                  'listen_port': 8888, 'public_port': 443, 'domains': []}
+        if not self.table_exists('mail_webmail_settings'):
+            return result
+        rows = self.rows("SELECT coalesce(json_agg(t), '[]') FROM "
+                         "(SELECT enabled, image, listen_port, public_port "
+                         "FROM mail_webmail_settings WHERE id LIMIT 1) t;")
+        if rows:
+            for key in ('enabled', 'image', 'listen_port', 'public_port'):
+                if key in rows[0]:
+                    result[key] = rows[0][key]
+        if not self.table_exists('mail_webmail_domains') or \
+                not self.table_exists('mail_domains'):
+            return result
+        domains = self.rows(
+            "SELECT coalesce(json_agg(json_build_object("
+            "'domain', d.domain, 'enabled', coalesce(w.enabled, true))), '[]') "
+            "FROM mail_domains d LEFT JOIN mail_webmail_domains w "
+            "ON w.domain_id = d.id WHERE d.active;")
+        result['domains'] = [item for item in domains
+                             if isinstance(item, dict) and item.get('domain')]
+        return result
+
+    def spam_settings(self) -> dict:
+        result = {'enabled': False, 'spam_threshold': 6.0,
+                  'reject_threshold': 15.0, 'greylist': False,
+                  'clamav': False, 'quarantine': True, 'disabled_domains': []}
+        if not self.table_exists('mail_spam_settings'):
+            return result
+        rows = self.rows("SELECT coalesce(json_agg(t), '[]') FROM "
+                         "(SELECT enabled, spam_threshold, reject_threshold, "
+                         "greylist, clamav, quarantine FROM mail_spam_settings "
+                         "WHERE id LIMIT 1) t;")
+        if rows:
+            for key in result:
+                if key in rows[0]:
+                    result[key] = rows[0][key]
+        if self.table_exists('mail_spam_domains') and \
+                self.table_exists('mail_domains'):
+            disabled = self.rows(
+                "SELECT coalesce(json_agg(d.domain), '[]') "
+                "FROM mail_spam_domains s JOIN mail_domains d ON d.id = s.domain_id "
+                "WHERE NOT s.enabled AND d.active;")
+            result['disabled_domains'] = [str(item) for item in disabled
+                                          if isinstance(item, str)]
+        return result
+
+    def dkim_selectors(self, domain: str):
+        if not self.table_exists('mail_dkim_selectors') or \
+                not self.table_exists('mail_domains'):
+            return []
+        rows = self.rows(
+            "SELECT coalesce(json_agg(json_build_object("
+            "'selector', k.selector, 'state', k.state, 'public_key', k.public_key, "
+            "'expires_at', k.expires_at)), '[]') "
+            "FROM mail_dkim_selectors k JOIN mail_domains d ON d.id = k.domain_id "
+            "WHERE d.domain = %s;" % sql_lit(domain))
+        return [item for item in rows if isinstance(item, dict)]
+
+    def mailbox_quotas(self, domain=None):
+        """Declared quotas for a domain (or all active domains)."""
+        if not self.table_exists('mailboxes') or not self.table_exists('mail_domains'):
+            return []
+        where = ''
+        if domain:
+            where = ' WHERE d.domain = %s AND m.active' % sql_lit(domain)
+        out = self._psql(
+            "SELECT coalesce(json_agg(json_build_object("
+            "'email', m.local_part || '@' || d.domain, 'quota_mb', m.quota_mb)), '[]') "
+            "FROM mailboxes m JOIN mail_domains d ON d.id = m.domain_id%s;" % where)
+        try:
+            return json.loads(out or '[]')
+        except json.JSONDecodeError:
+            return []
+
+
+# --------------------------------------------------------------------------- #
+# Settings
+# --------------------------------------------------------------------------- #
+
+SETTING_KEYS = ('mode', 'bind_address', 'relayhost', 'relay_port', 'relay_tls',
+                'hostname', 'message_size_limit_mb', 'max_connections',
+                'tls_cert', 'tls_key', 'firewall_source')
+
+
+def resolve_settings(conf, db: DB, overrides: dict) -> dict:
+    settings = {}
+    try:
+        settings.update(db.settings() or {})
+    except HelperError as exc:
+        if exc.code != 'db_error':
+            raise
+        settings['_db_error'] = exc.message
+    if db.offline and '_db_error' not in settings:
+        settings['_db_error'] = db.offline
+    settings.update({k: v for k, v in overrides.items() if k in SETTING_KEYS})
+
+    mode = str(settings.get('mode') or conf.get('mode') or 'dev').lower()
+    if mode not in ('dev', 'public'):
+        raise HelperError('bad_input', 'mode must be dev or public')
+
+    host = hostname(settings['hostname'] if settings.get('hostname') is not None
+                    else conf.get('hostname'))
+    if settings.get('bind_address') is not None:
+        bind = str(settings['bind_address']).strip()
+        if not bind:
+            raise HelperError('bad_input', 'bind_address must not be empty')
+    else:
+        bind = str(conf.get('bind_address') or '127.0.0.1')
+    if mode == 'dev':
+        bind = '127.0.0.1'
+    elif bind not in ('0.0.0.0', '*'):
+        if bind == '127.0.0.1':
+            raise HelperError('bad_input', 'public mode needs a non-loopback bind_address')
+    if 'relayhost' in settings:
+        # An explicit empty value means direct delivery, not "use the default".
+        relay = str(settings.get('relayhost') or '').strip()
+    else:
+        relay = str(conf.get('relayhost') or '').strip()
+    if relay and not HOST_RE.match(relay.lower()):
+        raise HelperError('bad_input', 'invalid relayhost')
+    relay_port = as_int(settings['relay_port'] if settings.get('relay_port') is not None
+                        else (conf.get('relay_port') if conf.get('relay_port') is not None
+                              else 587),
+                        'relay_port', 1, 65535)
+    raw_tls = settings['relay_tls'] if 'relay_tls' in settings else conf.get('relay_tls', True)
+    if isinstance(raw_tls, str):
+        tls_mode = raw_tls.strip().lower()
+        if tls_mode not in ('starttls', 'ssl', 'none'):
+            raise HelperError('bad_input', 'relay_tls must be starttls, ssl or none')
+        relay_tls = tls_mode != 'none'
+        relay_wrap = 'yes' if tls_mode == 'ssl' else 'no'
+    else:
+        relay_tls = as_bool(raw_tls, 'relay_tls')
+        tls_mode = 'starttls' if relay_tls else 'none'
+        relay_wrap = 'no'
+    # An explicit zero/empty value is a client error, never a silent default.
+    size_mb = as_int(settings['message_size_limit_mb']
+                     if settings.get('message_size_limit_mb') is not None
+                     else (conf.get('message_size_limit_mb')
+                           if conf.get('message_size_limit_mb') is not None else 50),
+                     'message_size_limit_mb', 1, 10240)
+    maxconn = as_int(settings['max_connections']
+                     if settings.get('max_connections') is not None
+                     else (conf.get('max_connections')
+                           if conf.get('max_connections') is not None else 50),
+                     'max_connections', 1, 500)
+    fw_source = str(settings.get('firewall_source')
+                    if settings.get('firewall_source') is not None
+                    else (conf.get('firewall_source') or '')).strip()
+    if fw_source:
+        import ipaddress  # noqa: PLC0415 - local validation
+        try:
+            ipaddress.ip_network(fw_source, strict=False)
+        except ValueError:
+            raise HelperError('bad_input', 'firewall_source must be a CIDR')
+    return {
+        'mode': mode,
+        'hostname': host,
+        'mydomain': host.split('.', 1)[1] if '.' in host else host,
+        'bind_address': bind,
+        'relayhost': relay.lower(),
+        'relay_port': relay_port,
+        'relay_tls': relay_tls,
+        'relay_tls_mode': tls_mode,
+        'relay_wrap': relay_wrap,
+        'message_size_limit_mb': size_mb,
+        'max_connections': maxconn,
+        'tls_cert': str(settings.get('tls_cert') or conf.get('tls_cert')),
+        'tls_key': str(settings.get('tls_key') or conf.get('tls_key')),
+        'firewall_source': fw_source,
+        'db_name': conf['db_name'],
+        'db_error': settings.get('_db_error'),
+    }
+
+
+# --------------------------------------------------------------------------- #
+# Rendering
+# --------------------------------------------------------------------------- #
+
+def read_template(conf, name: str) -> str:
+    path = Path(conf['template_dir']) / name
+    try:
+        return path.read_text(encoding='utf-8')
+    except OSError:
+        raise HelperError('template_error', 'missing template %s' % name)
+
+
+def mailbox_sql(db: DB):
+    """Return (password_query, user_query, iterate_query) for the live schema."""
+    if not db.table_exists('mailboxes'):
+        empty = 'SELECT NULL WHERE false'
+        return empty, empty, empty
+    cols = db.columns('mailboxes')
+    has_domain = 'domain' in cols
+    join = ''
+    if has_domain:
+        domain_expr = 'm.domain'
+    elif 'domain_id' in cols:
+        join = ' JOIN mail_domains d ON d.id = m.domain_id'
+        domain_expr = 'd.domain'
+    else:
+        raise HelperError('schema_error', 'mailboxes needs domain or domain_id')
+    active = ' AND m.active' if 'active' in cols else ''
+    if 'password_crypt' in cols:
+        password = 'm.password_crypt'
+    elif 'password_hash' in cols:
+        password = 'm.password_hash'
+    else:
+        password = 'NULL'
+    quota = ("'*:storage=' || m.quota_mb || 'M'" if 'quota_mb' in cols
+             else "'*:storage=1024M'")
+    home = "'/var/vmail/' || %s || '/' || m.local_part" % domain_expr
+    mailbox = "'maildir:/var/vmail/' || %s || '/' || m.local_part || '/Maildir'" % domain_expr
+    # No IMAP/POP3/SMTP-auth login while the panel domain is suspended.
+    not_suspended = (" AND NOT EXISTS (SELECT 1 FROM domains x WHERE lower(x.hostname::text)"
+                     " = '%%d' AND x.status = 'suspended')" if db.table_exists('domains') else '')
+    password_query = (
+        "SELECT %s AS password FROM mailboxes m%s WHERE m.local_part = '%%n' "
+        "AND %s = '%%d'%s%s" % (password, join, domain_expr, active, not_suspended))
+    user_query = (
+        "SELECT %s AS home, %s AS mail, 5000 AS uid, 5000 AS gid, %s AS quota_rule "
+        "FROM mailboxes m%s WHERE m.local_part = '%%n' AND %s = '%%d'%s"
+        % (home, mailbox, quota, join, domain_expr, active))
+    iterate_query = ('SELECT m.local_part AS username, %s AS domain FROM mailboxes m%s%s'
+                     % (domain_expr, join, (' WHERE m.active' if 'active' in cols else '')))
+    return password_query, user_query, iterate_query
+
+
+def catchall_alias_parts(db: DB, dcols: set, explicit: str):
+    """Virtual-alias SELECTs for per-domain catch-all (migration 070).
+
+    Postfix resolves ``user@domain`` first and the ``@domain`` wildcard only
+    when the full address has no alias row. A wildcard alias also shadows
+    virtual_mailbox_maps, so every *active* mailbox of a catch-all domain maps
+    to itself (unless an explicit alias/forwarder row already rewrites that
+    address: those keep winning exactly as before). The wildcard row resolves
+    only to an active mailbox of the *same* active domain: no external target,
+    no relay. Suspended domains are deferred earlier by check_recipient_access;
+    inactive mail domains are not virtual_mailbox_domains at all.
+    """
+    if 'catchall_mailbox_id' not in dcols or not db.table_exists('mailboxes'):
+        return []
+    mcols = db.columns('mailboxes')
+    if 'domain_id' not in mcols:
+        return []
+    mactive = ' AND m.active' if 'active' in mcols else ''
+    dactive = ' AND d.active' if 'active' in dcols else ''
+    identity = ("SELECT m.local_part || '@' || d.domain FROM mailboxes m "
+                "JOIN mail_domains d ON d.id = m.domain_id "
+                "WHERE m.local_part || '@' || d.domain = '%s'"
+                + mactive + dactive + " AND d.catchall_mailbox_id IS NOT NULL")
+    if explicit and explicit != 'SELECT 1 WHERE false':
+        identity += ' AND NOT EXISTS (%s)' % explicit
+    wildcard = ("SELECT m.local_part || '@' || d.domain FROM mail_domains d "
+                "JOIN mailboxes m ON m.id = d.catchall_mailbox_id "
+                "AND m.domain_id = d.id "
+                "WHERE '@' || d.domain = '%s'" + mactive + dactive)
+    return [identity, wildcard]
+
+
+def sender_login_query(db: DB) -> str:
+    """Which login may use an envelope sender (smtpd_sender_login_maps).
+
+    The owner of an address is its own mailbox. An alias or a forwarding
+    address without a mailbox belongs to the mailboxes it delivers to: they
+    already receive its mail. When the address is a mailbox itself a forward
+    gives nothing away (a copy to a colleague is not permission to write as
+    the sender). ``@domain`` is Postfix's last lookup, reached only when the
+    exact address has no owner: the catch-all mailbox answers there.
+    """
+    if not db.table_exists('mail_domains') or not db.table_exists('mailboxes'):
+        return 'SELECT 1 WHERE false'
+    dcols, mcols = db.columns('mail_domains'), db.columns('mailboxes')
+    dactive = ' AND d.active' if 'active' in dcols else ''
+    mactive = ' AND m.active' if 'active' in mcols else ''
+    join = ('m.domain = d.domain' if 'domain' in mcols else 'm.domain_id = d.id')
+    box = ("SELECT m.local_part || '@' || d.domain FROM mailboxes m "
+           "JOIN mail_domains d ON %s WHERE m.local_part || '@' || d.domain = " % join)
+    parts = [box + "'%s'" + mactive + dactive]
+    taken = (" AND NOT EXISTS (SELECT 1 FROM mailboxes k JOIN mail_domains kd ON %s"
+             " WHERE k.local_part || '@' || kd.domain = '%%s')"
+             % join.replace('m.', 'k.').replace('d.', 'kd.'))
+    for table, column in (('mail_aliases', 'active'), ('mail_forwarders', 'active')):
+        if not db.table_exists(table):
+            continue
+        cols = db.columns(table)
+        if not {'source_local', 'domain_id', 'destination'} <= cols:
+            continue
+        parts.append(
+            "SELECT a.destination FROM %s a JOIN mail_domains s ON s.id = a.domain_id "
+            "WHERE a.source_local || '@' || s.domain = '%%s'" % table
+            + (' AND a.active' if column in cols else '')
+            + (' AND s.active' if 'active' in dcols else '')
+            + " AND EXISTS (" + box + 'a.destination' + mactive + dactive + ')' + taken)
+    if 'catchall_mailbox_id' in dcols and 'domain_id' in mcols:
+        parts.append(
+            "SELECT m.local_part || '@' || d.domain FROM mail_domains d "
+            "JOIN mailboxes m ON m.id = d.catchall_mailbox_id AND m.domain_id = d.id "
+            "WHERE '@' || d.domain = '%s'" + mactive + dactive)
+    return ' UNION '.join(parts)
+
+
+def postfix_map_queries(db: DB):
+    dcols = db.columns('mail_domains') if db.table_exists('mail_domains') else set()
+    if dcols:
+        dactive = ' AND active' if 'active' in dcols else ''
+        domains = "SELECT 1 FROM mail_domains WHERE domain = '%s'" + dactive
+    else:
+        domains = 'SELECT 1 WHERE false'
+    if db.table_exists('mailboxes'):
+        mcols = db.columns('mailboxes')
+        active = ' AND m.active' if 'active' in mcols else ''
+        if 'domain' in mcols:
+            mailbox = ("SELECT 1 FROM mailboxes m WHERE m.local_part || '@' || m.domain = '%s'"
+                       + active)
+        else:
+            mailbox = ("SELECT 1 FROM mailboxes m JOIN mail_domains d ON d.id = m.domain_id "
+                       "WHERE m.local_part || '@' || d.domain = '%s'" + active)
+    else:
+        mailbox = 'SELECT 1 WHERE false'
+    djoin_active = (' AND d.active' if 'active' in dcols else '')
+    alias_parts = []
+    if db.table_exists('mail_aliases'):
+        acols = db.columns('mail_aliases')
+        aactive = ' AND a.active' if 'active' in acols else ''
+        if 'source_local' in acols and 'domain_id' in acols:
+            alias_parts.append(
+                "SELECT a.destination FROM mail_aliases a "
+                "JOIN mail_domains d ON d.id = a.domain_id "
+                "WHERE a.source_local || '@' || d.domain = '%s'" + aactive
+                + djoin_active)
+        elif 'source' in acols:
+            alias_parts.append(
+                "SELECT destination FROM mail_aliases WHERE source = '%s'"
+                + (' AND active' if 'active' in acols else ''))
+    if db.table_exists('mail_forwarders'):
+        fcols = db.columns('mail_forwarders')
+        if 'source_local' in fcols and 'domain_id' in fcols:
+            factive = ' AND f.active' if 'active' in fcols else ''
+            alias_parts.append(
+                "SELECT f.destination FROM mail_forwarders f "
+                "JOIN mail_domains d ON d.id = f.domain_id "
+                "WHERE f.source_local || '@' || d.domain = '%s'" + factive
+                + djoin_active)
+            if 'keep_copy' in fcols:
+                # keep_copy is "deliver locally *and* forward": expanding the
+                # source address itself makes Postfix enqueue the mailbox copy
+                # in the same virtual-alias lookup. UNION de-duplicates it when
+                # several destinations share the source. Only while an active
+                # mailbox exists: after the mailbox is deleted (or disabled) a
+                # local copy has no target and every sender would get a bounce.
+                box = ''
+                if db.table_exists('mailboxes'):
+                    mcols = db.columns('mailboxes')
+                    box = (" AND EXISTS (SELECT 1 FROM mailboxes k WHERE %s"
+                           " AND k.local_part = f.source_local%s)"
+                           % ('k.domain = d.domain' if 'domain' in mcols
+                              else 'k.domain_id = f.domain_id',
+                              ' AND k.active' if 'active' in mcols else ''))
+                alias_parts.append(
+                    "SELECT DISTINCT f.source_local || '@' || d.domain "
+                    "FROM mail_forwarders f "
+                    "JOIN mail_domains d ON d.id = f.domain_id "
+                    "WHERE f.source_local || '@' || d.domain = '%s'"
+                    + factive + djoin_active + " AND f.keep_copy" + box)
+    aliases = (' UNION ALL '.join(alias_parts) if alias_parts
+               else 'SELECT 1 WHERE false')
+    catchall = catchall_alias_parts(db, dcols, aliases)
+    if catchall:
+        aliases = ' UNION ALL '.join(([aliases] if alias_parts else []) + catchall)
+    # Suspended panel domains defer (450) instead of bouncing: the sender
+    # retries, nothing is lost while the subscription/domain is suspended.
+    if db.table_exists('domains'):
+        suspended = ("SELECT '450 4.7.1 Domain temporarily suspended' FROM domains"
+                     " WHERE lower(hostname::text) = '%d' AND status = 'suspended' LIMIT 1")
+    else:
+        suspended = 'SELECT 1 WHERE false'
+    return {'domains': domains, 'mailboxes': mailbox, 'aliases': aliases,
+            'suspended': suspended, 'senders': sender_login_query(db)}
+
+
+def sieve_quote(value: str) -> str:
+    """Sieve quoted string. CR/LF become ``\\n``; never a multiline literal."""
+    text = str(value or '').replace('\\', '\\\\').replace('"', '\\"')
+    text = text.replace('\r\n', '\\n').replace('\n', '\\n').replace('\r', '\\n')
+    return '"' + text + '"'
+
+
+def _sieve_date(value, name):
+    if value in (None, ''):
+        return None
+    text = str(value).strip()
+    match = re.match(r'^(\d{4})-(\d{2})-(\d{2})', text)
+    if not match:
+        raise HelperError('bad_input', '%s must be an ISO date' % name)
+    return '%s-%s-%s' % match.groups()
+
+
+MANAGESIEVE_BINARY = '/usr/lib/dovecot/managesieve'
+MANAGESIEVE_PORT = 4190
+# Panel autoresponder lives outside the user's ManageSieve storage, so
+# Roundcube filters (~/sieve + ~/.dovecot.sieve symlink) and the panel never
+# write the same file. sieve_before runs it ahead of the user's own script:
+# a user "stop" or discard rule cannot silence the out-of-office reply.
+PANEL_SIEVE_DIR = 'sieve-panel'
+PANEL_VACATION = 'vacation.sieve'
+VACATION_MARKER = '# Managed by cloudpanel-mail-helper -- do not edit by hand.'
+
+
+# Server-wide (global) Sieve scripts: spam filing at delivery and imapsieve
+# spam/ham learning. Root-owned, precompiled by the helper (vmail cannot write
+# .svbin files here). The pipe programs run as vmail and only talk to the
+# loopback rspamd controller; vnd.dovecot.pipe is a *global* extension, so a
+# user's own (Roundcube/ManageSieve) script can never call a program.
+GLOBAL_SIEVE_DIR = '/etc/dovecot/sieve-katman'
+SIEVE_PIPE_DIR = GLOBAL_SIEVE_DIR + '/bin'
+SPAM_SIEVE = GLOBAL_SIEVE_DIR + '/spam-to-junk.sieve'
+LEARN_SPAM_SIEVE = GLOBAL_SIEVE_DIR + '/learn-spam.sieve'
+LEARN_HAM_SIEVE = GLOBAL_SIEVE_DIR + '/learn-ham.sieve'
+JUNK_MAILBOX = 'Junk'
+JUNK_AUTOEXPUNGE = '30d'
+RSPAMD_CONTROLLER = '127.0.0.1:11334'
+POP3_BINARY = '/usr/lib/dovecot/pop3'
+IMAPSIEVE_PLUGIN = '/usr/lib/dovecot/modules/lib95_imap_sieve_plugin.so'
+EXTPROGRAMS_PLUGIN = '/usr/lib/dovecot/modules/sieve/lib90_sieve_extprograms_plugin.so'
+
+
+def imapsieve_available() -> bool:
+    """imapsieve + extprograms (dovecot-sieve) and rspamc (rspamd) present."""
+    return (bool(shutil.which('sievec')) and bool(shutil.which('rspamc'))
+            and os.path.exists(IMAPSIEVE_PLUGIN)
+            and os.path.exists(EXTPROGRAMS_PLUGIN))
+
+
+def sieve_conf(sieve_ok: bool, learn_ok: bool = False) -> str:
+    """Plugin block. Order: spam filing first (``stop`` = no vacation reply
+    and no user rule for a message rspamd marked as spam), then the panel
+    autoresponder, then the user's own ManageSieve script."""
+    if not sieve_ok:
+        return ''
+    lines = ['  sieve = file:~/sieve;active=~/.dovecot.sieve',
+             '  sieve_before = %s' % SPAM_SIEVE,
+             '  sieve_before2 = ~/%s/%s' % (PANEL_SIEVE_DIR, PANEL_VACATION),
+             '  sieve_max_redirects = 2']
+    if learn_ok:
+        lines += [
+            '  sieve_plugins = sieve_imapsieve sieve_extprograms',
+            '  sieve_global_extensions = +vnd.dovecot.pipe +vnd.dovecot.environment',
+            '  sieve_pipe_bin_dir = %s' % SIEVE_PIPE_DIR,
+            # Into Junk (Roundcube "mark as spam" is a MOVE = COPY cause).
+            '  imapsieve_mailbox1_name = %s' % JUNK_MAILBOX,
+            '  imapsieve_mailbox1_causes = COPY',
+            '  imapsieve_mailbox1_before = file:%s' % LEARN_SPAM_SIEVE,
+            # Out of Junk into any folder; the script skips Trash.
+            '  imapsieve_mailbox2_name = *',
+            '  imapsieve_mailbox2_from = %s' % JUNK_MAILBOX,
+            '  imapsieve_mailbox2_causes = COPY',
+            '  imapsieve_mailbox2_before = file:%s' % LEARN_HAM_SIEVE,
+        ]
+    return '\n'.join(lines)
+
+
+def render_spam_sieve() -> str:
+    """Delivery-time filing: rspamd's add_header/rewrite_subject verdict sets
+    ``X-Spam: Yes`` and ``X-Spam-Status: Yes, score=...``. A forged header
+    can only move the forger's own message into Junk."""
+    return (VACATION_MARKER + '\n'
+            'require ["fileinto", "mailbox"];\n'
+            '\n'
+            'if anyof (header :is "X-Spam" "Yes",\n'
+            '          header :matches "X-Spam-Status" "Yes,*") {\n'
+            '  fileinto :create %s;\n'
+            '  stop;\n'
+            '}\n' % sieve_quote(JUNK_MAILBOX))
+
+
+def render_learn_sieve(kind: str) -> str:
+    if kind not in ('spam', 'ham'):
+        raise HelperError('bad_input', 'learn kind must be spam or ham')
+    lines = [VACATION_MARKER,
+             'require ["vnd.dovecot.pipe", "copy", "imapsieve", "environment",'
+             ' "variables"];', '']
+    if kind == 'ham':
+        # Deleting a spam (Junk -> Trash) is not a "not spam" verdict.
+        lines += ['if environment :matches "imap.mailbox" "*" {',
+                  '  set "mailbox" "${1}";',
+                  '}',
+                  'if string "${mailbox}" "Trash" {',
+                  '  stop;',
+                  '}']
+    lines.append('pipe :copy "rspamd-learn-%s.sh";' % kind)
+    return '\n'.join(lines) + '\n'
+
+
+def render_learn_program(kind: str) -> str:
+    """Pipe program (runs as vmail, message on stdin). The controller is
+    loopback-only and trusts 127.0.0.1 (rspamd secure_ip default), so no
+    secret is read here or placed on a command line; cloudpanel-egress blocks
+    site users from 127.0.0.1:11334. A failed learn never blocks the move."""
+    if kind not in ('spam', 'ham'):
+        raise HelperError('bad_input', 'learn kind must be spam or ham')
+    return ('#!/bin/sh\n'
+            '# Managed by cloudpanel-mail-helper -- do not edit by hand.\n'
+            '/usr/bin/rspamc --connect %s --timeout 15 learn_%s >/dev/null 2>&1\n'
+            'exit 0\n' % (RSPAMD_CONTROLLER, kind))
+
+
+def global_sieve_files(sieve_ok: bool, learn_ok: bool) -> dict:
+    """path -> (content, mode, owner) for render_all."""
+    if not sieve_ok:
+        return {}
+    files = {SPAM_SIEVE: (render_spam_sieve(), 0o644, 'root:root')}
+    if learn_ok:
+        for kind, path in (('spam', LEARN_SPAM_SIEVE), ('ham', LEARN_HAM_SIEVE)):
+            files[path] = (render_learn_sieve(kind), 0o644, 'root:root')
+            files['%s/rspamd-learn-%s.sh' % (SIEVE_PIPE_DIR, kind)] = (
+                render_learn_program(kind), 0o755, 'root:root')
+    return files
+
+
+def compile_global_sieve(files: dict) -> list:
+    """Precompile global scripts after dovecot.conf is in place (sievec reads
+    it for the enabled extensions). Never fatal: Dovecot still compiles in
+    memory; the warning is reported to the caller."""
+    warnings = []
+    sievec = shutil.which('sievec')
+    if not sievec:
+        return warnings
+    for path in sorted(files):
+        if not (path.startswith(GLOBAL_SIEVE_DIR + '/') and path.endswith('.sieve')):
+            continue
+        proc = run([sievec, path], timeout=60, check=False)
+        if proc.returncode != 0:
+            msg = (proc.stderr or proc.stdout).strip().splitlines()
+            warnings.append('sievec %s: %s' % (os.path.basename(path),
+                                               (msg[-1] if msg else 'failed')[:200]))
+    return warnings
+
+
+def pop3_service(listen: str, enabled: bool, tls_ok: bool) -> str:
+    """POP3 next to IMAP: 110 (STARTTLS; plaintext auth refused off loopback
+    by disable_plaintext_auth) and 995 (implicit TLS) when a cert exists."""
+    if not enabled:
+        return ''
+    out = ('service pop3-login {\n'
+           '  inet_listener pop3 {\n'
+           '    address = %s\n'
+           '    port = 110\n'
+           '  }\n' % listen)
+    if tls_ok:
+        out += ('  inet_listener pop3s {\n'
+                '    address = %s\n'
+                '    port = 995\n'
+                '    ssl = yes\n'
+                '  }\n' % listen)
+    # Global mail_plugins (quota) apply; same passdb, so the same
+    # active/suspended rules as IMAP and SMTP AUTH.
+    return out + '}\n'
+
+
+def managesieve_service(listen: str, enabled: bool) -> str:
+    """ManageSieve for Roundcube filters. Reachable only from the webmail
+    bridge (ufw: docker0 -> 4190); STARTTLS + auth like IMAP."""
+    if not enabled:
+        return ''
+    return ('service managesieve-login {\n'
+            '  inet_listener sieve {\n'
+            '    address = %s\n'
+            '    port = %d\n'
+            '  }\n'
+            '}\n' % (listen, MANAGESIEVE_PORT))
+
+
+def render_vacation_sieve(subject: str, body: str, starts=None, ends=None,
+                          interval_days: int = 1, address=None) -> str:
+    """Pigeonhole vacation script. Pure and deterministic for tests."""
+    subject = str(subject or '').strip()
+    body = str(body or '')
+    if not 1 <= len(subject) <= 200 or re.search(r'[\r\n]', subject):
+        raise HelperError('bad_input', 'subject must be 1..200 characters without CR/LF')
+    if not 1 <= len(body) <= 8192:
+        raise HelperError('bad_input', 'body must be 1..8192 characters')
+    try:
+        days = int(interval_days)
+    except (TypeError, ValueError):
+        raise HelperError('bad_input', 'interval_days must be an integer') from None
+    if not 1 <= days <= 365:
+        raise HelperError('bad_input', 'interval_days must be 1..365')
+    start = _sieve_date(starts, 'starts_at')
+    end = _sieve_date(ends, 'ends_at')
+    if start and end and end <= start:
+        raise HelperError('bad_input', 'ends_at must be after starts_at')
+    tests = []
+    if start:
+        tests.append('currentdate :value "ge" "date" %s' % sieve_quote(start))
+    if end:
+        tests.append('currentdate :value "le" "date" %s' % sieve_quote(end))
+    requires = ['vacation']
+    if tests:
+        requires.extend(['date', 'relational'])
+    lines = [VACATION_MARKER,
+             'require [%s];' % ', '.join(sieve_quote(name) for name in requires),
+             '']
+    command = ('vacation :days %d :subject %s %s;'
+               % (days, sieve_quote(subject), sieve_quote(body)))
+    if len(tests) == 1:
+        lines.append('if %s {' % tests[0])
+        lines.append('  ' + command)
+        lines.append('}')
+    elif tests:
+        lines.append('if allof (')
+        lines.append(',\n'.join('  ' + test for test in tests))
+        lines.append(') {')
+        lines.append('  ' + command)
+        lines.append('}')
+    else:
+        lines.append(command)
+    return '\n'.join(lines) + '\n'
+
+
+DOVEADM_QUOTA_RE = re.compile(
+    r'^(\S+)\s+(.+?)\s+(STORAGE|MESSAGE|COUNT)\s+(\S+)\s+(\S+)\s+(\S+)$')
+
+
+def parse_doveadm_quota(text: str):
+    """Parse ``doveadm quota get -A`` output into rows (KB for STORAGE)."""
+    rows = []
+    for line in str(text or '').splitlines():
+        line = line.strip()
+        if not line or line.lower().startswith('username'):
+            continue
+        match = DOVEADM_QUOTA_RE.match(line)
+        if not match:
+            continue
+        email, _name, kind, raw_used, raw_limit, percent = match.groups()
+        if '@' not in email:
+            continue
+
+        def number(raw):
+            if raw in ('-', '', '?'):
+                return None
+            try:
+                return max(0, int(float(raw)))
+            except ValueError:
+                return None
+        used = number(raw_used)
+        limit = number(raw_limit)
+        value = None
+        if used is not None and limit:
+            value = max(0, min(9999, round(used * 100 / limit)))
+        rows.append({'email': email.lower(), 'quota_name': _name,
+                     'type': kind, 'used_kb': used, 'limit_kb': limit,
+                     'percent': value})
+    return rows
+
+
+# Local recursive resolver for rspamd only (installed by
+# cloudpanel-mail-resolver). DNSBLs such as Spamhaus answer 127.255.255.254
+# ("blocked") to queries relayed through public resolvers like 1.1.1.1, which
+# silently turns every RBL/URIBL check into a no-op.
+RSPAMD_RESOLVER_CONF = '/etc/unbound/unbound.conf.d/katman-rspamd.conf'
+RSPAMD_RESOLVER = '127.0.0.1:5335'
+RSPAMD_REDIS = '127.0.0.1:6379'
+# Written by cloudpanel-mail-limit: per-site / per-SASL-user sending limits.
+RSPAMD_RATELIMIT_CONF = '/etc/rspamd/local.d/ratelimit.conf'
+NO_ACTION = 999
+
+
+def outgoing_limit_on() -> bool:
+    """rspamd also enforces the outgoing rate limits, so it has to run (and
+    stay a milter) while they are on, whatever the spam filter switch says."""
+    try:
+        text = Path(RSPAMD_RATELIMIT_CONF).read_text(encoding='utf-8')
+    except OSError:
+        return False
+    return not re.search(r'^\s*enabled\s*=\s*false\s*;', text, re.MULTILINE)
+
+
+RSPAMD_LOCAL_LUA = '/etc/rspamd/rspamd.local.lua'
+# Postfix checks the envelope sender only; people read the From header, and the
+# DKIM signature follows it. Runs whatever the spam filter switch says.
+RSPAMD_FROM_RULE = """-- Managed by cloudpanel-mail-helper -- do not edit by hand.
+-- An authenticated account may only write its own address in the From header:
+-- its login, or the envelope sender Postfix has already matched to the login.
+rspamd_config:register_symbol({
+  name = 'KATMAN_FROM_MISMATCH',
+  type = 'prefilter',
+  priority = 9,
+  callback = function(task)
+    local user = task:get_user()
+    if not user or user == '' then return end
+    local headers = task:get_header_full('From')
+    if not headers or #headers == 0 then return end
+    local own = { [user:lower()] = true }
+    local envelope = task:get_from('smtp')
+    if envelope and envelope[1] and envelope[1].addr and envelope[1].addr ~= '' then
+      own[envelope[1].addr:lower()] = true
+    end
+    local from = task:get_from({'mime', 'orig'})
+    local ok = #headers == 1 and from ~= nil and #from > 0
+    for _, item in ipairs(from or {}) do
+      if not own[(item.addr or ''):lower()] then ok = false end
+    end
+    if not ok then
+      task:insert_result('KATMAN_FROM_MISMATCH', 0.0)
+      task:set_pre_result('reject', 'From address is not owned by ' .. user)
+    end
+  end,
+})
+"""
+
+
+def rspamd_backends() -> dict:
+    """What this host offers rspamd: the local resolver and Redis."""
+    return {
+        'resolver': RSPAMD_RESOLVER if os.path.exists(RSPAMD_RESOLVER_CONF) else '',
+        'redis': RSPAMD_REDIS if shutil.which('redis-server') else '',
+    }
+
+
+def render_rspamd(spam: dict, milter_port: int = 11332,
+                  resolver: str = '', redis: str = '') -> dict:
+    """Exact rspamd local.d files. Only called when rspamd is installed.
+
+    ``resolver`` (host:port) points rspamd's DNS at the local recursive
+    resolver; ``redis`` (host:port) enables the Redis-backed modules, Bayes
+    first (without servers the classifier errors on every message).
+
+    With the global filter off, rspamd may still run for the outgoing rate
+    limit (``outgoing_limit_on``): no score triggers an action, no headers, no
+    greylisting, no virus scan and no autolearning. The limiter's soft reject
+    is a pre-result and does not depend on these thresholds.
+    """
+    spam = spam or {}
+    enabled = bool(spam.get('enabled'))
+    if spam.get('enabled') is False:
+        spam = dict(spam, greylist=False, clamav=False)
+    spam_threshold = float(spam.get('spam_threshold') or 6.0)
+    reject_threshold = float(spam.get('reject_threshold') or 15.0)
+    quarantine = bool(spam.get('quarantine'))
+    if quarantine:
+        # Quarantine mode never rejects at SMTP time; clients move on header.
+        reject_threshold = 999.0
+    disabled = [str(item).lower() for item in
+                (spam.get('disabled_domains') or []) if item]
+    settings = ['# Managed by cloudpanel-mail-helper -- do not edit by hand.']
+    for index, domain in enumerate(disabled):
+        settings.append('  domain_%d {' % index)
+        settings.append('    priority = high;')
+        settings.append('    rcpt = %s;' % sieve_quote('@' + domain))
+        settings.append('    apply {')
+        # Every action: one left out keeps its global threshold.
+        settings.append('      actions { reject = 999; add_header = 999; '
+                        'rewrite_subject = 999; greylist = 999; }')
+        settings.append('    }')
+        settings.append('  }')
+    antivirus = ['# Managed by cloudpanel-mail-helper -- do not edit by hand.']
+    if spam.get('clamav'):
+        antivirus.extend([
+            'clamav {',
+            '  servers = "127.0.0.1:3310";',
+            '  symbol = "CLAM_VIRUS";',
+            '  type = "clamav";',
+            '  action = "reject";',
+            '  attachments = true;',
+            '  scan_mime_parts = true;',
+            '}',
+        ])
+    else:
+        antivirus.append('# ClamAV module disabled (memory guard / default off).')
+    neutral = spam.get('enabled') is False
+    if neutral:
+        actions = ''.join('%s = %d;\n' % (name, NO_ACTION) for name in
+                          ('reject', 'add_header', 'greylist', 'rewrite_subject'))
+        milter_headers = 'enabled = false;\n'
+    else:
+        actions = ('reject = %.1f;\nadd_header = %.1f;\ngreylist = 4.0;\n'
+                   # Files to Junk as well, so never below the chosen threshold.
+                   'rewrite_subject = %.1f;\n'
+                   % (reject_threshold, spam_threshold, max(10.0, spam_threshold)))
+        milter_headers = (
+            'extended_spam_headers = true;\n'
+            'skip_local = false;\nskip_authenticated = false;\n'
+            'use = ["x-spam-status", "x-spamd-result", "x-spam-level"];\n')
+    dns = 'dns { timeout = 2s; retransmits = 2; }\n'
+    if resolver:
+        dns = ('dns { nameserver = ["%s"]; timeout = 2s; retransmits = 2; }\n'
+               % resolver)
+    redis_conf = '# Managed by cloudpanel-mail-helper -- do not edit by hand.\n'
+    bayes = '# Managed by cloudpanel-mail-helper -- do not edit by hand.\n'
+    if redis:
+        redis_conf += 'servers = "%s";\n' % redis
+        # Learn from clear verdicts only; Bayes scores once each class has
+        # its minimum number of learned messages.
+        bayes += 'backend = "redis";\n'
+        if not neutral:
+            bayes += 'autolearn = [-2.0, %.1f];\n' % max(12.0, spam_threshold)
+    else:
+        redis_conf += '# Redis not installed: Redis-backed modules stay off.\n'
+        bayes += '# Redis not installed: Bayes has no backend.\n'
+    return {
+        RSPAMD_LOCAL_LUA: RSPAMD_FROM_RULE,
+        '/etc/rspamd/local.d/options.inc':
+            '# Managed by cloudpanel-mail-helper -- do not edit by hand.\n'
+            + dns,
+        '/etc/rspamd/local.d/redis.conf': redis_conf,
+        '/etc/rspamd/local.d/classifier-bayes.conf': bayes,
+        '/etc/rspamd/local.d/actions.conf':
+            '# Managed by cloudpanel-mail-helper -- do not edit by hand.\n'
+            + actions,
+        '/etc/rspamd/local.d/greylist.conf':
+            '# Managed by cloudpanel-mail-helper -- do not edit by hand.\n'
+            'enabled = %s;\n' % ('true' if spam.get('greylist') else 'false'),
+        '/etc/rspamd/local.d/milter_headers.conf':
+            '# Managed by cloudpanel-mail-helper -- do not edit by hand.\n'
+            + milter_headers,
+        '/etc/rspamd/local.d/worker-proxy.inc':
+            '# Managed by cloudpanel-mail-helper -- do not edit by hand.\n'
+            'bind_socket = "127.0.0.1:%d";\nmilter = yes;\n' % int(milter_port),
+        '/etc/rspamd/local.d/dkim_signing.conf':
+            '# Managed by cloudpanel-mail-helper -- do not edit by hand.\n'
+            '# OpenDKIM owns signing; rspamd must not add a second signature.\n'
+            'enabled = false;\n',
+        '/etc/rspamd/local.d/antivirus.conf': '\n'.join(antivirus) + '\n',
+        '/etc/rspamd/local.d/settings.conf': '\n'.join(settings) + '\n',
+        '/etc/rspamd/local.d/logging.inc':
+            '# Managed by cloudpanel-mail-helper -- do not edit by hand.\n'
+            'type = "syslog";\nlevel = "%s";\n' % ('info' if enabled else 'error'),
+    }
+
+
+def webmail_nginx_config(domain: str, port: int, public_port: int,
+                         cert: str, key: str, upstream_port: int,
+                         public: bool = False, acme_root: str = '') -> str:
+    """One SNI vhost per domain, all proxied to the single webmail container.
+
+    dev: loopback-only TLS listener on ``public_port``.
+    public: ports 80 (ACME HTTP-01 + redirect) and 443 like any site; the
+    http-level ModSecurity engine is inherited.
+    """
+    domain = valid_domain(domain)
+    host = 'webmail.' + domain
+    proxy = ('  location / {\n'
+             '    proxy_pass http://127.0.0.1:%d;\n'
+             '    proxy_http_version 1.1;\n'
+             '    proxy_set_header Host $host;\n'
+             '    proxy_set_header X-Real-IP $remote_addr;\n'
+             '    proxy_set_header X-Forwarded-Proto $scheme;\n'
+             '    proxy_set_header X-Forwarded-For $remote_addr;\n'
+             '    proxy_read_timeout 120s;\n'
+             '  }\n' % int(upstream_port))
+    common = ('  server_name %s;\n'
+              '  ssl_certificate %s;\n'
+              '  ssl_certificate_key %s;\n'
+              '  ssl_protocols TLSv1.2 TLSv1.3;\n'
+              '  client_max_body_size 30m;\n'
+              '  add_header X-Content-Type-Options nosniff always;\n'
+              '  add_header Referrer-Policy same-origin always;\n'
+              % (host, cert, key))
+    if public:
+        if not acme_root.startswith('/'):
+            raise HelperError('bad_input', 'acme webroot must be absolute')
+        return ('# BEGIN cloudpanel webmail %s (managed; do not edit)\n'
+                'server {\n'
+                '  listen 80;\n'
+                '  listen [::]:80;\n'
+                '  server_name %s;\n'
+                '  location ^~ /.well-known/acme-challenge/ {\n'
+                '    root %s;\n'
+                '    default_type text/plain;\n'
+                '  }\n'
+                '  location / { return 301 https://$host$request_uri; }\n'
+                '}\n'
+                'server {\n'
+                '  listen 443 ssl;\n'
+                '  listen [::]:443 ssl;\n'
+                '  http2 on;\n'
+                '%s'
+                '  add_header Strict-Transport-Security "max-age=31536000" always;\n'
+                '%s'
+                '}\n'
+                '# END cloudpanel webmail %s\n'
+                % (domain, host, acme_root, common, proxy, domain))
+    return ('# BEGIN cloudpanel webmail %s (managed; do not edit)\n'
+            'server {\n'
+            '  listen 127.0.0.1:%d ssl;\n'
+            '  listen [::1]:%d ssl;\n'
+            '%s'
+            '  ssl_session_cache shared:cp_webmail:1m;\n'
+            '%s'
+            '}\n'
+            '# END cloudpanel webmail %s\n'
+            % (domain, int(public_port), int(public_port), common, proxy, domain))
+
+
+def webmail_engine(image: str) -> str:
+    return 'snappymail' if 'snappymail' in str(image or '') else 'roundcube'
+
+
+def _pinned(image: str, port: int):
+    if '@sha256:' not in str(image or ''):
+        raise HelperError('bad_input', 'webmail image must be pinned by digest')
+    if not 1 <= int(port) <= 65535:
+        raise HelperError('bad_input', 'webmail port is invalid')
+
+
+def snappymail_run_args(image: str, name: str, port: int, data_dir: str):
+    _pinned(image, port)
+    return ['run', '-d', '--name', name, '--restart', 'unless-stopped',
+            '-p', '127.0.0.1:%d:8888' % int(port),
+            '-v', data_dir + ':/var/lib/snappymail',
+            '-e', 'SNAPPYMAIL_IMAP_HOST=mail', image]
+
+
+def roundcube_run_args(image: str, name: str, port: int, data_dir: str,
+                       config_dir: str, log_dir: str, mail_host: str):
+    """Shared Roundcube: unprivileged, no capabilities, writable only db/logs/tmp.
+
+    The code tree lives in the read-only image layer, so a webmail compromise
+    cannot persist PHP across a restart. IMAP/SMTP go to the public mail
+    hostname over verified TLS; nothing about mail storage is mounted.
+    """
+    _pinned(image, port)
+    mail_host = hostname(mail_host)
+    return ['run', '-d', '--name', name, '--restart', 'unless-stopped',
+            '--read-only', '--cap-drop', 'ALL',
+            '--security-opt', 'no-new-privileges',
+            '--memory', '384m', '--memory-swap', '384m',
+            '--pids-limit', '256', '--cpus', '1',
+            # The entrypoint copies the code from the image into /var/www/html
+            # on every start: a tmpfs, so nothing written there survives.
+            '--tmpfs', '/var/www/html:rw,exec,nosuid,nodev,uid=33,gid=33,mode=0755,size=96m',
+            '--tmpfs', '/tmp:rw,noexec,nosuid,nodev,uid=33,gid=33,mode=1777,size=64m',
+            '--tmpfs', '/run:rw,noexec,nosuid,nodev,uid=33,gid=33,mode=0755,size=8m',
+            '-p', '127.0.0.1:%d:8000' % int(port),
+            '-v', data_dir + '/db:/var/roundcube/db',
+            '-v', config_dir + ':/var/roundcube/config:ro',
+            '-v', config_dir + '/php.ini:/usr/local/etc/php/conf.d/zz-cloudpanel.ini:ro',
+            '-v', log_dir + ':/var/roundcube/logs',
+            '-e', 'ROUNDCUBEMAIL_DEFAULT_HOST=ssl://' + mail_host,
+            '-e', 'ROUNDCUBEMAIL_DEFAULT_PORT=993',
+            '-e', 'ROUNDCUBEMAIL_SMTP_SERVER=tls://' + mail_host,
+            '-e', 'ROUNDCUBEMAIL_SMTP_PORT=587',
+            '-e', 'ROUNDCUBEMAIL_DB_TYPE=sqlite',
+            '-e', 'ROUNDCUBEMAIL_SKIN=elastic',
+            # markasjunk: "Spam" / "Not spam" move to/from Junk; Dovecot
+            # imapsieve turns that move into rspamd learn_spam/learn_ham.
+            '-e', 'ROUNDCUBEMAIL_PLUGINS=archive,zipdownload,managesieve,markasjunk',
+            '-e', 'ROUNDCUBEMAIL_UPLOAD_MAX_FILESIZE=25M',
+            '-e', 'ROUNDCUBEMAIL_ASPELL_DICTS=',
+            image]
+
+
+ROUNDCUBE_PHP_INI = ('; Managed by cloudpanel-mail-helper\n'
+                     'upload_max_filesize = 25M\npost_max_size = 30M\n'
+                     'memory_limit = 128M\nexpose_php = Off\n')
+
+
+def roundcube_config(des_key: str, product: str = 'Webmail',
+                     mail_host: str = '') -> str:
+    """Extra config the image includes from /var/roundcube/config/*.php."""
+    if not re.fullmatch(r'[A-Za-z0-9]{24}', des_key or ''):
+        raise HelperError('bad_input', 'des_key must be 24 alphanumerics')
+    sieve = ''
+    if mail_host:
+        # Filters only: the out-of-office reply is the panel's (sieve_before),
+        # so the Roundcube vacation tab stays off to avoid double replies.
+        sieve = ("$config['managesieve_host'] = 'tls://%s';\n"
+                 "$config['managesieve_port'] = %d;\n"
+                 "$config['managesieve_conn_options'] = ['ssl' => ['verify_peer' => true, 'verify_peer_name' => true]];\n"
+                 "$config['managesieve_vacation'] = 0;\n"
+                 "$config['managesieve_forward'] = 0;\n"
+                 "$config['managesieve_raw_editor'] = false;\n"
+                 "$config['managesieve_script_name'] = 'roundcube';\n"
+                 % (hostname(mail_host), MANAGESIEVE_PORT))
+    return ("<?php\n// Managed by cloudpanel-mail-helper -- do not edit.\n"
+            "$config['des_key'] = '%s';\n"
+            "$config['product_name'] = '%s';\n"
+            "$config['username_domain_forced'] = false;\n"
+            "$config['login_lc'] = 2;\n"
+            "$config['login_rate_limit'] = 3;\n"
+            "$config['log_driver'] = 'file';\n"
+            "$config['log_dir'] = '/var/roundcube/logs/';\n"
+            "$config['log_logins'] = true;\n"
+            "$config['log_session'] = false;\n"
+            "$config['proxy_whitelist'] = ['127.0.0.1', '172.17.0.1'];\n"
+            "$config['use_https'] = true;\n"
+            "$config['session_lifetime'] = 30;\n"
+            "$config['ip_check'] = true;\n"
+            "$config['enable_installer'] = false;\n"
+            "$config['display_product_info'] = 0;\n"
+            "$config['imap_conn_options'] = ['ssl' => ['verify_peer' => true, 'verify_peer_name' => true]];\n"
+            "$config['smtp_conn_options'] = ['ssl' => ['verify_peer' => true, 'verify_peer_name' => true]];\n"
+            "$config['smtp_user'] = '%%u';\n"
+            "$config['smtp_pass'] = '%%p';\n"
+            # Same folder Dovecot files spam into (special-use Junk).
+            "$config['junk_mbox'] = 'Junk';\n"
+            "$config['markasjunk_learning_driver'] = null;\n"
+            % (des_key, product.replace("'", ''))) + sieve
+
+
+def render_all(conf: dict, db: DB, st: dict, domains: list) -> dict:
+    """Pure function: absolute path -> (content, mode, owner). No filesystem writes."""
+    tpl = lambda name: read_template(conf, name)
+    generated = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+    public = st['mode'] == 'public'
+    cert_ok = (os.path.exists(st['tls_cert']) and os.path.exists(st['tls_key']))
+    if public and not cert_ok:
+        raise HelperError('tls_missing', 'public mode requires TLS cert and key')
+    # Dev keeps every listener on loopback but still needs submission (587,
+    # STARTTLS+SASL) and IMAPS (993) so the panel and the E2E verifier can
+    # exercise the same code path as public. Use the local snakeoil pair when
+    # no managed certificate is present; the milter is loopback-only either way.
+    main_cert, main_key = st['tls_cert'], st['tls_key']
+    if not cert_ok:
+        snake = ('/etc/ssl/certs/ssl-cert-snakeoil.pem',
+                 '/etc/ssl/private/ssl-cert-snakeoil.key')
+        if os.path.exists(snake[0]) and os.path.exists(snake[1]):
+            main_cert, main_key = snake
+            cert_ok = True
+    ssl = 'yes' if cert_ok else 'no'
+    ssl_lines = ('ssl_cert = <%s\nssl_key = <%s' % (main_cert, main_key)
+                 if cert_ok else '')
+    sieve_ok = bool(shutil.which('sievec'))
+    managesieve_ok = sieve_ok and os.path.exists(MANAGESIEVE_BINARY)
+    learn_ok = sieve_ok and imapsieve_available()
+    pop3_ok = os.path.exists(POP3_BINARY)
+    spam = {}
+    try:
+        getter = getattr(db, 'spam_settings', None)
+        spam = getter() if getter else {}
+    except (HelperError, AttributeError):
+        spam = {}
+    rspamd_on = bool(shutil.which('rspamd')) and (
+        bool(spam.get('enabled')) or outgoing_limit_on())
+    milters = ['inet:127.0.0.1:%d' % conf['milter_port']]
+    if rspamd_on:
+        milters.append('inet:127.0.0.1:%d' % conf['rspamd_milter_port'])
+    milter = ', '.join(milters)
+
+    relay = ''
+    if st['relayhost']:
+        relay = '[%s]:%d' % (st['relayhost'], st['relay_port'])
+    # Postfix spells "every IPv4 address" as `all`; it rejects 0.0.0.0. Dovecot
+    # uses `*`. Keep the internal bind value for validation and map it here.
+    inet_value = ('all' if st['bind_address'] in ('0.0.0.0', '*')
+                  else st['bind_address']) if public else 'loopback-only'
+    dovecot_listen = ('*' if st['bind_address'] in ('0.0.0.0', '*')
+                      else st['bind_address']) if public else '127.0.0.1'
+    main_cf = tokens(tpl('main.cf'), {
+        'GENERATED_AT': generated,
+        'HOSTNAME': st['hostname'],
+        'MYDOMAIN': st['mydomain'],
+        'INET_INTERFACES': inet_value,
+        'RELAYHOST': relay,
+        'RELAY_TLS_LEVEL': 'encrypt' if st['relay_tls'] else 'may',
+        'RELAY_WRAP': st.get('relay_wrap', 'no'),
+        'MESSAGE_SIZE_LIMIT': st['message_size_limit_mb'] * 1024 * 1024,
+        'MAX_CONNECTIONS': st['max_connections'],
+        'TLS_CERT': main_cert,
+        'TLS_KEY': main_key,
+        'MILTERS': milter,
+    })
+    # An account writes only as itself: without this one mailbox could send, DKIM
+    # signed, as an address of any other customer on the server.
+    own_sender = (' -o smtpd_sender_login_maps=pgsql:/etc/postfix/pgsql-sender-login-maps.cf'
+                  ' -o smtpd_sender_restrictions=reject_sender_login_mismatch')
+    if public:
+        smtp = ('smtp      inet  n       -       n       -       -       smtpd '
+                '-o syslog_name=postfix/smtp '
+                '-o smtpd_sasl_auth_enable=no')
+        submission = ('submission inet n       -       n       -       -       smtpd '
+                      '-o syslog_name=postfix/submission '
+                      '-o smtpd_tls_security_level=encrypt '
+                      '-o smtpd_tls_auth_only=yes '
+                      '-o smtpd_sasl_auth_enable=yes '
+                      '-o smtpd_relay_restrictions=permit_sasl_authenticated,reject' + own_sender)
+        smtps = ('smtps     inet  n       -       n       -       -       smtpd '
+                 '-o syslog_name=postfix/smtps '
+                 '-o smtpd_tls_wrappermode=yes '
+                 '-o smtpd_tls_auth_only=yes '
+                 '-o smtpd_sasl_auth_enable=yes '
+                 '-o smtpd_relay_restrictions=permit_sasl_authenticated,reject' + own_sender)
+    else:
+        smtp = ('127.0.0.1:smtp inet n  -       n       -       -       smtpd '
+                '-o syslog_name=postfix/smtp '
+                '-o smtpd_sasl_auth_enable=no')
+        submission = ('127.0.0.1:submission inet n - n     -       -       smtpd '
+                      '-o syslog_name=postfix/submission '
+                      '-o smtpd_tls_security_level=encrypt '
+                      '-o smtpd_tls_auth_only=yes '
+                      '-o smtpd_sasl_auth_enable=yes '
+                      '-o smtpd_relay_restrictions=permit_sasl_authenticated,reject' + own_sender)
+        smtps = '# smtps disabled in dev mode'
+    master_cf = tokens(tpl('master.cf'), {
+        'SMTP_LISTENER': smtp, 'SUBMISSION_LISTENER': submission, 'SMTPS_LISTENER': smtps})
+
+    password_query, user_query, iterate_query = mailbox_sql(db)
+    dovecot_sql = tokens(tpl('dovecot-sql.conf.ext'), {
+        'DB_NAME': st['db_name'],
+        'PASSWORD_QUERY': password_query,
+        'USER_QUERY': user_query,
+        'ITERATE_QUERY': iterate_query,
+    })
+    dovecot = tokens(tpl('dovecot.conf'), {
+        'DOVECOT_LISTEN': dovecot_listen,
+        'SSL': ssl,
+        'SSL_LINES': ssl_lines,
+        'DISABLE_PLAINTEXT': 'no' if not public else 'yes',
+        'IMAPS_PORT': 993 if cert_ok else 0,
+        'HOSTNAME': st['hostname'],
+        'SIEVE_LMTP': ' sieve' if sieve_ok else '',
+        'SIEVE_CONF': sieve_conf(sieve_ok, learn_ok),
+        'SIEVE_PROTOCOL': ' sieve' if managesieve_ok else '',
+        'MANAGESIEVE_SERVICE': managesieve_service(dovecot_listen, managesieve_ok),
+        'POP3_PROTOCOL': ' pop3' if pop3_ok else '',
+        'POP3_SERVICE': pop3_service(dovecot_listen, pop3_ok, cert_ok),
+        'IMAP_SIEVE': ' imap_sieve' if learn_ok else '',
+        'JUNK_AUTOEXPUNGE': JUNK_AUTOEXPUNGE,
+    })
+    opendkim = tokens(tpl('opendkim.conf'), {'MILTER_PORT': conf['milter_port']})
+
+    signing, keytable = [], []
+    for item in domains:
+        domain, selector = item['domain'], item['selector']
+        signing.append('*@%s %s._domainkey.%s' % (domain, selector, domain))
+        keytable.append('%s._domainkey.%s %s:%s:%s/%s/%s.private'
+                        % (selector, domain, domain, selector, conf['dkim_dir'], domain, selector))
+    trusted = ['127.0.0.1', '::1', 'localhost', st['hostname']]
+
+    files = {
+        '/etc/postfix/main.cf': (main_cf, 0o644, 'root:root'),
+        '/etc/postfix/master.cf': (master_cf, 0o644, 'root:root'),
+        '/etc/dovecot/dovecot.conf': (dovecot, 0o644, 'root:root'),
+        '/etc/dovecot/dovecot-sql.conf.ext': (dovecot_sql, 0o600, 'root:root'),
+        '/etc/opendkim.conf': (opendkim, 0o644, 'root:root'),
+        '/etc/opendkim/SigningTable': ('\n'.join(signing) + '\n', 0o644, 'root:opendkim'),
+        '/etc/opendkim/KeyTable': ('\n'.join(keytable) + '\n', 0o644, 'root:opendkim'),
+        '/etc/opendkim/TrustedHosts': ('\n'.join(trusted) + '\n', 0o644, 'root:opendkim'),
+    }
+    queries = postfix_map_queries(db)
+    map_paths = {
+        'domains': '/etc/postfix/pgsql-virtual-mailbox-domains.cf',
+        'mailboxes': '/etc/postfix/pgsql-virtual-mailbox-maps.cf',
+        'aliases': '/etc/postfix/pgsql-virtual-alias-maps.cf',
+        'suspended': '/etc/postfix/pgsql-suspended-domains.cf',
+        'senders': '/etc/postfix/pgsql-sender-login-maps.cf',
+    }
+    for name, query in queries.items():
+        body = ('# Managed by cloudpanel-mail-helper\nuser = cloudpanel-mail\n'
+                'hosts = /var/run/postgresql\ndbname = %s\n'
+                'query = %s\n' % (st['db_name'], query))
+        files[map_paths[name]] = (body, 0o640, 'root:postfix')
+    if shutil.which('rspamd'):
+        for path, content in render_rspamd(
+                spam, conf.get('rspamd_milter_port', 11332),
+                **rspamd_backends()).items():
+            files[path] = (content, 0o644, 'root:root')
+    files.update(global_sieve_files(sieve_ok, learn_ok))
+    return files
+
+
+# --------------------------------------------------------------------------- #
+# Filesystem helpers
+# --------------------------------------------------------------------------- #
+
+def ensure_dir(path: str, mode=0o755, owner=None):
+    Path(path).mkdir(parents=True, exist_ok=True)
+    os.chmod(path, mode)
+    if owner:
+        apply_owner(path, owner)
+
+
+def apply_owner(path: str, owner: str):
+    try:
+        user, group = owner.split(':', 1)
+        uid = pwd.getpwnam(user).pw_uid
+        gid = grp.getgrnam(group).gr_gid
+        os.chown(path, uid, gid)
+    except (KeyError, ValueError):
+        pass
+    except OSError:
+        # Non-root static tests: ownership is applied by the real root helper.
+        pass
+
+
+def snapshot(paths, backup_root: str) -> str:
+    """Copy only managed files; record which ones did not exist yet."""
+    stamp = time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())
+    dest = Path(backup_root) / stamp
+    suffix = 0
+    while dest.exists():
+        suffix += 1
+        dest = Path(backup_root) / ('%s-%d' % (stamp, suffix))
+    dest.mkdir(parents=True, exist_ok=False)
+    manifest = {'absent': []}
+    for path in paths:
+        src = Path(path)
+        if not src.exists():
+            manifest['absent'].append(str(src))
+            continue
+        target = dest / src.relative_to('/')
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, target, follow_symlinks=False)
+    (dest / 'manifest.json').write_text(json.dumps(manifest))
+    return str(dest)
+
+
+def write_tree(files: dict, backup_root: str):
+    backup = snapshot(sorted(files), backup_root)
+    for path, (content, mode, owner) in files.items():
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix='.%s.' % target.name, dir=str(target.parent))
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as fh:
+                fh.write(content)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.chmod(tmp, mode)
+            apply_owner(tmp, owner)
+            os.replace(tmp, target)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+    return backup
+
+
+def restore(backup: str):
+    root = Path(backup)
+    manifest = {'absent': []}
+    if (root / 'manifest.json').exists():
+        manifest = json.loads((root / 'manifest.json').read_text())
+    for absent in manifest.get('absent', []):
+        try:
+            os.unlink(absent)
+        except FileNotFoundError:
+            pass
+    for path in root.rglob('*'):
+        if path.is_dir() or path.name == 'manifest.json':
+            continue
+        rel = path.relative_to(root)
+        target = Path('/') / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.exists() or target.is_symlink():
+            target.unlink()
+        shutil.copy2(path, target, follow_symlinks=False)
+
+
+# --------------------------------------------------------------------------- #
+# Validation + reload
+# --------------------------------------------------------------------------- #
+
+def systemctl_active(service: str) -> bool:
+    proc = subprocess.run(['systemctl', 'is-active', '--quiet', service],
+                          capture_output=True, text=True)
+    return proc.returncode == 0
+
+
+def systemctl(service: str, action: str, timeout=60):
+    proc = subprocess.run(['systemctl', action, service], capture_output=True,
+                          text=True, timeout=timeout)
+    return proc.returncode, (proc.stderr or proc.stdout).strip()
+
+
+def validate(st: dict, conf: dict, domains: list) -> dict:
+    warnings = []
+    run(['postfix', 'check'], timeout=60)
+    dovecot = shutil.which('doveconf')
+    if dovecot:
+        run([dovecot, '-n', '-c', '/etc/dovecot/dovecot.conf'], timeout=60)
+    if shutil.which('opendkim-testkey'):
+        for item in domains:
+            key = Path(conf['dkim_dir']) / item['domain'] / ('%s.private' % item['selector'])
+            if not key.exists():
+                warnings.append('missing DKIM key for %s' % item['domain'])
+                continue
+            proc = run(['opendkim-testkey', '-d', item['domain'], '-s', item['selector'],
+                        '-k', str(key)], timeout=30, check=False)
+            if proc.returncode != 0:
+                msg = (proc.stderr or proc.stdout).strip().splitlines()
+                detail = msg[-1] if msg else 'unknown error'
+                # Never fatal: a new domain's key is published by the panel's DNS
+                # template only after mail is enabled (chicken-and-egg), and one
+                # domain must not block the config of every other domain. Mail
+                # is still signed; receivers verify once the TXT record is live.
+                warnings.append('opendkim-testkey %s: %s' % (item['domain'], detail[:200]))
+    return {'warnings': warnings}
+
+
+def dovecot_listener_signature(text: str) -> tuple:
+    """protocols + listener lines: a change there needs a restart, not a
+    reload (new POP3 listeners must actually be bound)."""
+    return tuple(line.strip() for line in str(text or '').splitlines()
+                 if re.match(r'\s*(protocols|listen|address|port|inet_listener)\b',
+                             line))
+
+
+def reload_services(dovecot_restart: bool = False):
+    reloaded = []
+    if systemctl_active('postfix'):
+        # master.cf changes the listener set (loopback <-> inet), and a plain
+        # `postfix reload` keeps the old sockets. A restart is required for the
+        # public/LAN transition to take effect.
+        systemctl('postfix', 'restart')
+        reloaded.append('postfix')
+    if systemctl_active('dovecot'):
+        systemctl('dovecot', 'restart' if dovecot_restart else 'reload')
+        reloaded.append('dovecot')
+    if systemctl_active('opendkim'):
+        systemctl('opendkim', 'restart')
+        reloaded.append('opendkim')
+    return reloaded
+
+
+# 110/995: POP3 (STARTTLS) and POP3S, next to IMAP 143/993.
+MAIL_PORTS = (25, 143, 993, 587, 465, 110, 995)
+
+
+def sync_firewall(conf, mode: str, source: str = ''):
+    """Public mode publishes exactly the mail ports; dev removes only those.
+
+    With ``firewall_source`` (a CIDR such as ``10.20.55.0/24``) the rules are
+    source-restricted instead of world-open. This is the LAN rehearsal mode:
+    the listeners bind 0.0.0.0 but only the listed network can reach them.
+    """
+    if not shutil.which('ufw'):
+        return {'changed': False, 'reason': 'ufw missing'}
+    source = (source or '').strip()
+    try:
+        status = run(['ufw', 'status'], timeout=30, check=False).stdout
+    except (OSError, subprocess.SubprocessError):
+        return {'changed': False, 'reason': 'ufw status failed'}
+    changed = []
+    if mode == 'public':
+        for port in MAIL_PORTS:
+            # Never leave a world-open rule behind when a source is configured.
+            if source and re.search(r'^%d/tcp\s+ALLOW\s+(Anywhere|::)' % port,
+                                    status, re.MULTILINE):
+                run(['ufw', 'delete', 'allow', '%d/tcp' % port],
+                    timeout=30, check=False)
+                changed.append(port)
+            if source:
+                if not re.search(r'^%d/tcp\s+ALLOW\s+%s'
+                                 % (port, re.escape(source)), status,
+                                 re.MULTILINE):
+                    run(['ufw', 'allow', 'from', source, 'to', 'any',
+                         'port', str(port), 'proto', 'tcp'], timeout=30,
+                        check=False)
+                    changed.append(port)
+            elif not re.search(r'^%d/tcp\b' % port, status, re.MULTILINE):
+                run(['ufw', 'allow', '%d/tcp' % port], timeout=30, check=False)
+                changed.append(port)
+    else:
+        for port in MAIL_PORTS:
+            removed = False
+            if source and re.search(r'^%d/tcp\s+ALLOW\s+%s'
+                                    % (port, re.escape(source)), status,
+                                    re.MULTILINE):
+                run(['ufw', 'delete', 'allow', 'from', source, 'to', 'any',
+                     'port', str(port), 'proto', 'tcp'], timeout=30,
+                    check=False)
+                removed = True
+            if re.search(r'^%d/tcp\s+ALLOW\s+(Anywhere|::)' % port, status,
+                         re.MULTILINE):
+                run(['ufw', 'delete', 'allow', '%d/tcp' % port],
+                    timeout=30, check=False)
+                removed = True
+            if removed:
+                changed.append(port)
+    ensure_dir(conf['state_dir'], 0o750)
+    (Path(conf['state_dir']) / 'firewall.mode').write_text(mode + '\n')
+    return {'changed': bool(changed), 'mode': mode, 'ports': changed}
+
+
+SIEVE_UFW_COMMENT = 'katman webmail sieve'
+
+
+def sync_sieve_firewall(mode: str, enabled: bool):
+    """4190 is open only to the webmail bridge (docker0), never the internet
+    or the customer runtime bridge."""
+    if not shutil.which('ufw'):
+        return {'changed': False, 'reason': 'ufw missing'}
+    try:
+        status = run(['ufw', 'status'], timeout=30, check=False).stdout
+    except (OSError, subprocess.SubprocessError):
+        return {'changed': False, 'reason': 'ufw status failed'}
+    present = SIEVE_UFW_COMMENT in status
+    rule = ['allow', 'in', 'on', 'docker0', 'to', 'any', 'port',
+            str(MANAGESIEVE_PORT), 'proto', 'tcp']
+    want = mode == 'public' and enabled
+    if want and not present:
+        run(['ufw'] + rule + ['comment', SIEVE_UFW_COMMENT], timeout=30, check=False)
+        return {'changed': True, 'sieve': 'added'}
+    if not want and present:
+        run(['ufw', 'delete'] + rule, timeout=30, check=False)
+        return {'changed': True, 'sieve': 'removed'}
+    return {'changed': False}
+
+
+def config_fingerprint(files: dict) -> str:
+    digest = hashlib.sha256()
+    for path in sorted(files):
+        digest.update(path.encode())
+        digest.update(files[path][0].encode())
+    return digest.hexdigest()
+
+
+# --------------------------------------------------------------------------- #
+# Verbs
+# --------------------------------------------------------------------------- #
+
+def _apply(conf, db: DB, payload: dict, domains_override=None, allow_reload=True):
+    st = resolve_settings(conf, db, payload)
+    domains = db.domains() if domains_override is None else list(domains_override)
+    files = render_all(conf, db, st, domains)
+    try:
+        before = Path('/etc/dovecot/dovecot.conf').read_text(encoding='utf-8')
+    except OSError:
+        before = ''
+    dovecot_restart = (dovecot_listener_signature(before) != dovecot_listener_signature(
+        files.get('/etc/dovecot/dovecot.conf', ('',))[0]))
+    backup = write_tree(files, conf['backup_dir'])
+    generic = Path('/etc/postfix/generic')
+    if not generic.exists():
+        generic.write_text('# Managed by cloudpanel-mail-helper\n')
+        os.chmod(generic, 0o644)
+        if shutil.which('postmap'):
+            run(['postmap', str(generic)], timeout=60, check=False)
+    ensure_sni_table(conf)
+    try:
+        result = validate(st, conf, domains)
+    except Exception:
+        restore(backup)
+        raise
+    try:
+        result['warnings'].extend(compile_global_sieve(files))
+    except (OSError, subprocess.SubprocessError):
+        result['warnings'].append('sievec failed')
+    if allow_reload:
+        reload_services(dovecot_restart)
+    firewall = sync_firewall(conf, st['mode'], st.get('firewall_source', ''))
+    firewall['managesieve'] = sync_sieve_firewall(
+        st['mode'], bool(shutil.which('sievec')) and os.path.exists(MANAGESIEVE_BINARY))
+    try:
+        migrated = migrate_legacy_vacations(conf)
+    except OSError:
+        migrated = 0
+    fp = config_fingerprint(files)
+    ensure_dir(conf['state_dir'], 0o750)
+    Path(conf['state_dir'], 'config.sha256').write_text(fp + '\n')
+    return {'status': 'ok', 'mode': st['mode'], 'hostname': st['hostname'],
+            'relayhost': ('[%s]:%d' % (st['relayhost'], st['relay_port'])
+                          if st['relayhost'] else ''),
+            'bind_address': st['bind_address'], 'domains': len(domains),
+            'files': len(files), 'warnings': result['warnings'],
+            'db_error': st.get('db_error'), 'backup': backup,
+            'firewall': firewall, 'fingerprint': fp[:16],
+            'vacations_migrated': migrated}
+
+
+def do_apply(conf, db: DB, payload: dict, allow_reload=True):
+    return _apply(conf, db, payload, allow_reload=allow_reload)
+
+
+def do_sync(conf, db: DB, payload: dict):
+    """API inventory -> signing tables. Falls back to the database."""
+    domains = None
+    raw = payload.get('domains')
+    if isinstance(raw, list):
+        domains = []
+        for item in raw:
+            if not isinstance(item, dict) or not item.get('domain'):
+                continue
+            if item.get('active') is False:
+                continue
+            domains.append({'domain': valid_domain(item['domain']),
+                            'selector': valid_selector(item.get('dkim_selector') or 'mail')})
+    # The API refuses a change that closes a loop. A loop that already exists
+    # belongs to one tenant and only mail to its addresses fails (Postfix stops
+    # at its nesting limit): report it, never block everybody else's sync.
+    looped = graph_has_cycle(db.forward_graph())
+    result = _apply(conf, db, {}, domains_override=domains)
+    if looped:
+        result.setdefault('warnings', []).append(
+            'alias/forwarder graph contains a cycle')
+    return result
+
+
+def _dkim_public_key(conf, domain, selector):
+    txt = Path(conf['dkim_dir']) / domain / ('%s.txt' % selector)
+    try:
+        raw = txt.read_text(encoding='utf-8')
+    except OSError:
+        return ''
+    parts = re.findall(r'"([^"]*)"', raw)
+    value = ''.join(parts) if parts else raw
+    match = re.search(r'p=([A-Za-z0-9+/=]+)', value)
+    return match.group(1) if match else ''
+
+
+def do_status(conf, db: DB):
+    desired_map = {}
+    try:
+        desired_map = db.service_desired()
+    except HelperError:
+        pass
+    services = {}
+    for name in SERVICES:
+        active = systemctl_active(name)
+        desired = desired_map.get(name, {}).get('desired')
+        state = 'active' if active else 'inactive'
+        services[name] = {'active': active, 'actual': state, 'desired': desired}
+        if desired is None:
+            continue
+        try:
+            db.service_update(name, desired, state,
+                              None if active or desired is False else 'inactive')
+        except HelperError:
+            pass
+    stack_active = all(item['active'] for item in services.values())
+    stack_state = 'active' if stack_active else 'inactive'
+    services['stack'] = {'active': stack_active, 'actual': stack_state,
+                         'desired': desired_map.get('stack', {}).get('desired')}
+    if services['stack']['desired'] is not None:
+        try:
+            db.service_update('stack', services['stack']['desired'], stack_state,
+                              None if stack_active else 'inactive')
+        except HelperError:
+            pass
+
+    rss = {}
+    for name in SERVICES:
+        rss[name] = 0
+        try:
+            out = subprocess.run(['systemctl', 'show', '-p', 'MainPID', '--value', name],
+                                 capture_output=True, text=True, timeout=10).stdout.strip()
+            pid = int(out or 0)
+            if not pid and name == 'postfix':
+                found = subprocess.run(['pidof', 'master'], capture_output=True,
+                                       text=True, timeout=10).stdout.split()
+                pid = int(found[0]) if found else 0
+            if pid:
+                with open('/proc/%d/status' % pid, 'r', encoding='utf-8') as fh:
+                    for line in fh:
+                        if line.startswith('VmRSS:'):
+                            rss[name] = int(line.split()[1])
+                            break
+        except (ValueError, OSError):
+            rss[name] = 0
+
+    mailboxes = {}
+    try:
+        for address in db.mailbox_addresses()[:500]:
+            email = '%s@%s' % (address['local_part'], address['domain'])
+            path = Path(conf['vmail_home']) / address['domain'] / address['local_part']
+            used = None
+            try:
+                lines = (path / 'dovecot-quota').read_text().split()
+                if 'priv/quota/storage' in lines:
+                    used = int(lines[lines.index('priv/quota/storage') + 1])
+            except (OSError, ValueError):
+                used = None
+            if used is None:
+                try:
+                    size = subprocess.run(['du', '-sk', str(path)], capture_output=True,
+                                          text=True, timeout=2).stdout.split()
+                    used = (int(size[0]) * 1024) if size else 0
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    used = 0
+            mailboxes[email] = {'used_mb': used // (1024 * 1024)}
+    except HelperError:
+        pass
+    disk = None
+    try:
+        usage = shutil.disk_usage(conf['vmail_home'])
+        disk = {'total_mb': usage.total // (1024 * 1024),
+                'used_mb': usage.used // (1024 * 1024),
+                'free_mb': usage.free // (1024 * 1024)}
+    except OSError:
+        pass
+    dkim = {}
+    try:
+        for item in db.domains():
+            key = _dkim_public_key(conf, item['domain'], item['selector'])
+            if key:
+                dkim[item['domain']] = {'selector': item['selector'], 'public_key': key}
+    except HelperError:
+        pass
+    spam = {'installed': bool(shutil.which('rspamd')),
+            'active': systemctl_active('rspamd'),
+            'clamav_installed': bool(shutil.which('clamd')),
+            'clamav_active': systemctl_active('clamav-daemon')}
+    webmail = {'docker': bool(shutil.which('docker'))}
+    try:
+        getter = getattr(db, 'webmail_settings', None)
+        settings = getter() if getter else {}
+        webmail.update({'enabled': bool(settings.get('enabled')),
+                        'domains': [item['domain'] for item in settings.get('domains', [])
+                                    if item.get('enabled')]})
+    except (HelperError, AttributeError):
+        pass
+    return {'status': 'ok', 'version': VERSION, 'services': services, 'rss_kb': rss,
+            'mailboxes': mailboxes, 'disk': disk, 'dkim': dkim,
+            'sieve': bool(shutil.which('sievec')), 'spam': spam,
+            'webmail': webmail}
+
+
+def do_service_state(conf, db: DB, payload: dict):
+    service = str(payload.get('service') or '').strip().lower()
+    if service not in STACK:
+        raise HelperError('bad_input', 'service must be one of %s' % ','.join(STACK))
+    if 'desired' not in payload:
+        raise HelperError('bad_input', 'desired is required')
+    desired = as_bool(payload['desired'], 'desired')
+    targets = SERVICES if service == 'stack' else (service,)
+    # Remember the requested (desired) state so a failed start can be reverted
+    # instead of leaving the database claiming a state we never reached.
+    try:
+        known = db.service_desired()
+    except HelperError:
+        known = {}
+    previous = {name: bool((known.get(name) or {}).get('desired')) for name in targets}
+    results = {}
+    started = []
+    failure = None
+    for name in targets:
+        was_active = systemctl_active(name)
+        if desired:
+            rc, err = systemctl(name, 'enable')
+            rc2, err2 = systemctl(name, 'start')
+            active = systemctl_active(name)
+            error = None if active else (err2 or err or 'failed to start')
+            if active and not was_active:
+                started.append(name)
+        else:
+            systemctl(name, 'stop')
+            systemctl(name, 'disable')
+            active = systemctl_active(name)
+            error = 'still active' if active else None
+        state = 'active' if active else ('failed' if error else 'inactive')
+        db.service_update(name, desired, state, error)
+        results[name] = {'desired': desired, 'actual': state, 'error': error}
+        if error and failure is None:
+            failure = '%s: %s' % (name, error)
+    if desired and failure is not None:
+        # Roll back only what this call started, then persist the truthful
+        # (pre-call) desired state with the error so the panel can surface it.
+        for name in reversed(started):
+            systemctl(name, 'stop')
+            systemctl(name, 'disable')
+        for name in targets:
+            actual = 'active' if systemctl_active(name) else 'inactive'
+            prev = previous.get(name, False)
+            result_error = results[name]['error']
+            err = None if (actual == 'active') == prev else (result_error or failure)
+            db.service_update(name, prev, actual, err)
+            results[name] = {'desired': prev, 'actual': actual, 'error': err}
+        if service == 'stack':
+            active = all(systemctl_active(name) for name in SERVICES)
+            db.service_update('stack', previous.get('stack', False),
+                              'active' if active else 'inactive', failure)
+        return {'status': 'degraded', 'service': service, 'desired': False,
+                'actual': 'inactive', 'results': results, 'error': failure}
+    overall = 'ok' if all(not value['error'] for value in results.values()) else 'degraded'
+    if service == 'stack':
+        states = [value['actual'] for value in results.values()]
+        actual = ('active' if all(state == 'active' for state in states)
+                  else ('failed' if any(state == 'failed' for state in states) else 'inactive'))
+        db.service_update('stack', desired, actual,
+                          None if actual == 'active' or not desired else 'degraded')
+    else:
+        actual = results[service]['actual']
+    spam = None
+    if service == 'stack' and desired:
+        try:
+            spam = _reconcile_spam(conf, db)
+        except HelperError as exc:
+            spam = {'error': exc.message}
+    return {'status': overall, 'service': service, 'desired': desired,
+            'actual': actual, 'results': results, 'spam': spam}
+
+
+def do_dkim(conf, db: DB, payload: dict):
+    domain = valid_domain(payload.get('domain'))
+    selector = valid_selector(payload.get('selector') or payload.get('dkim_selector') or 'mail')
+    keydir = Path(conf['dkim_dir']) / domain
+    ensure_dir(str(keydir), 0o750, 'opendkim:opendkim')
+    key = keydir / ('%s.private' % selector)
+    txt = keydir / ('%s.txt' % selector)
+    generated = False
+    if not key.exists():
+        fd, tmp = tempfile.mkstemp(prefix='dkim-', dir=str(keydir))
+        os.close(fd)
+        os.unlink(tmp)
+        run(['opendkim-genkey', '-b', '2048', '-s', selector, '-d', domain,
+             '-D', str(keydir)], timeout=120)
+        generated = True
+    os.chmod(key, 0o600)
+    apply_owner(str(key), 'opendkim:opendkim')
+    dns_value = ''
+    if txt.exists():
+        raw = txt.read_text(encoding='utf-8')
+        parts = re.findall(r'"([^"]*)"', raw)
+        if parts:
+            dns_value = ''.join(parts)
+        os.chmod(txt, 0o640)
+        apply_owner(str(txt), 'opendkim:opendkim')
+    public_key = ''
+    match = re.search(r'p=([A-Za-z0-9+/=]+)', dns_value)
+    if match:
+        public_key = match.group(1)
+    record = 'v=DKIM1; k=rsa; p=' + public_key if public_key else ''
+    return {
+        'status': 'ok', 'domain': domain, 'selector': selector,
+        'private_key': str(key), 'generated': generated, 'mode': '0600',
+        'dns_name': '%s._domainkey.%s' % (selector, domain), 'dns_type': 'TXT',
+        'dns_value': dns_value or 'v=DKIM1; k=rsa; p=<run opendkim-genkey>',
+        'public_key': public_key, 'p': public_key, 'record': record,
+        'spf': 'v=spf1 mx a -all',
+        'dmarc': 'v=DMARC1; p=quarantine; rua=mailto:postmaster@%s' % domain,
+    }
+
+
+def hash_password(password: str) -> str:
+    if not isinstance(password, str) or not 8 <= len(password) <= 256:
+        raise HelperError('bad_input', 'password must be 8..256 characters')
+    import crypt  # noqa: PLC0415 - present on Ubuntu 24.04 Python 3.12
+    salt = crypt.mksalt(crypt.METHOD_SHA512)
+    return '{SHA512-CRYPT}' + crypt.crypt(password, salt)
+
+
+def ensure_maildir(conf, domain, local):
+    base = Path(conf['vmail_home'])
+    dom = base / domain
+    home = dom / local
+    ensure_dir(str(base), 0o700, 'vmail:vmail')
+    ensure_dir(str(dom), 0o750, 'vmail:vmail')
+    for path in (home, home / 'Maildir', home / 'Maildir' / 'cur',
+                 home / 'Maildir' / 'new', home / 'Maildir' / 'tmp'):
+        ensure_dir(str(path), 0o700, 'vmail:vmail')
+
+
+def do_mailbox(conf, db: DB, payload: dict):
+    domain = valid_domain(payload.get('domain'))
+    local = valid_local(payload.get('local_part'))
+    quota = as_int(payload.get('quota_mb', 1024), 'quota_mb', 0, 102400)
+    active = as_bool(payload.get('active', True), 'active')
+    password = payload.get('password')
+    encoded = payload.get('password_crypt') or payload.get('password_hash')
+    if encoded:
+        encoded = str(encoded)
+        if not re.match(r'^\{[A-Z0-9-]+\}\$', encoded):
+            raise HelperError('bad_input', 'password_crypt must be a Dovecot scheme hash')
+    elif password is not None:
+        encoded = hash_password(password)
+    else:
+        raise HelperError('bad_input', 'password_crypt or password is required')
+    ensure_maildir(conf, domain, local)
+    # PostgreSQL rows belong to the control API; this verb only prepares the
+    # filesystem and returns the hash it accepted.
+    return {'status': 'ok', 'domain': domain, 'local_part': local,
+            'quota_mb': quota, 'active': active, 'stored': False,
+            'email': local + '@' + domain,
+            'maildir': str(Path(conf['vmail_home']) / domain / local / 'Maildir')}
+
+
+TRASH = '.deleted'
+_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+
+def _remove_entry(dir_fd, name) -> bool:
+    """Delete one entry below ``dir_fd`` without following any symlink."""
+    try:
+        info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+        if stat.S_ISDIR(info.st_mode):
+            shutil.rmtree(name, dir_fd=dir_fd)
+        else:
+            os.unlink(name, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return True
+    except OSError as exc:
+        log('mail data not fully removed, reconcile retries (%s)' % type(exc).__name__)
+        return False
+    return True
+
+
+def destroy_mail_tree(conf, domain, local=None) -> bool:
+    """Permanently delete a mailbox home or a whole mail domain directory.
+
+    Delete = destroy, nothing is archived (user decision). The tree first
+    leaves its live path with one rename, so a mailbox created later with the
+    same address starts empty even if the removal is interrupted; reconcile
+    empties leftovers. The tree is owned by vmail, so root walks it by
+    directory descriptor and never through a symlink."""
+    opened = []
+
+    def open_dir(name, parent=None):
+        fd = os.open(name, _DIR_FLAGS, dir_fd=parent)
+        opened.append(fd)
+        return fd
+    try:
+        root = open_dir(conf['vmail_home'])
+        parent = root if local is None else open_dir(domain, root)
+        name = domain if local is None else local
+        os.stat(name, dir_fd=parent, follow_symlinks=False)
+        try:
+            os.mkdir(TRASH, 0o700, dir_fd=root)
+        except FileExistsError:
+            pass
+        trash = open_dir(TRASH, root)
+        entry = '%s-%s' % (time.strftime('%Y%m%dT%H%M%SZ', time.gmtime()), os.urandom(6).hex())
+        os.rename(name, entry, src_dir_fd=parent, dst_dir_fd=trash)
+        _remove_entry(trash, entry)
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        raise HelperError('delete_failed', 'mail data could not be removed') from None
+    finally:
+        for fd in opened:
+            os.close(fd)
+
+
+def purge_deleted_mail(conf) -> int:
+    """Empty ``.deleted``: archives of older helper versions and interrupted
+    removals. Returns the number of entries removed."""
+    try:
+        root = os.open(conf['vmail_home'], _DIR_FLAGS)
+    except OSError:
+        return 0
+    removed = 0
+    try:
+        try:
+            trash = os.open(TRASH, _DIR_FLAGS, dir_fd=root)
+        except FileNotFoundError:
+            return 0
+        except OSError:  # a symlink or a file: drop the entry itself
+            return int(_remove_entry(root, TRASH))
+        try:
+            for name in os.listdir(trash):
+                removed += int(_remove_entry(trash, name))
+        finally:
+            os.close(trash)
+    finally:
+        os.close(root)
+    return removed
+
+
+def do_mailbox_delete(conf, db: DB, payload: dict):
+    domain = valid_domain(payload.get('domain'))
+    local = valid_local(payload.get('local_part'))
+    return {'status': 'ok', 'domain': domain, 'local_part': local,
+            'deleted': destroy_mail_tree(conf, domain, local)}
+
+
+def do_domain_apply(conf, db: DB, payload: dict):
+    domain = valid_domain(payload.get('domain'))
+    selector = valid_selector(payload.get('dkim_selector') or payload.get('selector') or 'mail')
+    active = as_bool(payload.get('active', True), 'active')
+    ensure_dir(str(Path(conf['vmail_home']) / domain), 0o750, 'vmail:vmail')
+    result = do_dkim(conf, db, {'domain': domain, 'selector': selector})
+    domains = [item for item in db.domains() if item['domain'] != domain]
+    if active:
+        domains.append({'domain': domain, 'selector': selector})
+    applied = _apply(conf, db, {}, domains_override=domains)
+    return {'status': 'ok', 'domain': domain, 'dkim': result, 'apply': applied}
+
+
+def do_domain_delete(conf, db: DB, payload: dict):
+    domain = valid_domain(payload.get('domain'))
+    # Configuration first: if it cannot be applied the call fails with the mail
+    # and the signing key still in place, and the caller keeps its rows.
+    domains = [item for item in db.domains() if item['domain'] != domain]
+    applied = _apply(conf, db, {}, domains_override=domains)
+    deleted = destroy_mail_tree(conf, domain)
+    # Deleting a domain always deletes its private signing key; the caller does
+    # not have to remember `purge`.
+    keydir = Path(conf['dkim_dir']) / domain
+    purged = keydir.exists()
+    if purged:
+        shutil.rmtree(keydir, ignore_errors=True)
+    return {'status': 'ok', 'domain': domain, 'deleted': deleted, 'purged': purged,
+            'apply': applied}
+
+
+def _write_secure(path, content: str, mode=0o644, owner='root:root'):
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix='.%s.' % target.name, dir=str(target.parent))
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, mode)
+        apply_owner(tmp, owner)
+        os.replace(tmp, target)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def _available_mb() -> int:
+    try:
+        with open('/proc/meminfo', 'r', encoding='utf-8') as fh:
+            values = {}
+            for line in fh:
+                key, _, rest = line.partition(':')
+                values[key] = int(rest.split()[0])
+        return values.get('MemAvailable', 0) // 1024
+    except (OSError, ValueError, IndexError):
+        return 0
+
+
+def _docker(args, timeout=600):
+    if not shutil.which('docker'):
+        raise HelperError('not_installed', 'docker is required for webmail')
+    try:
+        return subprocess.run(['docker'] + list(args), capture_output=True,
+                              text=True, timeout=timeout)
+    except subprocess.SubprocessError:
+        raise HelperError('docker_failed', 'docker command failed') from None
+
+
+def _nginx_reload():
+    nginx = shutil.which('nginx')
+    if not nginx:
+        return {'reloaded': False, 'error': 'nginx not installed'}
+    test = subprocess.run([nginx, '-t'], capture_output=True, text=True, timeout=30)
+    if test.returncode != 0:
+        return {'reloaded': False,
+                'error': (test.stderr or 'nginx -t failed')[-500:]}
+    subprocess.run(['systemctl', 'reload', 'nginx'], capture_output=True,
+                   text=True, timeout=30)
+    return {'reloaded': True, 'error': None}
+
+
+def do_forwarder(conf, db: DB, payload: dict):
+    """Validate a forwarder and rebuild the Postfix alias map."""
+    domain = valid_domain(payload.get('domain'))
+    source = valid_local(payload.get('source_local'))
+    raw = payload.get('destinations')
+    if not isinstance(raw, list) or not 1 <= len(raw) <= 20:
+        raise HelperError('bad_input', 'destinations must be a list of 1..20 addresses')
+    destinations = []
+    for item in raw:
+        address = str(item or '').strip().lower()
+        if not re.match(r'^[a-z0-9._%+-]{1,64}@[a-z0-9.-]+\.[a-z]{2,63}$', address):
+            raise HelperError('bad_input', 'invalid destination address')
+        destinations.append(address)
+    if len(set(destinations)) != len(destinations):
+        raise HelperError('bad_input', 'duplicate destination')
+    source_address = source + '@' + domain
+    if source_address in destinations:
+        raise HelperError('bad_input', 'forwarder loop: destination is the source')
+    if forward_loop(db.forward_graph(), source_address, destinations):
+        raise HelperError('loop', 'forwarder loop detected across aliases and forwarders')
+    applied = _apply(conf, db, {})
+    return {'status': 'ok', 'domain': domain, 'source_local': source,
+            'destinations': destinations, 'apply': applied}
+
+
+def _autoresponder_paths(conf, domain, local):
+    home = Path(conf['vmail_home']) / domain / local
+    return home, home / PANEL_SIEVE_DIR / PANEL_VACATION
+
+
+def _unlink(*paths):
+    for path in paths:
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def _drop_legacy_vacation(home: Path):
+    """Earlier layout: ~/sieve/cloudpanel-vacation.sieve plus a regular-file
+    copy as ~/.dovecot.sieve. Only the panel's own files are removed; a
+    ManageSieve symlink or a user's script is left alone."""
+    legacy = home / 'sieve' / 'cloudpanel-vacation.sieve'
+    active = home / '.dovecot.sieve'
+    if active.is_file() and not active.is_symlink():
+        try:
+            first = active.read_text(encoding='utf-8', errors='replace').split('\n', 1)[0]
+        except OSError:
+            first = ''
+        if first == VACATION_MARKER:
+            _unlink(active, home / '.dovecot.svbin')
+    _unlink(legacy, home / 'sieve' / 'cloudpanel-vacation.svbin',
+            home / 'sieve' / '.cloudpanel-vacation.tmp',
+            home / 'sieve' / '.cloudpanel-vacation.svbin')
+
+
+def migrate_legacy_vacations(conf) -> int:
+    """Move pre-ManageSieve autoresponders to the sieve_before location."""
+    moved = 0
+    root = Path(conf['vmail_home'])
+    for legacy in sorted(root.glob('*/*/sieve/cloudpanel-vacation.sieve')):
+        home = legacy.parent.parent
+        target_dir = home / PANEL_SIEVE_DIR
+        target = target_dir / PANEL_VACATION
+        try:
+            if not target.exists():
+                ensure_dir(str(target_dir), 0o700, 'vmail:vmail')
+                _write_secure(str(target), legacy.read_text(encoding='utf-8'),
+                              0o600, 'vmail:vmail')
+            _drop_legacy_vacation(home)
+            moved += 1
+        except (OSError, HelperError):
+            continue
+    return moved
+
+
+def do_autoresponder(conf, db: DB, payload: dict):
+    domain = valid_domain(payload.get('domain'))
+    local = valid_local(payload.get('local_part'))
+    enabled = as_bool(payload.get('enabled', True), 'enabled')
+    home, script = _autoresponder_paths(conf, domain, local)
+    ensure_maildir(conf, domain, local)
+    _drop_legacy_vacation(home)
+    if not enabled:
+        _unlink(script, script.with_suffix('.svbin'))
+        return {'status': 'ok', 'domain': domain, 'local_part': local,
+                'enabled': False, 'removed': True}
+    script_body = render_vacation_sieve(
+        payload.get('subject'), payload.get('body'),
+        payload.get('starts_at'), payload.get('ends_at'),
+        payload.get('interval_days', 1))
+    ensure_dir(str(script.parent), 0o700, 'vmail:vmail')
+    tmp_sieve = script.parent / '.vacation.tmp'
+    _write_secure(str(tmp_sieve), script_body, 0o600, 'vmail:vmail')
+    compiler = shutil.which('sievec')
+    if compiler:
+        tmp_bin = script.parent / '.vacation.svbin'
+        proc = subprocess.run([compiler, str(tmp_sieve), str(tmp_bin)],
+                              capture_output=True, text=True, timeout=30)
+        _unlink(tmp_bin)
+        if proc.returncode != 0:
+            _unlink(tmp_sieve)
+            raise HelperError('sieve_invalid', 'sieve script failed to compile')
+    os.replace(tmp_sieve, script)
+    apply_owner(str(script), 'vmail:vmail')
+    # Dovecot recompiles from the script when the binary is missing.
+    _unlink(script.with_suffix('.svbin'))
+    import hashlib as _hashlib
+    return {'status': 'ok', 'domain': domain, 'local_part': local,
+            'enabled': True, 'script': str(script),
+            'script_sha256': _hashlib.sha256(script_body.encode()).hexdigest()[:16],
+            'compiled': bool(compiler)}
+
+
+def do_autoresponder_delete(conf, db: DB, payload: dict):
+    payload = dict(payload)
+    payload['enabled'] = False
+    return do_autoresponder(conf, db, payload)
+
+
+def _webmail_cert(conf, domain):
+    directory = Path(conf['webmail_tls_dir'])
+    ensure_dir(str(directory), 0o750, 'root:root')
+    crt = directory / (domain + '.crt')
+    key = directory / (domain + '.key')
+    if crt.exists() and key.exists():
+        return str(crt), str(key)
+    csr = directory / (domain + '.csr.tmp')
+    key_tmp = directory / (domain + '.key.tmp')
+    crt_tmp = directory / (domain + '.crt.tmp')
+    for path in (csr, key_tmp, crt_tmp):
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+    run(['openssl', 'req', '-new', '-newkey', 'rsa:2048', '-nodes',
+         '-keyout', str(key_tmp), '-out', str(csr),
+         '-subj', '/CN=webmail.' + domain,
+         '-addext', 'subjectAltName=DNS:webmail.' + domain], timeout=60)
+    ca_crt, ca_key = Path(conf['local_ca_crt']), Path(conf['local_ca_key'])
+    if ca_crt.exists() and ca_key.exists():
+        run(['openssl', 'x509', '-req', '-in', str(csr), '-CA', str(ca_crt),
+             '-CAkey', str(ca_key), '-CAcreateserial', '-days', '397',
+             '-copy_extensions', 'copy', '-out', str(crt_tmp)], timeout=60)
+    else:
+        run(['openssl', 'req', '-x509', '-in', str(csr), '-key', str(key_tmp),
+             '-days', '397', '-copy_extensions', 'copy', '-out', str(crt_tmp)],
+            timeout=60)
+    os.chmod(key_tmp, 0o600)
+    os.replace(key_tmp, key)
+    os.replace(crt_tmp, crt)
+    for path in (csr, Path(str(ca_crt) + '.srl')):
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+    return str(crt), str(key)
+
+
+def _webmail_application_ini(conf, first_domain):
+    host = hostname(conf.get('_mail_hostname') or 'mail.example.invalid')
+    return ('; Managed by cloudpanel-mail-helper -- no passwords are stored.\n'
+            '[imap]\nhost = "%s"\nport = 993\ntype = 1\n\n'
+            '[smtp]\nhost = "%s"\nport = 587\ntype = 2\n\n'
+            '[webmail]\ndefault_domain = "%s"\n'
+            % (host, host, first_domain))
+
+
+def _server_ips():
+    try:
+        out = subprocess.run(['hostname', '-I'], capture_output=True, text=True,
+                             timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    return set(out.split())
+
+
+def _resolves_here(host):
+    import socket
+    try:
+        found = {item[4][0] for item in socket.getaddrinfo(host, 443)}
+    except OSError:
+        return False
+    return bool(found & _server_ips())
+
+
+def _webmail_le(conf, domain):
+    """Issue/install a Let's Encrypt cert for webmail.<domain> over HTTP-01.
+
+    Returns (crt, key) when an LE certificate is installed, else None.
+    acme.sh keeps its own state under webmail_acme_dir and is renewed by
+    cloudpanel-webmail-acme.timer (``acme.sh --cron``).
+    """
+    host = 'webmail.' + domain
+    acme = conf['acme_bin']
+    directory = Path(conf['webmail_tls_dir'])
+    crt = directory / (domain + '.le.crt')
+    key = directory / (domain + '.le.key')
+    if not (os.path.isfile(acme) and os.access(acme, os.X_OK)):
+        return (str(crt), str(key)) if crt.exists() and key.exists() else None
+    base = Path(conf['webmail_acme_dir'])
+    homes = ['--home', conf['acme_home'], '--config-home', str(base / 'config'),
+             '--cert-home', str(base / 'certs')]
+    env = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'HOME': '/root', 'LANG': 'C.UTF-8'}
+    issue = subprocess.run(
+        [acme, '--issue', '--server', conf['le_directory'], '-d', host,
+         '-w', str(base / 'webroot'), '--keylength', '2048'] + homes,
+        capture_output=True, text=True, timeout=300, env=env)
+    # 0 = issued, 2 = still valid (skipped)
+    if issue.returncode not in (0, 2):
+        log('webmail LE issue failed for %s (rc=%d)' % (host, issue.returncode))
+        return (str(crt), str(key)) if crt.exists() and key.exists() else None
+    inst = subprocess.run(
+        [acme, '--install-cert', '-d', host, '--key-file', str(key),
+         '--fullchain-file', str(crt), '--reloadcmd', 'systemctl reload nginx'] + homes,
+        capture_output=True, text=True, timeout=120, env=env)
+    if inst.returncode != 0 or not crt.exists():
+        return None
+    os.chmod(key, 0o600)
+    return str(crt), str(key)
+
+
+def _roundcube_prepare(conf, data: Path, mail_host: str = ''):
+    """db/logs owned by www-data (uid 33 on host and image); config root:www-data."""
+    ensure_dir(str(data / 'db'), 0o750, 'www-data:www-data')
+    ensure_dir(conf['webmail_log_dir'], 0o750, 'www-data:www-data')
+    ensure_dir(str(data / 'config'), 0o750, 'root:www-data')
+    ensure_dir(conf['webmail_tls_dir'], 0o750, 'root:root')
+    secret = Path(conf['webmail_tls_dir']) / 'roundcube.des'
+    if not secret.exists():
+        import secrets as _secrets
+        alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'
+        _write_secure(str(secret), ''.join(_secrets.choice(alphabet) for _ in range(24)),
+                      0o600, 'root:root')
+    des = secret.read_text(encoding='utf-8').strip()
+    path = data / 'config' / 'cloudpanel.php'
+    _write_secure(str(path), roundcube_config(des, mail_host=mail_host), 0o640,
+                  'root:www-data')
+    _write_secure(str(data / 'config' / 'php.ini'), ROUNDCUBE_PHP_INI, 0o644, 'root:root')
+    return str(data / 'config')
+
+
+def do_webmail(conf, db: DB, payload: dict):
+    settings = db.webmail_settings()
+    if payload.get('image'):
+        settings['image'] = str(payload['image'])
+    enabled = as_bool(payload.get('enabled', settings.get('enabled')), 'enabled')
+    port = as_int(payload.get('listen_port', settings.get('listen_port') or 8888),
+                  'listen_port', 1024, 65535)
+    public_port = as_int(payload.get('public_port',
+                                     settings.get('public_port') or 443),
+                         'public_port', 1, 65535)
+    image = str(settings.get('image') or conf['webmail_image'])
+    if '@sha256:' not in image:
+        raise HelperError('bad_input', 'webmail image must be pinned by digest')
+    engine = webmail_engine(image)
+    settings_row = db.settings() or {}
+    public = str(settings_row.get('mode') or conf.get('mode')) == 'public'
+    mail_host = settings_row.get('hostname') or conf.get('hostname')
+    domains = []
+    if enabled:
+        for item in settings.get('domains', []):
+            if isinstance(item, dict) and item.get('enabled') and item.get('domain'):
+                domains.append(valid_domain(item['domain']))
+    warnings = []
+    managed = Path(conf['nginx_conf_dir'])
+    managed.mkdir(parents=True, exist_ok=True)
+    for directory in (managed, Path('/etc/nginx/conf.d')):
+        for old in directory.glob('cloudpanel-webmail-*.conf'):
+            try:
+                old.unlink()
+            except OSError:
+                pass
+    acme_root = str(Path(conf['webmail_acme_dir']) / 'webroot')
+    if public:
+        ensure_dir(acme_root, 0o755, 'root:root')
+    pending_le = []
+    for domain in domains:
+        crt, key = _webmail_cert(conf, domain)
+        le_crt = Path(conf['webmail_tls_dir']) / (domain + '.le.crt')
+        le_key = Path(conf['webmail_tls_dir']) / (domain + '.le.key')
+        if public and le_crt.exists() and le_key.exists():
+            crt, key = str(le_crt), str(le_key)
+        elif public:
+            pending_le.append(domain)
+        body = webmail_nginx_config(domain, port, public_port, crt, key, port,
+                                    public=public, acme_root=acme_root)
+        _write_secure(str(managed / ('cloudpanel-webmail-%s.conf' % domain)),
+                      body, 0o644, 'root:root')
+    if not domains:
+        _docker(['stop', 'cloudpanel-webmail'])
+        _docker(['rm', '-f', 'cloudpanel-webmail'])
+        nginx = _nginx_reload()
+        return {'status': 'ok', 'enabled': False, 'domains': [], 'nginx': nginx,
+                'container': None, 'warnings': warnings}
+    if _available_mb() < 384:
+        raise HelperError('memory', 'not enough free RAM to start webmail')
+    data = Path(conf['webmail_data'])
+    ensure_dir(str(data), 0o750, 'root:root')
+    if engine == 'roundcube':
+        config_dir = _roundcube_prepare(conf, data, mail_host if public else '')
+        args = roundcube_run_args(image, 'cloudpanel-webmail', port, str(data),
+                                  config_dir, conf['webmail_log_dir'], mail_host)
+    else:
+        config_dir = data / '_data_' / '_default_' / 'configs'
+        ensure_dir(str(config_dir), 0o750, 'root:root')
+        conf = dict(conf)
+        conf['_mail_hostname'] = mail_host
+        _write_secure(str(config_dir / 'application.ini'),
+                      _webmail_application_ini(conf, domains[0]), 0o640, 'root:root')
+        args = snappymail_run_args(image, 'cloudpanel-webmail', port, str(data))
+    fingerprint = hashlib.sha256('\0'.join(args).encode()).hexdigest()[:16]
+    args = args[:1] + ['--label', 'cloudpanel.webmail=' + fingerprint] + args[1:]
+    image_present = _docker(['image', 'inspect', image], timeout=60).returncode == 0
+    if not image_present:
+        pull = _docker(['pull', image], timeout=600)
+        if pull.returncode != 0:
+            raise HelperError('docker_failed', 'webmail image pull failed')
+    current = _docker(['inspect', '-f',
+                       '{{.State.Running}} {{index .Config.Labels "cloudpanel.webmail"}}',
+                       'cloudpanel-webmail'], timeout=30)
+    if current.returncode == 0 and current.stdout.split() != ['true', fingerprint]:
+        _docker(['rm', '-f', 'cloudpanel-webmail'])
+        current = subprocess.CompletedProcess([], 1)
+    if current.returncode != 0:
+        created = _docker(args)
+        if created.returncode != 0:
+            raise HelperError('docker_failed', 'webmail container failed to start',
+                              {'stderr': (created.stderr or '')[-500:]})
+    nginx = _nginx_reload()
+    if nginx.get('error'):
+        warnings.append('nginx reload: ' + str(nginx['error']))
+    certificates = {}
+    for domain in pending_le:
+        host = 'webmail.' + domain
+        if not _resolves_here(host):
+            warnings.append('%s does not resolve to this server; LE skipped' % host)
+            certificates[domain] = 'self-signed'
+            continue
+        got = _webmail_le(conf, domain)
+        if not got:
+            warnings.append('Let\'s Encrypt failed for %s' % host)
+            certificates[domain] = 'self-signed'
+            continue
+        body = webmail_nginx_config(domain, port, public_port, got[0], got[1], port,
+                                    public=True, acme_root=acme_root)
+        _write_secure(str(managed / ('cloudpanel-webmail-%s.conf' % domain)),
+                      body, 0o644, 'root:root')
+        certificates[domain] = 'letsencrypt'
+    if certificates:
+        nginx = _nginx_reload()
+    return {'status': 'ok', 'enabled': True, 'domains': domains, 'image': image,
+            'engine': engine, 'public': public,
+            'listen_port': port, 'public_port': 443 if public else public_port,
+            'container': 'cloudpanel-webmail', 'nginx': nginx,
+            'certificates': certificates, 'warnings': warnings}
+
+
+def _rspamd_service(enabled: bool) -> bool:
+    """Drive the unit to the requested state; return the real active flag."""
+    if enabled:
+        systemctl('rspamd', 'enable')
+        systemctl('rspamd', 'restart', timeout=120)
+    else:
+        systemctl('rspamd', 'stop', timeout=120)
+        systemctl('rspamd', 'disable')
+    return systemctl_active('rspamd')
+
+
+def _rspamd_started_at() -> float:
+    """Epoch seconds rspamd last entered "active" (0 if unknown)."""
+    try:
+        proc = subprocess.run(['systemctl', 'show', 'rspamd', '-p',
+                               'ActiveEnterTimestamp', '--timestamp=unix'],
+                              capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        return 0.0
+    match = re.search(r'=@(\d+)', proc.stdout or '')
+    return float(match.group(1)) if match else 0.0
+
+
+def _rspamd_config_newer(paths) -> bool:
+    """A rendered file is newer than the running rspamd.
+
+    apply-config also writes the rspamd files, so by the time reconcile
+    compares contents they already match; without this check the new config
+    sat on disk while rspamd kept running the old one (cp1, 2026-11-26).
+    """
+    started = _rspamd_started_at()
+    if not started:
+        return False
+    for path in paths:
+        try:
+            if os.stat(path).st_mtime > started + 1:
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _reconcile_spam(conf, db: DB):
+    """Make rspamd's unit state and config match mail_spam_settings."""
+    if not shutil.which('rspamd'):
+        return {'installed': False, 'enabled': False, 'active': False}
+    settings = db.spam_settings()
+    enabled = bool(settings.get('enabled'))
+    needed = enabled or outgoing_limit_on()
+    changed = False
+    rendered = render_rspamd(settings, conf.get('rspamd_milter_port', 11332),
+                             **rspamd_backends())
+    for path, content in rendered.items():
+        try:
+            current = Path(path).read_text(encoding='utf-8')
+        except OSError:
+            current = None
+        if current != content:
+            changed = True
+            _write_secure(path, content, 0o644, 'root:root')
+    if not changed and needed and systemctl_active('rspamd'):
+        changed = _rspamd_config_newer(rendered)
+    if changed:
+        check = subprocess.run(['rspamadm', 'configtest'], capture_output=True,
+                               text=True, timeout=60)
+        if check.returncode != 0:
+            raise HelperError('config_invalid', 'rspamadm configtest failed',
+                              {'stderr': (check.stderr or check.stdout)[-500:]})
+    active = systemctl_active('rspamd')
+    if needed:
+        if changed or not active:
+            active = _rspamd_service(True)
+        if not active:
+            raise HelperError('service_failed', 'rspamd did not start',
+                              {'systemctl': 'rspamd'})
+    elif active:
+        active = _rspamd_service(False)
+    return {'installed': True, 'enabled': enabled, 'active': active,
+            'changed': changed}
+
+
+def do_spam(conf, db: DB, payload: dict):
+    if not shutil.which('rspamd'):
+        raise HelperError('not_installed', 'rspamd is not installed')
+    settings = db.spam_settings()
+    # Only an explicit global-scope call may move the shared switch. A
+    # per-domain toggle is persisted by the API and the helper re-reads
+    # mail_spam_domains below; it must never stop the global milter.
+    explicit = payload.get('global_scope') is True and 'enabled' in payload
+    enabled = (as_bool(payload['enabled'], 'enabled') if explicit
+               else bool(settings.get('enabled')))
+    clamav = as_bool(payload.get('clamav', settings.get('clamav')), 'clamav')
+    needed = enabled or outgoing_limit_on()
+    # The virus scanner is part of the filter: no milter asks it when it is off.
+    clamav = clamav and enabled
+    # A running rspamd already has its memory; only a cold start needs room.
+    if enabled and not systemctl_active('rspamd') and _available_mb() < 300:
+        raise HelperError('memory', 'not enough free RAM to start rspamd')
+    if clamav and _available_mb() < 900:
+        raise HelperError('memory', 'not enough free RAM for ClamAV; keep it off')
+    for path, content in render_rspamd(
+            dict(settings, enabled=enabled, clamav=clamav),
+            conf.get('rspamd_milter_port', 11332),
+            **rspamd_backends()).items():
+        _write_secure(path, content, 0o644, 'root:root')
+    check = subprocess.run(['rspamadm', 'configtest'], capture_output=True,
+                           text=True, timeout=60)
+    if check.returncode != 0:
+        # Config files are already written; restore is the operator's call.
+        raise HelperError('config_invalid', 'rspamadm configtest failed',
+                          {'stderr': (check.stderr or check.stdout)[-500:]})
+    if needed:
+        # Start first so the milter target is live before Postfix adds it.
+        if not _rspamd_service(True):
+            raise HelperError('service_failed', 'rspamd did not start',
+                              {'systemctl': 'rspamd'})
+        applied = _apply(conf, db, {})
+    else:
+        # Remove the milter from main.cf before stopping rspamd.
+        applied = _apply(conf, db, {})
+        _rspamd_service(False)
+    if clamav:
+        if not shutil.which('clamd'):
+            raise HelperError('not_installed', 'clamav-daemon is not installed')
+        subprocess.run(['systemctl', 'enable', '--now', 'clamav-daemon'],
+                       capture_output=True, text=True, timeout=180)
+    else:
+        subprocess.run(['systemctl', 'disable', '--now', 'clamav-daemon'],
+                       capture_output=True, text=True, timeout=60)
+    return {'status': 'ok', 'enabled': enabled, 'clamav': clamav,
+            'rspamd': 'active' if systemctl_active('rspamd') else 'inactive',
+            'clamav_active': systemctl_active('clamav-daemon') if shutil.which('clamd') else False,
+            'apply': applied}
+
+
+def _dns_txt(name: str):
+    dig = shutil.which('dig')
+    if not dig:
+        return None
+    proc = subprocess.run([dig, '+short', 'TXT', name], capture_output=True,
+                          text=True, timeout=15)
+    if proc.returncode != 0:
+        return None
+    text = proc.stdout.replace('"', '').replace(' ', '')
+    return text.strip() or None
+
+
+def do_dkim_rotate(conf, db: DB, payload: dict):
+    domain = valid_domain(payload.get('domain'))
+    action = str(payload.get('action') or 'stage').lower()
+    selector = valid_selector(payload.get('selector') or 'mail2')
+    keydir = Path(conf['dkim_dir']) / domain
+    if action == 'stage':
+        return do_dkim(conf, db, {'domain': domain, 'selector': selector})
+    if action == 'check':
+        expected = str(payload.get('expected_public_key') or '')
+        if not expected:
+            expected = _dkim_public_key(conf, domain, selector)
+        if not expected:
+            raise HelperError('bad_input', 'no public key for selector')
+        txt = _dns_txt('%s._domainkey.%s' % (selector, domain))
+        if txt is None:
+            return {'status': 'ok', 'ok': False, 'reason': 'dns_unavailable',
+                    'dns_name': '%s._domainkey.%s' % (selector, domain)}
+        ok = expected[:80] in txt.replace(' ', '')
+        return {'status': 'ok', 'ok': ok, 'dns_name': '%s._domainkey.%s'
+                % (selector, domain), 'found': txt[:120], 'expected': expected[:40]}
+    if action == 'activate':
+        key = keydir / ('%s.private' % selector)
+        if not key.exists():
+            raise HelperError('bad_input', 'DKIM key does not exist; stage first')
+        if not as_bool(payload.get('force', False), 'force'):
+            check = do_dkim_rotate(conf, db, {'domain': domain,
+                                              'action': 'check',
+                                              'selector': selector})
+            if not check.get('ok'):
+                raise HelperError('dns_not_ready',
+                                  'DKIM TXT is not visible yet',
+                                  {'reason': check.get('reason')})
+        domains = []
+        for item in db.domains():
+            if item['domain'] == domain:
+                domains.append({'domain': domain, 'selector': selector})
+            else:
+                domains.append(item)
+        applied = _apply(conf, db, {}, domains_override=domains)
+        return {'status': 'ok', 'domain': domain, 'selector': selector,
+                'activated': True, 'apply': applied}
+    if action == 'cleanup':
+        current = None
+        for item in db.domains():
+            if item['domain'] == domain:
+                current = item['selector']
+        if selector == current:
+            raise HelperError('bad_input', 'refusing to delete the active selector')
+        removed = []
+        for suffix in ('private', 'txt'):
+            path = keydir / ('%s.%s' % (selector, suffix))
+            try:
+                path.unlink()
+                removed.append(str(path))
+            except FileNotFoundError:
+                pass
+        return {'status': 'ok', 'domain': domain, 'selector': selector,
+                'removed': removed}
+    raise HelperError('bad_input', 'action must be stage, check, activate or cleanup')
+
+
+def do_dkim_expire(conf, db: DB, payload=None):
+    """Retire expired selectors: delete key files, mark the row expired."""
+    if not db.table_exists('mail_dkim_selectors') or \
+            not db.table_exists('mail_domains'):
+        return {'status': 'ok', 'expired': []}
+    rows = db.rows(
+        "SELECT coalesce(json_agg(json_build_object("
+        "'domain', d.domain, 'selector', k.selector, 'id', k.id)), '[]') "
+        "FROM mail_dkim_selectors k JOIN mail_domains d ON d.id = k.domain_id "
+        "WHERE k.state='retired' AND k.expires_at IS NOT NULL "
+        "AND k.expires_at <= now() AND k.selector <> d.dkim_selector;")
+    expired = []
+    for item in rows:
+        if not isinstance(item, dict) or not item.get('domain'):
+            continue
+        domain = valid_domain(item['domain'])
+        selector = valid_selector(item['selector'])
+        for suffix in ('private', 'txt'):
+            path = Path(conf['dkim_dir']) / domain / ('%s.%s' % (selector, suffix))
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+        db._psql("UPDATE mail_dkim_selectors SET state='expired' WHERE id=%s;"
+                 % int(item['id']))
+        expired.append({'domain': domain, 'selector': selector})
+    return {'status': 'ok', 'expired': expired}
+
+
+def do_quota(conf, db: DB, payload: dict):
+    domain = payload.get('domain')
+    domain = valid_domain(domain) if domain else None
+    source = 'doveadm'
+    text = ''
+    doveadm = shutil.which('doveadm')
+    if doveadm:
+        cmd = [doveadm, 'quota', 'get', '-A']
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        if proc.returncode == 0:
+            text = proc.stdout
+        else:
+            source = 'unavailable'
+    rows = [row for row in parse_doveadm_quota(text) if row['type'] == 'STORAGE']
+    declared = {item['email']: item.get('quota_mb')
+                for item in db.mailbox_quotas(domain)}
+    by_email = {}
+    for row in rows:
+        email = row['email']
+        if domain and not email.endswith('@' + domain):
+            continue
+        quota_mb = declared.get(email)
+        limit_mb = (quota_mb if quota_mb is not None
+                    else (row['limit_kb'] // 1024 if row['limit_kb'] else None))
+        used_mb = row['used_kb'] // 1024 if row['used_kb'] is not None else None
+        percent = None
+        if used_mb is not None and limit_mb:
+            percent = max(0, min(9999, round(used_mb * 100 / limit_mb)))
+        by_email[email] = {
+            'email': email,
+            'domain': email.split('@', 1)[1],
+            'used_mb': used_mb,
+            'quota_mb': limit_mb,
+            'percent': percent,
+            'over_quota': bool(used_mb is not None and limit_mb is not None
+                               and used_mb > limit_mb),
+        }
+    mailboxes = sorted(by_email.values(), key=lambda item: (-(item['used_mb'] or 0),
+                                                           item['email']))
+    domains = {}
+    for item in mailboxes:
+        bucket = domains.setdefault(item['domain'], {
+            'domain': item['domain'], 'mailboxes': 0, 'used_mb': 0,
+            'quota_mb': 0, 'over_quota': 0})
+        bucket['mailboxes'] += 1
+        bucket['used_mb'] += item['used_mb'] or 0
+        bucket['quota_mb'] += item['quota_mb'] or 0
+        if item['over_quota']:
+            bucket['over_quota'] += 1
+    return {'status': 'ok', 'source': source, 'domain': domain,
+            'mailboxes': mailboxes,
+            'top_consumers': mailboxes[:5],
+            'over_quota': [item for item in mailboxes if item['over_quota']],
+            'domains': sorted(domains.values(), key=lambda item: item['domain'])}
+
+
+def do_reconcile(conf, db: DB, payload=None):
+    st = resolve_settings(conf, db, {})
+    domains = db.domains()
+    files = render_all(conf, db, st, domains)
+    fp = config_fingerprint(files)
+    state = Path(conf['state_dir'], 'config.sha256')
+    drift = not state.exists() or state.read_text().strip() != fp
+    applied = do_apply(conf, db, {}) if drift else {'status': 'ok', 'skipped': True}
+    desired_map = {}
+    try:
+        desired_map = db.service_desired()
+    except HelperError:
+        pass
+    actions = {}
+    for name in SERVICES:
+        desired = desired_map.get(name, {}).get('desired')
+        if desired is None:
+            continue
+        active = systemctl_active(name)
+        if desired and not active:
+            systemctl(name, 'start')
+            actions[name] = 'started'
+        elif not desired and active:
+            systemctl(name, 'stop')
+            actions[name] = 'stopped'
+        db.service_update(name, desired, 'active' if systemctl_active(name) else 'inactive')
+    stack_desired = desired_map.get('stack', {}).get('desired')
+    if stack_desired is not None:
+        active = all(systemctl_active(name) for name in SERVICES)
+        db.service_update('stack', stack_desired, 'active' if active else 'inactive')
+    try:
+        spam = _reconcile_spam(conf, db)
+    except HelperError as exc:
+        spam = {'error': exc.message}
+    return {'status': 'ok', 'drift': drift, 'apply': applied,
+            'actions': actions, 'spam': spam,
+            'purged_deleted': purge_deleted_mail(conf)}
+
+
+VERBS = {
+    'apply-config': do_apply,
+    'sync-maps': do_sync,
+    'service-state': do_service_state,
+    'status': do_status,
+    'dkim-generate': do_dkim,
+    'dkim-rotate': do_dkim_rotate,
+    'mailbox-set': do_mailbox,
+    'mailbox-delete': do_mailbox_delete,
+    'domain-apply': do_domain_apply,
+    'domain-delete': do_domain_delete,
+    'forwarder-apply': do_forwarder,
+    'autoresponder-apply': do_autoresponder,
+    'autoresponder-delete': do_autoresponder_delete,
+    'webmail-apply': do_webmail,
+    'spam-apply': do_spam,
+    'quota-report': do_quota,
+    'dkim-expire': do_dkim_expire,
+    'reconcile': do_reconcile,
+}
+
+
+# ------------------------------------------------------------------ queue + delivery log
+#
+# Read-only probes (queue-list, log-query) and exact queue actions. Every
+# identifier is revalidated here; nothing from the caller reaches a shell.
+
+QUEUE_ID_RE = re.compile(r'^[0-9A-Za-z]{5,20}$')
+QUEUE_ACTIONS = ('flush', 'retry', 'delete', 'hold', 'release')
+QUEUE_MAX_ITEMS = 500
+LOG_STATUSES = ('sent', 'bounced', 'deferred', 'rejected')
+LOG_MAX_HOURS = 168
+LOG_MAX_ROWS = 1000
+LOG_FILE_TAIL_BYTES = 96 * 1024 * 1024
+LOG_TIME_LIMIT = 25.0
+LOG_FILES = ('/var/log/mail.log.1', '/var/log/mail.log')
+LOCK_FREE_VERBS = ('queue-list', 'log-query', 'names-apply', 'names-reload')
+_MONTHS = {name: index for index, name in enumerate(
+    ('Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'), 1)}
+_SYSLOG_ISO = re.compile(
+    r'^(?P<ts>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)\s+'
+    r'(?P<host>\S+)\s+(?P<prog>[A-Za-z0-9_./-]+)(?:\[\d+\])?:\s?(?P<msg>.*)$')
+_SYSLOG_BSD = re.compile(
+    r'^(?P<mon>[A-Z][a-z]{2})\s+(?P<day>\d{1,2})\s(?P<time>\d{2}:\d{2}:\d{2})\s+'
+    r'(?P<host>\S+)\s+(?P<prog>[A-Za-z0-9_./-]+)(?:\[\d+\])?:\s?(?P<msg>.*)$')
+_QID_PREFIX = re.compile(r'^(?P<qid>[0-9A-Za-z]{5,20}|NOQUEUE): (?P<rest>.*)$')
+_FROM_FIELD = re.compile(r'(?:^|[ ,])from=<(?P<v>[^>]{0,320})>')
+_TO_FIELD = re.compile(r'(?:^|[ ,])to=<(?P<v>[^>]{0,320})>')
+_RELAY_FIELD = re.compile(r'(?:^|[ ,])relay=(?P<v>[^,\s]{1,300})')
+_DSN_FIELD = re.compile(r'(?:^|[ ,])dsn=(?P<v>\d\.\d{1,3}\.\d{1,3})')
+_STATUS_FIELD = re.compile(r'(?:^|[ ,])status=(?P<v>sent|bounced|deferred|expired)(?: \((?P<r>.*)\))?$')
+_SIZE_FIELD = re.compile(r'(?:^|[ ,])size=(?P<v>\d{1,12})')
+_REJECT = re.compile(r'^(?P<kind>reject|milter-reject|discard|reject_warning): (?P<rest>.*)$')
+_REJECT_CODE = re.compile(r'(?:^|\s)(?P<code>[45]\d\d)(?:\s(?P<dsn>[45]\.\d{1,3}\.\d{1,3}))?\s')
+
+
+def _short(text, limit=200):
+    text = ''.join(ch if ch >= ' ' else ' ' for ch in str(text or '')).strip()
+    return text if len(text) <= limit else text[:limit - 1] + '…'
+
+
+def _addr_domain(address):
+    address = str(address or '').lower()
+    return address.rsplit('@', 1)[1] if '@' in address else ''
+
+
+def parse_syslog_line(line, now=None):
+    """(epoch, program, message) for a traditional or RFC 3339 syslog line."""
+    from datetime import datetime
+    line = line.rstrip('\n')
+    match = _SYSLOG_ISO.match(line)
+    if match:
+        text = match.group('ts')
+        if text.endswith('Z'):
+            text = text[:-1] + '+00:00'
+        elif re.search(r'[+-]\d{4}$', text):
+            text = text[:-2] + ':' + text[-2:]
+        try:
+            moment = datetime.fromisoformat(text)
+        except ValueError:
+            return None
+        epoch = moment.timestamp()
+        return epoch, match.group('prog'), match.group('msg')
+    match = _SYSLOG_BSD.match(line)
+    if not match or match.group('mon') not in _MONTHS:
+        return None
+    now = time.time() if now is None else now
+    year = time.localtime(now).tm_year
+    hour, minute, second = (int(part) for part in match.group('time').split(':'))
+    try:
+        epoch = time.mktime((year, _MONTHS[match.group('mon')], int(match.group('day')),
+                             hour, minute, second, 0, 0, -1))
+    except (OverflowError, ValueError):
+        return None
+    if epoch > now + 86400:
+        epoch = time.mktime((year - 1, _MONTHS[match.group('mon')], int(match.group('day')),
+                             hour, minute, second, 0, 0, -1))
+    return epoch, match.group('prog'), match.group('msg')
+
+
+def parse_journal_line(line):
+    """(epoch, program, message) for one `journalctl -o json` line."""
+    try:
+        data = json.loads(line)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    try:
+        epoch = int(data.get('__REALTIME_TIMESTAMP')) / 1_000_000
+    except (TypeError, ValueError):
+        return None
+    message = data.get('MESSAGE')
+    if isinstance(message, list):
+        try:
+            message = bytes(int(b) & 0xff for b in message[:8192]).decode('utf-8', 'replace')
+        except (TypeError, ValueError):
+            return None
+    if not isinstance(message, str):
+        return None
+    program = str(data.get('SYSLOG_IDENTIFIER') or '')
+    return epoch, program, message
+
+
+class DeliveryLog:
+    """Correlates postfix log events into delivery rows (bounded memory)."""
+
+    MAX_SENDERS = 200_000
+
+    def __init__(self):
+        self.senders = {}
+
+    def feed(self, epoch, program, message):
+        """Return a delivery row for this event, or None."""
+        if not program.startswith('postfix'):
+            return None
+        match = _QID_PREFIX.match(message or '')
+        if not match:
+            return None
+        qid, rest = match.group('qid'), match.group('rest')
+        service = program.rsplit('/', 1)[-1]
+        reject = _REJECT.match(rest)
+        if reject:
+            if reject.group('kind') == 'reject_warning':
+                return None
+            body = reject.group('rest')
+            sender = _FROM_FIELD.search(body)
+            rcpt = _TO_FIELD.search(body)
+            code = _REJECT_CODE.search(body)
+            reason = body.split('; from=', 1)[0]
+            if code:
+                reason = reason[code.end():]
+            return {'time': epoch, 'queue_id': qid, 'status': 'rejected',
+                    'from': sender.group('v').lower() if sender else '',
+                    'to': rcpt.group('v').lower() if rcpt else '',
+                    'relay': '', 'dsn': (code.group('dsn') or '') if code else '',
+                    'reason': _short(reason), 'service': service}
+        if qid == 'NOQUEUE':
+            return None
+        if service == 'qmgr' and rest.startswith('from='):
+            sender = _FROM_FIELD.search(rest)
+            if sender:
+                if len(self.senders) >= self.MAX_SENDERS:
+                    self.senders.pop(next(iter(self.senders)))
+                self.senders[qid] = sender.group('v').lower()
+            return None
+        if not rest.startswith('to='):
+            return None
+        status = _STATUS_FIELD.search(rest)
+        if not status:
+            return None
+        rcpt = _TO_FIELD.search(rest)
+        relay = _RELAY_FIELD.search(rest)
+        dsn = _DSN_FIELD.search(rest)
+        value = status.group('v')
+        return {'time': epoch, 'queue_id': qid,
+                'status': 'bounced' if value == 'expired' else value,
+                'from': self.senders.get(qid, ''),
+                'to': rcpt.group('v').lower() if rcpt else '',
+                'relay': _short(relay.group('v'), 120) if relay else '',
+                'dsn': dsn.group('v') if dsn else '',
+                'reason': _short(status.group('r') or ''), 'service': service}
+
+
+def log_row_matches(row, *, domains=None, status=None, query=None):
+    """Domain scope (sender or recipient domain), status and address search."""
+    if status and row.get('status') != status:
+        return False
+    if domains is not None:
+        wanted = set(domains)
+        if _addr_domain(row.get('from')) not in wanted and _addr_domain(row.get('to')) not in wanted:
+            return False
+    if query:
+        needle = str(query).lower()
+        if needle not in str(row.get('from') or '') and needle not in str(row.get('to') or '') \
+                and needle != str(row.get('queue_id') or '').lower():
+            return False
+    return True
+
+
+def collect_delivery_rows(events, *, since, domains=None, status=None, query=None,
+                          limit=200, deadline=None):
+    """Feed (epoch, program, message) events; newest-first bounded rows."""
+    from collections import deque
+    log = DeliveryLog()
+    rows = deque(maxlen=max(1, min(int(limit), LOG_MAX_ROWS)))
+    matched = 0
+    truncated = False
+    for index, event in enumerate(events):
+        if event is None:
+            continue
+        if deadline is not None and index % 2000 == 0 and time.monotonic() > deadline:
+            truncated = True
+            break
+        epoch, program, message = event
+        row = log.feed(epoch, program, message)
+        if row is None or epoch < since:
+            continue
+        if not log_row_matches(row, domains=domains, status=status, query=query):
+            continue
+        matched += 1
+        rows.append(row)
+    result = list(rows)
+    result.reverse()
+    return {'entries': result, 'matched': matched,
+            'truncated': truncated or matched > len(result)}
+
+
+def _log_file_events(paths, since, now, state):
+    for path in paths:
+        try:
+            info = os.stat(path)
+        except OSError:
+            continue
+        if info.st_mtime < since:
+            continue
+        with open(path, 'rb') as handle:
+            if info.st_size > LOG_FILE_TAIL_BYTES:
+                handle.seek(info.st_size - LOG_FILE_TAIL_BYTES)
+                handle.readline()
+                state['cut'] = True
+            for raw in handle:
+                if b'postfix' not in raw:
+                    continue
+                yield parse_syslog_line(raw.decode('utf-8', 'replace'), now)
+
+
+def _journal_events(since, state):
+    journalctl = shutil.which('journalctl') or '/usr/bin/journalctl'
+    cmd = [journalctl, '--no-pager', '-q', '-o', 'json',
+           '--output-fields=__REALTIME_TIMESTAMP,SYSLOG_IDENTIFIER,MESSAGE',
+           '--since', '@%d' % int(since), 'SYSLOG_FACILITY=2', '-n', '200000']
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=LOG_TIME_LIMIT)
+    except (OSError, subprocess.TimeoutExpired):
+        state['error'] = 'journal_unavailable'
+        return
+    if proc.returncode not in (0, 1):
+        state['error'] = 'journal_unavailable'
+        return
+    for line in proc.stdout.splitlines():
+        if 'postfix' in line:
+            yield parse_journal_line(line)
+
+
+def log_source(now=None, files=LOG_FILES):
+    """'file' when rsyslog's mail.log is present and current, else 'journal'."""
+    now = time.time() if now is None else now
+    current = files[-1]
+    try:
+        info = os.stat(current)
+    except OSError:
+        return 'journal'
+    return 'file' if info.st_size > 0 and info.st_mtime >= now - 2 * 86400 else 'journal'
+
+
+def do_log_query(conf, db: DB, payload: dict):
+    hours = as_int(payload.get('hours', 24), 'hours', 1, LOG_MAX_HOURS)
+    limit = as_int(payload.get('limit', 200), 'limit', 1, LOG_MAX_ROWS)
+    status = payload.get('status') or None
+    if status is not None and status not in LOG_STATUSES:
+        raise HelperError('bad_input', 'status is not supported')
+    query = payload.get('query') or None
+    if query is not None:
+        query = str(query).strip().lower()
+        if len(query) > 254 or not re.match(r'^[a-z0-9@._+=-]{1,254}$', query):
+            raise HelperError('bad_input', 'invalid address search')
+    domains = payload.get('domains')
+    if domains is not None:
+        if not isinstance(domains, list) or len(domains) > 2000:
+            raise HelperError('bad_input', 'domains must be a list')
+        domains = [valid_domain(str(item).lower()) for item in domains]
+    now = time.time()
+    since = now - hours * 3600
+    state = {}
+    source = log_source(now)
+    events = (_log_file_events(LOG_FILES, since, now, state) if source == 'file'
+              else _journal_events(since, state))
+    result = collect_delivery_rows(events, since=since, domains=domains, status=status,
+                                   query=query, limit=limit,
+                                   deadline=time.monotonic() + LOG_TIME_LIMIT)
+    result.update({'status': 'ok', 'source': source, 'hours': hours,
+                   'since': int(since), 'truncated': bool(result['truncated'] or state.get('cut'))})
+    if state.get('error'):
+        result['error'] = state['error']
+    return result
+
+
+def parse_postqueue_json(text, now=None):
+    """Rows for `postqueue -j` output (one JSON object per line)."""
+    now = time.time() if now is None else now
+    items = []
+    for line in str(text or '').splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            data = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(data, dict):
+            continue
+        qid = str(data.get('queue_id') or '')
+        if not QUEUE_ID_RE.match(qid):
+            continue
+        recipients, reasons = [], []
+        for rcpt in data.get('recipients') or []:
+            if not isinstance(rcpt, dict):
+                continue
+            recipients.append(_short(rcpt.get('address'), 320))
+            if rcpt.get('delay_reason'):
+                reasons.append(_short(rcpt.get('delay_reason')))
+        try:
+            arrival = int(data.get('arrival_time') or 0)
+        except (TypeError, ValueError):
+            arrival = 0
+        try:
+            size = int(data.get('message_size') or 0)
+        except (TypeError, ValueError):
+            size = 0
+        items.append({'id': qid, 'queue': _short(data.get('queue_name'), 20),
+                      'sender': _short(data.get('sender'), 320),
+                      'recipients': recipients[:50], 'recipient_count': len(recipients),
+                      'size': size, 'arrival': arrival,
+                      'age_seconds': max(0, int(now - arrival)) if arrival else None,
+                      'reason': reasons[0] if reasons else ''})
+    items.sort(key=lambda item: item['arrival'], reverse=True)
+    return items
+
+
+def _postfix_bin(name):
+    for candidate in ('/usr/sbin/' + name, shutil.which(name)):
+        if candidate and os.path.exists(candidate):
+            return candidate
+    raise HelperError('unavailable', '%s is not installed' % name)
+
+
+def do_queue_list(conf, db: DB, payload: dict):
+    proc = run([_postfix_bin('postqueue'), '-j'], timeout=60, check=False)
+    if proc.returncode != 0:
+        raise HelperError('command_failed', 'postqueue -j failed')
+    items = parse_postqueue_json(proc.stdout)
+    counts = {}
+    for item in items:
+        counts[item['queue']] = counts.get(item['queue'], 0) + 1
+    return {'status': 'ok', 'total': len(items), 'counts': counts,
+            'items': items[:QUEUE_MAX_ITEMS], 'truncated': len(items) > QUEUE_MAX_ITEMS}
+
+
+def queue_command(action, queue_id=None):
+    """argv for one queue action; ALL/'-' or a malformed id are refused."""
+    if action not in QUEUE_ACTIONS:
+        raise HelperError('bad_input', 'unknown queue action')
+    if action == 'flush':
+        return [_postfix_bin('postqueue'), '-f']
+    queue_id = str(queue_id or '')
+    if not QUEUE_ID_RE.match(queue_id) or queue_id.upper() == 'ALL':
+        raise HelperError('bad_input', 'invalid queue id')
+    if action == 'retry':
+        return [_postfix_bin('postqueue'), '-i', queue_id]
+    flag = {'delete': '-d', 'hold': '-h', 'release': '-H'}[action]
+    return [_postfix_bin('postsuper'), flag, queue_id]
+
+
+def do_queue_action(conf, db: DB, payload: dict):
+    action = str(payload.get('action') or '')
+    cmd = queue_command(action, payload.get('queue_id'))
+    proc = run(cmd, timeout=120, check=False)
+    if proc.returncode != 0:
+        raise HelperError('command_failed', 'queue action failed')
+    affected = None
+    match = re.search(r'(?:Deleted|Requeued|Placed on hold|Released from hold): (\d+) message',
+                      (proc.stderr or '') + (proc.stdout or ''))
+    if match:
+        affected = int(match.group(1))
+    return {'status': 'ok', 'action': action,
+            'queue_id': payload.get('queue_id') if action != 'flush' else None,
+            'affected': affected}
+
+
+VERBS.update({
+    'queue-list': do_queue_list,
+    'queue-action': do_queue_action,
+    'log-query': do_log_query,
+})
+
+
+# --------------------------------------------------------------------------- #
+# mail/imap/smtp/pop.<domain>: a customer types the own domain in the mail app
+# --------------------------------------------------------------------------- #
+MAIL_NAMES = ('mail', 'imap', 'smtp', 'pop')
+SETUP_NAMES = ('autoconfig', 'autodiscover')
+POSTFIX_SNI = '/etc/postfix/katman-sni'
+DOVECOT_NAMES = '/etc/dovecot/katman-names.conf'
+NAMES_UNIT = 'cloudpanel-mail-names.service'
+NAMES_RELOAD = '/usr/local/sbin/cloudpanel-mail-helper names-reload'
+NAMES_RETRY_SECONDS = 6 * 3600
+
+
+def name_pair(conf, domain):
+    base = Path(conf['names_dir'])
+    return base / (domain + '.crt'), base / (domain + '.key')
+
+
+def names_state_path(conf):
+    return Path(conf['state_dir']) / 'names.json'
+
+
+def load_names(conf) -> dict:
+    """domain -> {names: [...], failed: [...], failed_at: epoch}."""
+    try:
+        data = json.loads(names_state_path(conf).read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def ready_names(conf, state) -> dict:
+    """Only names whose certificate files are really there."""
+    out = {}
+    for domain, item in sorted(state.items()):
+        crt, key = name_pair(conf, domain)
+        if item.get('names') and crt.exists() and key.exists():
+            out[domain] = [valid_domain(name) for name in item['names']]
+    return out
+
+
+def dovecot_names_conf(conf, ready: dict) -> str:
+    lines = ['# Managed by cloudpanel-mail-helper -- do not edit by hand.']
+    for domain, names in ready.items():
+        crt, key = name_pair(conf, domain)
+        for name in names:
+            if name.split('.', 1)[0] in SETUP_NAMES:
+                continue
+            lines += ['local_name %s {' % name, '  ssl_cert = <%s' % crt,
+                      '  ssl_key = <%s' % key, '}']
+    return '\n'.join(lines) + '\n'
+
+
+def postfix_sni(conf, ready: dict) -> str:
+    lines = ['# Managed by cloudpanel-mail-helper -- do not edit by hand.']
+    for domain, names in ready.items():
+        crt, key = name_pair(conf, domain)
+        lines += ['%s %s %s' % (name, key, crt) for name in names
+                  if name.split('.', 1)[0] not in SETUP_NAMES]
+    return '\n'.join(lines) + '\n'
+
+
+def write_sni_table(conf, ready: dict):
+    """The compiled table holds the private keys themselves (postmap -F), so it
+    is rebuilt after every renewal and stays readable by root only."""
+    if not shutil.which('postmap'):
+        return
+    _write_secure(POSTFIX_SNI, postfix_sni(conf, ready), 0o600, 'root:root')
+    run(['postmap', '-F', 'hash:' + POSTFIX_SNI], timeout=60)
+    os.chmod(POSTFIX_SNI + '.db', 0o600)
+
+
+def ensure_sni_table(conf):
+    if not os.path.exists(POSTFIX_SNI + '.db') and shutil.which('postmap'):
+        write_sni_table(conf, ready_names(conf, load_names(conf)))
+
+
+def autoconfig_xml(domain: str, host) -> str:
+    """Thunderbird and the mail apps that share its format. ``host(kind)``."""
+    def server(tag, kind, name, port, socket):
+        return ('<%s type="%s"><hostname>%s</hostname><port>%d</port>'
+                '<socketType>%s</socketType><username>%%EMAILADDRESS%%</username>'
+                '<authentication>password-cleartext</authentication></%s>'
+                % (tag, kind, host(name), port, socket, tag))
+    return ('<?xml version="1.0" encoding="UTF-8"?><clientConfig version="1.1">'
+            '<emailProvider id="%s"><domain>%s</domain><displayName>%s</displayName>'
+            '<displayShortName>%s</displayShortName>' % ((domain,) * 4)
+            + server('incomingServer', 'imap', 'imap', 993, 'SSL')
+            + server('incomingServer', 'pop3', 'pop', 995, 'SSL')
+            + server('outgoingServer', 'smtp', 'smtp', 465, 'SSL')
+            + server('outgoingServer', 'smtp', 'smtp', 587, 'STARTTLS')
+            + '</emailProvider></clientConfig>')
+
+
+def names_vhost(conf, domain: str, names, ready, main_host: str, web: str) -> str:
+    """Port 80 answers the certificate challenge; 443 exists once it is issued.
+    A browser on mail.<domain> lands on the webmail."""
+    ready = [name for name in ready if name in names]
+    acme_root = str(Path(conf['webmail_acme_dir']) / 'webroot')
+    host = lambda kind: (kind + '.' + domain if kind + '.' + domain in ready
+                         else main_host)
+    config = ('  location = /mail/config-v1.1.xml {\n'
+              '    default_type text/xml;\n'
+              "    return 200 '%s';\n"
+              '  }\n' % autoconfig_xml(domain, host))
+    out = ('# BEGIN cloudpanel mail names %s (managed; do not edit)\n'
+           'server {\n  listen 80;\n  listen [::]:80;\n  server_name %s;\n'
+           '  location ^~ /.well-known/acme-challenge/ {\n    root %s;\n'
+           '    default_type text/plain;\n  }\n%s'
+           '  location / { return 302 %s; }\n}\n'
+           % (domain, ' '.join(names), acme_root, config, web))
+    if ready:
+        crt, key = name_pair(conf, domain)
+        out += ('server {\n  listen 443 ssl;\n  listen [::]:443 ssl;\n  http2 on;\n'
+                '  server_name %s;\n  ssl_certificate %s;\n  ssl_certificate_key %s;\n'
+                '  ssl_protocols TLSv1.2 TLSv1.3;\n  client_max_body_size 16k;\n%s'
+                '  location ~* ^/autodiscover/autodiscover\\.xml$ {\n'
+                '    rewrite ^ /mail-setup/autodiscover break;\n'
+                '    proxy_pass http://127.0.0.1:%d;\n'
+                '    proxy_set_header Host 127.0.0.1;\n'
+                '    proxy_set_header Cookie "";\n'
+                '    proxy_set_header X-Real-IP $remote_addr;\n'
+                '    proxy_read_timeout 15s;\n  }\n'
+                '  location / { return 302 %s; }\n}\n'
+                % (' '.join(ready), crt, key, config, int(conf['api_port']), web))
+    return out + '# END cloudpanel mail names %s\n' % domain
+
+
+def _names_issue(conf, domain, names) -> bool:
+    """One certificate for every name (HTTP-01, the webmail's acme.sh state, so
+    the daily webmail renewal also renews these)."""
+    acme = conf['acme_bin']
+    if not (os.path.isfile(acme) and os.access(acme, os.X_OK)):
+        return False
+    crt, key = name_pair(conf, domain)
+    ensure_dir(str(crt.parent), 0o750, 'root:root')
+    base = Path(conf['webmail_acme_dir'])
+    homes = ['--home', conf['acme_home'], '--config-home', str(base / 'config'),
+             '--cert-home', str(base / 'certs')]
+    env = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'HOME': '/root', 'LANG': 'C.UTF-8'}
+    wanted = [part for name in names for part in ('-d', name)]
+    issue = subprocess.run(
+        [acme, '--issue', '--server', conf['le_directory'], *wanted,
+         '-w', str(base / 'webroot'), '--keylength', '2048'] + homes,
+        capture_output=True, text=True, timeout=300, env=env)
+    if issue.returncode not in (0, 2):  # 2 = still valid
+        log('mail names certificate failed for %s (rc=%d)' % (domain, issue.returncode))
+        return False
+    # The reload command also runs right here: names-reload takes no lock.
+    subprocess.run(
+        [acme, '--install-cert', '-d', names[0], '--key-file', str(key),
+         '--fullchain-file', str(crt), '--reloadcmd', NAMES_RELOAD] + homes,
+        capture_output=True, text=True, timeout=180, env=env)
+    if not (crt.exists() and key.exists()):
+        return False
+    os.chmod(key, 0o600)
+    return True
+
+
+def _names_forget(conf, domain, names):
+    """Deleted domain: certificate, key and the renewal entry go too."""
+    for path in name_pair(conf, domain):
+        _unlink(path)
+    if names:
+        shutil.rmtree(Path(conf['webmail_acme_dir']) / 'certs' / valid_domain(names[0]),
+                      ignore_errors=True)
+
+
+def _names_reload(conf, state):
+    ready = ready_names(conf, state)
+    write_sni_table(conf, ready)
+    _write_secure(DOVECOT_NAMES, dovecot_names_conf(conf, ready), 0o600, 'root:root')
+    for service in ('postfix', 'dovecot'):
+        if systemctl_active(service):
+            systemctl(service, 'reload')
+    return _nginx_reload()
+
+
+def do_names_reload(conf, db: DB, payload=None):
+    return {'status': 'ok', 'nginx': _names_reload(conf, load_names(conf))}
+
+
+def do_names(conf, db: DB, payload: dict):
+    """Bring the names of every mail domain in line with DNS. Only a name that
+    already resolves to this server is asked for; the hourly timer picks up the
+    rest later. Has its own lock: a certificate takes a while and must not
+    keep mailbox changes waiting."""
+    if as_bool(payload.get('background', False), 'background'):
+        subprocess.run(['systemctl', 'start', '--no-block', NAMES_UNIT],
+                       capture_output=True, text=True, timeout=30)
+        return {'status': 'ok', 'started': True}
+    lock = open(str(Path(conf['state_dir']) / 'names.lock'), 'w')
+    try:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        return _names_apply(conf, db)
+    finally:
+        lock.close()
+
+
+def _names_apply(conf, db: DB):
+    settings = db.settings() or {}
+    # Without the database nothing is known: never read that as "no domains".
+    if not settings or not db.table_exists('mail_domains'):
+        raise HelperError('db_error', 'mail settings are not readable')
+    public = str(settings.get('mode') or conf.get('mode')) == 'public'
+    main_host = hostname(settings.get('hostname') or conf.get('hostname'))
+    domains = [item['domain'] for item in db.domains()] if public else []
+    taken = db.site_hostnames() | {main_host}
+    webmail = db.webmail_settings()
+    with_webmail = {item['domain'] for item in webmail.get('domains', [])
+                    if webmail.get('enabled') and item.get('enabled')}
+    state, now = load_names(conf), int(time.time())
+    before = json.dumps(state, sort_keys=True)
+    for gone in set(state) - set(domains):
+        _names_forget(conf, gone, state.pop(gone).get('names'))
+    managed = Path(conf['nginx_conf_dir'])
+    if public:
+        ensure_dir(str(Path(conf['webmail_acme_dir']) / 'webroot'), 0o755, 'root:root')
+    result, wanted, changed = {}, {}, False
+
+    def vhost(domain):
+        web = 'https://%s/' % ('webmail.' + domain if domain in with_webmail else domain)
+        body = names_vhost(conf, domain, wanted[domain],
+                           ready_names(conf, state).get(domain, []), main_host, web)
+        target = managed / ('cloudpanel-mailnames-%s.conf' % domain)
+        digest = hashlib.sha256(body.encode()).hexdigest()
+        # The WAF tool adds its own lines to the file: compare what we wrote.
+        if target.exists() and state.setdefault(domain, {}).get('vhost') == digest:
+            return False
+        _write_secure(str(target), body, 0o644, 'root:root')
+        state.setdefault(domain, {})['vhost'] = digest
+        return True
+
+    for domain in domains:
+        names = [prefix + '.' + domain for prefix in MAIL_NAMES + SETUP_NAMES]
+        # A name the customer runs as a site stays theirs.
+        wanted[domain] = [name for name in names
+                          if name not in taken and _resolves_here(name)]
+        if wanted[domain]:
+            changed = vhost(domain) or changed
+    keep = {'cloudpanel-mailnames-%s.conf' % domain for domain in domains if wanted[domain]}
+    for old in managed.glob('cloudpanel-mailnames-*.conf'):
+        if old.name not in keep:
+            _unlink(old)
+            changed = True
+    if changed:
+        nginx = _nginx_reload()
+        if nginx.get('error'):
+            raise HelperError('nginx', 'nginx refused the mail names', nginx)
+    for domain in domains:
+        item, names = state.setdefault(domain, {}), wanted[domain]
+        have = ready_names(conf, state).get(domain, [])
+        # A name that stopped resolving keeps its certificate until it runs out;
+        # asking again without it would only burn the issue limit.
+        if not names or set(names) <= set(have):
+            result[domain] = have
+            continue
+        if item.get('failed') == names and now - int(item.get('failed_at') or 0) < NAMES_RETRY_SECONDS:
+            result[domain] = have
+            continue
+        old_first = (item.get('names') or [None])[0]
+        if _names_issue(conf, domain, names):
+            if old_first and old_first != names[0]:
+                shutil.rmtree(Path(conf['webmail_acme_dir']) / 'certs' / old_first,
+                              ignore_errors=True)
+            item.update({'names': names})
+            item.pop('failed', None)
+            item.pop('failed_at', None)
+            vhost(domain)
+        else:
+            item.update({'failed': names, 'failed_at': now})
+        result[domain] = ready_names(conf, state).get(domain, [])
+    ensure_dir(conf['state_dir'], 0o750)
+    after = json.dumps(state, sort_keys=True)
+    if after != before:
+        _write_secure(str(names_state_path(conf)), after + '\n', 0o600, 'root:root')
+    nginx = _names_reload(conf, state) if after != before or changed else None
+    db.save_names({domain: result.get(domain, []) for domain in domains})
+    return {'status': 'ok', 'public': public, 'names': result, 'nginx': nginx,
+            'changed': after != before}
+
+
+VERBS.update({'names-apply': do_names, 'names-reload': do_names_reload})
+
+
+def main(argv):
+    if len(argv) != 2 or argv[1] in ('-h', '--help'):
+        print(json.dumps({'status': 'error', 'code': 'usage',
+                          'error': 'usage: cloudpanel-mail-helper <%s>' % '|'.join(VERBS)}))
+        return 2
+    verb = argv[1]
+    if verb not in VERBS:
+        print(json.dumps({'status': 'error', 'code': 'usage', 'error': 'unknown verb'}))
+        return 2
+    raw = ''
+    if not sys.stdin.isatty():
+        import select
+        ready, _, _ = select.select([sys.stdin], [], [], 1.0)
+        if ready:
+            raw = sys.stdin.read()
+    try:
+        payload = json.loads(raw) if raw.strip() else {}
+    except json.JSONDecodeError:
+        print(json.dumps({'status': 'error', 'code': 'bad_input',
+                          'error': 'stdin must be a JSON object'}))
+        return 2
+    if not isinstance(payload, dict):
+        print(json.dumps({'status': 'error', 'code': 'bad_input',
+                          'error': 'stdin must be a JSON object'}))
+        return 2
+    if os.geteuid() != 0 and verb not in ('status',):
+        print(json.dumps({'status': 'error', 'code': 'permission',
+                          'error': 'helper must run as root'}))
+        return 1
+    conf = load_conf()
+    db = DB(conf)
+    lock_path = '/run/cloudpanel-mail.lock'
+    try:
+        lock = open(lock_path, 'w')
+    except OSError:
+        lock = open(str(Path(conf['state_dir']) / 'lock'), 'w')
+    try:
+        # Read-only probes must not wait behind (or block) a long apply.
+        if verb not in LOCK_FREE_VERBS:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        func = VERBS[verb]
+        if verb == 'status':
+            result = func(conf, db)
+        else:
+            result = func(conf, db, payload)
+        print(json.dumps(result, sort_keys=True))
+        return 0
+    except HelperError as exc:
+        print(json.dumps({'status': 'error', 'code': exc.code, 'error': exc.message,
+                          'details': exc.details}, sort_keys=True))
+        return 1
+    except subprocess.TimeoutExpired:
+        print(json.dumps({'status': 'error', 'code': 'timeout',
+                          'error': 'a command timed out'}))
+        return 1
+    finally:
+        try:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+            lock.close()
+        except OSError:
+            pass
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv))

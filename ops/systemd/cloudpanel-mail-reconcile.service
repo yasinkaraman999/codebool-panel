@@ -1,0 +1,13 @@
+[Unit]
+Description=CloudPanel mail stack reconcile (drift -> apply-config)
+Documentation=file:/usr/local/sbin/cloudpanel-mail-helper
+After=postgresql@16-main.service
+ConditionPathExists=/usr/local/sbin/cloudpanel-mail-helper
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/cloudpanel-mail-helper reconcile
+Nice=10
+MemoryMax=128M
+TimeoutStartSec=180
+UMask=0077

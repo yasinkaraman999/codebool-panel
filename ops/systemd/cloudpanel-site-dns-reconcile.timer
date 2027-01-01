@@ -1,0 +1,14 @@
+[Unit]
+Description=Periodic public site DNS drift reconcile
+
+[Timer]
+OnBootSec=5min
+# A clock time, not "so long after the last run": that lost its next run when
+# systemd reloaded during a deploy, and the job silently stopped.
+OnCalendar=*:0/15
+RandomizedDelaySec=120
+Persistent=true
+Unit=cloudpanel-site-dns-reconcile.service
+
+[Install]
+WantedBy=timers.target

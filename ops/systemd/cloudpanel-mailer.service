@@ -1,0 +1,31 @@
+[Unit]
+Description=CloudPanel outbound mail delivery (oneshot)
+Documentation=file:/usr/local/sbin/cloudpanel-mailer
+After=postgresql@16-main.service network-online.target
+Wants=network-online.target
+# Runs when either channel is configured (mail and/or Telegram).
+ConditionPathExists=|/etc/cloudpanel-control/smtp.env
+ConditionPathExists=|/etc/cloudpanel-control/telegram.env
+
+[Service]
+Type=oneshot
+User=controlapi
+Group=controlapi
+Environment=CONTROL_SMTP_ENV=/etc/cloudpanel-control/smtp.env
+Environment=CONTROL_TELEGRAM_ENV=/etc/cloudpanel-control/telegram.env
+Environment="CONTROL_DATABASE_URL=dbname=cloudpanel_control user=controlapi host=/var/run/postgresql"
+ExecStart=/opt/cloudpanel-control/venv/bin/python /usr/local/sbin/cloudpanel-mailer --once
+Nice=10
+MemoryMax=96M
+TasksMax=16
+TimeoutStartSec=120
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LockPersonality=yes

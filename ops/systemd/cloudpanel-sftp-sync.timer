@@ -1,0 +1,11 @@
+[Unit]
+Description=Match SFTP accounts to the panel every minute
+
+[Timer]
+# Soon after boot: the chroots live in /run and must be built again.
+OnBootSec=20s
+OnUnitActiveSec=60s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

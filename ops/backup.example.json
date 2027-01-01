@@ -1,0 +1,78 @@
+{
+  "schema": 1,
+  "root": "/var/backups/cloudpanel",
+  "source_root": "/",
+  "target": {
+    "name": "local",
+    "root": "/var/backups/cloudpanel"
+  },
+  "schedule": {
+    "enabled": true,
+    "frequency": "daily",
+    "time": "06:40",
+    "timezone": "Europe/Istanbul",
+    "incremental": false,
+    "full_every": "weekly",
+    "content": {"config": true, "mail": true, "sites": true, "databases": true},
+    "exclude_logs": false,
+    "exclude_patterns": []
+  },
+  "settings": {
+    "compression": "fast",
+    "low_priority": false,
+    "keep_local_on_remote_failure": true
+  },
+  "retention": {
+    "daily": 7,
+    "weekly": 4,
+    "monthly": 3,
+    "keep_last": 2,
+    "min_runs": 2
+  },
+  "guards": {
+    "min_free_bytes": 2147483648,
+    "min_free_pct": 15
+  },
+  "encrypt": false,
+  "artifacts": {
+    "sites": true,
+    "mail": true,
+    "docker_volumes": true,
+    "secrets": true,
+    "api_code": true,
+    "control_db": true,
+    "mariadb": true,
+    "sqlite": true,
+    "pdns": true,
+    "configs": true
+  },
+  "exclude": [
+    "/etc/nginx/geoip",
+    "/opt/cloudpanel-control/venv",
+    "/home/clp/htdocs/app/files",
+    "/home/clp/backups"
+  ],
+  "alerts": {
+    "webhook_file": "/etc/cloudpanel-control/alert.url",
+    "stale_hours": 26
+  },
+  "keep_remote": {
+    "daily": 7,
+    "weekly": 4,
+    "monthly": 3,
+    "keep_last": 2,
+    "min_runs": 2
+  },
+  "encrypt_upload": true,
+  "verify_remote_after_upload": true,
+  "prune_remote": true,
+  "s3": {
+    "endpoint": "https://s3.example.net",
+    "bucket": "cloudpanel-backups",
+    "region": "us-east-1",
+    "path_style": true,
+    "remote": "minio",
+    "path": "cloudpanel",
+    "config": "/etc/cloudpanel-control/rclone.conf"
+  }
+}

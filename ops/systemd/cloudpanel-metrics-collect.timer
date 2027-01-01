@@ -1,0 +1,11 @@
+[Unit]
+Description=Collect CloudPanel metrics snapshots every minute
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=60s
+AccuracySec=5s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

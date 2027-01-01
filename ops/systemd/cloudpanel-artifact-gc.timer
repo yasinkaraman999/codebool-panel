@@ -1,0 +1,15 @@
+[Unit]
+Description=Sweep unreferenced release artifacts hourly
+
+[Timer]
+OnBootSec=15min
+# A clock time, not "so long after the last run": that lost its next run when
+# systemd reloaded during a deploy, and the job silently stopped.
+OnCalendar=*:20
+AccuracySec=2min
+RandomizedDelaySec=60s
+Persistent=true
+Unit=cloudpanel-artifact-gc.service
+
+[Install]
+WantedBy=timers.target

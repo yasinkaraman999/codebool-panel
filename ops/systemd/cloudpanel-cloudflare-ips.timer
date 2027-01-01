@@ -1,0 +1,11 @@
+[Unit]
+Description=Weekly refresh of nginx Cloudflare real-IP ranges
+
+[Timer]
+OnCalendar=Mon *-*-* 05:15:00 UTC
+RandomizedDelaySec=1800
+Persistent=true
+Unit=cloudpanel-cloudflare-ips.service
+
+[Install]
+WantedBy=timers.target

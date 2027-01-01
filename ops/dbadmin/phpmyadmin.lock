@@ -1,0 +1,5 @@
+# phpMyAdmin release installed by ops/cloudpanel-dbadmin (pinned; checked by sha256).
+# sha256 matches the official .sha256 published next to the tarball (2026-12-01).
+version=5.2.3
+url=https://files.phpmyadmin.net/phpMyAdmin/5.2.3/phpMyAdmin-5.2.3-all-languages.tar.xz
+sha256=57881348297c4412f86c410547cf76b4d8a236574dd2c6b7d6a2beebe7fc44e3

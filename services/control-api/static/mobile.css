@@ -1,0 +1,326 @@
+/* Codebool · mobile.css — "Tam mobil" (2026-12-16).
+ *
+ * Loaded LAST (after skin-v2.css) so it is the single owner of phone/tablet
+ * layout. Older @media rules in style.css / views.css / theme.css /
+ * skin-v2.css are left in place; where they disagree this file restates the
+ * winning value (with !important where the earlier rule used it).
+ *
+ * Breakpoints
+ *   ≤1024px  tablet: tighter content padding, side panels stack
+ *   ≤900px   drawer: sidebar becomes an off-canvas drawer (JS: uiSetDrawer),
+ *            compact top bar, page heads visible again with wrapping actions
+ *   ≤720px   phone: search collapses to an icon, popovers/menus become bottom
+ *            sheets, modals full screen, grids single column, tables → cards
+ *            (cells carrying data-label), 16px inputs, 44px touch targets
+ *   ≤360px   small phone: stat cards single column, breadcrumb = page name
+ *
+ * Table → card contract: a <td data-label="Sütun"> renders as
+ * "Sütun: value" inside a card; tables whose cells have no data-label keep
+ * the horizontal-scroll table (.tablewrap overflow-x:auto).
+ *
+ * Colours only come from the skin tokens (--sk-*) so dark theme follows.
+ */
+
+/* ------------------------------------------------------------ all sizes */
+
+/* stats.js charts carry width="100%" but the global `svg{width:19px}` rule
+   beat the attribute; size them from CSS so they follow their container. */
+svg.stats-chart,svg.stats-spark{display:block;width:100%;max-width:100%;height:auto}
+
+/* Touch devices: hover-only reveals get a permanent state. */
+@media (hover:none){
+  .fm-tile .fm-tile-check,.fm .fm-tile-more{opacity:1}
+}
+
+/* Wide tables keep a momentum horizontal scroll everywhere. */
+.tablewrap,.table-wrap,.dns-tablewrap,.files-table-wrap{-webkit-overflow-scrolling:touch;overscroll-behavior-x:contain}
+
+/* --------------------------------------------------------------- ≤1024 tablet */
+@media (max-width:1024px){
+  .workspace-main{padding:16px 18px!important}
+  .cu-layout,.dom-pano,.sub-row-layout{grid-template-columns:minmax(0,1fr)!important}
+  .pagehead,.panel-head,.panelhead{flex-wrap:wrap}
+  .page-actions{flex-wrap:wrap}
+  .sub-stat-grid,.sub-acc-cols,.cust-grid{grid-template-columns:repeat(auto-fit,minmax(min(100%,280px),1fr))}
+  /* row buttons never collapse letter-by-letter in narrow columns */
+  td :is(button,.btn,a.button){white-space:nowrap;overflow-wrap:normal;word-break:normal}
+}
+
+/* ------------------------------------------------------------- ≤900 drawer */
+@media (max-width:900px){
+  /* One scroller: shell = column, workspace-main scrolls, drawer is fixed. */
+  .app-shell{display:flex!important;flex-direction:column!important;height:100dvh!important;min-height:0!important;padding:0!important}
+  .app-shell>.workspace{flex:1 1 auto;min-height:0;height:auto!important;width:100%!important;overflow:hidden}
+  .workspace-main{flex:1 1 auto!important;min-height:0!important;height:auto!important;width:100%!important;max-width:none!important;overflow-y:auto!important;overflow-x:hidden!important;-webkit-overflow-scrolling:touch;
+    padding:14px max(14px,env(safe-area-inset-right)) max(24px,calc(16px + env(safe-area-inset-bottom))) max(14px,env(safe-area-inset-left))!important}
+
+  /* Drawer (restates style.css/skin-v2 721–900 and overrides the skin-v2
+     ≤720 "top strip" so phones get the same drawer). */
+  .app-shell aside.sidebar{
+    position:fixed!important;top:0!important;left:0!important;bottom:0!important;z-index:70!important;
+    display:flex!important;flex-direction:column!important;gap:0!important;
+    width:min(304px,86vw)!important;height:100dvh!important;max-height:100dvh!important;
+    padding:env(safe-area-inset-top) 6px max(12px,env(safe-area-inset-bottom)) max(6px,env(safe-area-inset-left))!important;
+    transform:translateX(-102%)!important;visibility:hidden;
+    transition:transform .22s ease,visibility 0s linear .22s;
+    overflow:hidden!important;overscroll-behavior:contain;
+    border:0!important;border-right:1px solid var(--sk-border)!important;border-radius:0!important;
+    background:var(--sk-surface)!important;box-shadow:0 18px 48px rgba(16,24,40,.22)!important;
+  }
+  body.nav-open .app-shell aside.sidebar{transform:none!important;visibility:visible;transition:transform .22s ease}
+  /* style.css put touch-action:none on body, which also killed scrolling the
+     drawer's own nav on touch. Lock the page instead, keep the drawer free. */
+  body.nav-open{touch-action:auto!important;overflow:hidden!important}
+  body.nav-open .workspace-main{overflow:hidden!important}
+  .nav-scrim{display:block!important;position:fixed!important;inset:0!important;z-index:65!important;background:rgba(16,24,40,.42)!important;touch-action:none}
+  .nav-scrim[hidden]{display:none!important}
+  .app-shell .nav-toggle{display:inline-flex!important;flex:0 0 auto}
+  .app-shell .nav-drawer-close{display:inline-flex!important}
+  .app-shell .nav-collapse{display:none!important}
+  .app-shell .side-head{flex:0 0 auto!important;height:56px!important;min-height:56px!important;margin:0!important;padding:0 6px 0 12px!important;border-bottom:1px solid var(--sk-border)!important}
+  .app-shell .brand-btn .brand{font-size:15px}
+  .app-shell .nav-scroll{display:grid!important;align-content:start;align-items:stretch!important;flex:1 1 auto!important;min-height:0!important;overflow-x:hidden!important;overflow-y:auto!important;padding:8px 2px 16px!important;-webkit-overflow-scrolling:touch}
+  .app-shell .nav .nav-group{display:grid!important;flex:none!important;align-items:stretch!important;gap:2px!important}
+  .app-shell .nav .nav-group-btn{flex:none!important;width:100%;min-height:44px!important;padding:8px 10px!important;font-size:12px!important}
+  .app-shell .nav .nav-items{display:grid!important;flex:none!important;gap:0!important;padding:0 0 8px!important}
+  .app-shell .nav .nav-items[hidden]{display:none!important}
+  .app-shell .nav .nav-item{flex:none!important;width:100%;min-height:44px!important;padding:8px 12px 8px 38px!important;font-size:14px!important;border:0!important;border-left:3px solid transparent!important;border-radius:var(--sk-radius-sm)!important}
+  .app-shell .nav .nav-item.active,.app-shell .nav .nav-single.active{border-left-color:var(--sk-accent)!important;border-bottom-color:transparent!important}
+  .app-shell .sidefoot{display:block!important}
+  .app-shell.collapsed .nav-group-label,.app-shell.collapsed .brand-name{display:revert}
+
+  /* Compact top bar: [☰] [breadcrumb……] [search] [bell] [avatar] */
+  .app-topbar{display:flex!important;flex-wrap:wrap!important;align-items:center!important;gap:6px!important;
+    height:auto!important;min-height:56px!important;
+    padding:max(6px,env(safe-area-inset-top)) max(10px,env(safe-area-inset-right)) 6px max(10px,env(safe-area-inset-left))!important}
+  .app-topbar .breadcrumb{order:0!important;flex:1 1 0!important;min-width:0!important;font-size:13px!important;overflow:hidden}
+  .app-topbar .breadcrumb>*{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .app-topbar .breadcrumb>:not(:last-child){max-width:40%}
+  .app-topbar .breadcrumb>.crumb-sep{flex-shrink:0;overflow:visible}
+  .app-topbar .breadcrumb strong{font-size:14px}
+  /* .top-actions dissolves so its children share the bar's flex line; the
+     dashboard quick actions (only shown in .top-page) get their own row. */
+  .top-actions{display:contents!important}
+  .top-actions>*{flex:0 0 auto}
+  .top-page{display:none!important}
+  .top-page:has(.quick-actions){display:flex!important;order:10;flex:1 1 100%!important;min-width:0;overflow-x:auto;scrollbar-width:none;padding:2px 0 4px}
+  .top-page:has(.quick-actions)::-webkit-scrollbar{display:none}
+  .top-page .quick-actions{flex-wrap:nowrap!important;gap:8px}
+  .top-page .quick-actions button{display:inline-flex!important;flex:0 0 auto}
+  .global-search{flex:0 1 220px!important;width:220px!important;max-width:40vw!important;min-width:0}
+  .search-kbd{display:none!important}
+  .search-results{max-height:min(60dvh,420px)!important}
+
+  /* Page heads: skin-v2 hides them and mirrors buttons into .top-page,
+     which is not shown ≤900 — show the real head again, compact. */
+  #content .pagehead{display:flex!important;flex-wrap:wrap;align-items:flex-start!important;gap:10px!important;margin:0 0 14px!important;padding:0 0 12px!important}
+  #content .pagehead>div:first-child{flex:1 1 220px;min-width:0}
+  #content .pagehead .eyebrow{display:none}
+  #content .pagehead h1{font-size:19px!important;line-height:1.25;margin:0 0 2px!important;letter-spacing:-.2px;overflow-wrap:anywhere}
+  #content .pagehead .muted{font-size:12px;max-width:none;margin:0}
+  #content .pagehead .page-actions{flex:1 1 100%;width:100%;flex-wrap:wrap;gap:8px}
+  #content .pagehead .page-actions>.tabbar{flex:1 1 100%}
+
+  /* Tabs: one scrollable row, active tab kept in view by app.js. */
+  .tabbar{flex-wrap:nowrap!important;overflow-x:auto!important;overflow-y:hidden;scrollbar-width:none;-webkit-overflow-scrolling:touch;scroll-padding-inline:24px;overscroll-behavior-x:contain}
+  .tabbar::-webkit-scrollbar{display:none}
+  .tabbar .tab{flex:0 0 auto}
+
+  .modal-backdrop,.dns-overlay{padding:12px 10px 20px!important}
+  .health-banner{margin:10px 0 0!important}
+}
+
+/* -------------------------------------------------------------- ≤720 phone */
+@media (max-width:720px){
+  /* Search → icon; tapping it expands over the whole top bar. */
+  .global-search{position:relative!important;flex:0 0 44px!important;width:44px!important;height:44px;max-width:none!important}
+  .global-search .search-icon{inset:0;left:0!important;z-index:1;place-items:center;pointer-events:none}
+  .global-search .search-icon svg{width:18px;height:18px}
+  .app-topbar .global-search input{width:44px;height:44px!important;min-height:44px!important;padding:0!important;font-size:16px!important;
+    color:transparent!important;caret-color:transparent;border-color:var(--sk-border)!important;cursor:pointer}
+  .app-topbar .global-search input::placeholder{color:transparent!important}
+  .app-topbar .global-search input::-webkit-search-cancel-button{display:none}
+  .global-search:focus-within,.global-search:has(.search-results:not([hidden])){position:absolute!important;z-index:6;
+    top:max(6px,env(safe-area-inset-top));left:max(10px,env(safe-area-inset-left));right:max(10px,env(safe-area-inset-right));width:auto!important;height:44px}
+  .global-search:focus-within .search-icon,.global-search:has(.search-results:not([hidden])) .search-icon{right:auto;width:40px}
+  .app-topbar .global-search:focus-within input,.app-topbar .global-search:has(.search-results:not([hidden])) input{width:100%;padding:0 12px 0 40px!important;color:var(--sk-ink)!important;caret-color:auto;cursor:text}
+  .app-topbar .global-search:focus-within input::placeholder{color:var(--sk-muted)!important}
+  .search-results{position:absolute!important;top:calc(100% + 6px)!important;left:0!important;right:0!important;width:auto!important;max-height:min(70dvh,480px)!important}
+  .search-hit{min-height:48px!important}
+
+  /* Bell / account popovers → bottom sheets. */
+  .popover{position:fixed!important;z-index:85!important;top:auto!important;left:0!important;right:0!important;bottom:0!important;
+    width:auto!important;max-width:none!important;max-height:80dvh;overflow-y:auto;overscroll-behavior:contain;
+    border-radius:14px 14px 0 0!important;padding:8px 8px max(12px,env(safe-area-inset-bottom))!important;
+    box-shadow:0 -12px 40px rgba(16,24,40,.22)!important}
+  .popover::before{content:"";display:block;width:36px;height:4px;margin:2px auto 8px;border-radius:2px;background:var(--sk-border-hover)}
+  .popover [role="menuitem"]{min-height:48px!important;font-size:15px!important;padding:12px!important}
+
+  /* Row menus (KatmanMenu ⋮) → bottom sheet; JS left/top are overridden. */
+  .km-menu{left:0!important;right:0!important;top:auto!important;bottom:0!important;min-width:0!important;max-width:none!important;width:auto!important;
+    max-height:70dvh;overflow-y:auto;overscroll-behavior:contain;border-radius:14px 14px 0 0!important;
+    padding:8px 8px max(12px,env(safe-area-inset-bottom))!important;animation:none!important;box-shadow:0 -12px 40px rgba(16,24,40,.22)!important}
+  .km-item{min-height:48px!important;font-size:15px!important;padding:10px 12px!important}
+
+  /* Breadcrumb: only the page name fits; detail pages have their own back button. */
+  .app-topbar .breadcrumb>:not(:last-child){display:none}
+  .app-topbar .crumb-link{display:inline-block;padding:12px 0;overflow:hidden;text-overflow:ellipsis;max-width:100%}
+
+  /* Content rhythm */
+  .workspace-main{padding:12px max(12px,env(safe-area-inset-right)) max(24px,calc(16px + env(safe-area-inset-bottom))) max(12px,env(safe-area-inset-left))!important}
+  .panel{padding:14px!important;border-radius:var(--sk-radius)!important}
+  .panel-head,.panelhead,.filterbar,.row{flex-wrap:wrap}
+  .filterbar .filter-search{flex:1 1 100%;max-width:none!important}
+  .page-actions>button,.page-actions>a{flex:1 1 auto}
+
+  /* Grids → one column (stats stay two-up, see ≤360). */
+  .dash-grid,.dash-grid.wide-left,.grid2,.formgrid,.detail-grid,.plan-grid,.wizard-grid,.wizard-summary,.intent-grid,
+  .chart-grid,.ext-grid,.stats-charts,.sub-stat-grid,.sub-acc-cols,.sub-acc-kv,.sub-acc-res,.sub-tool-grid,.cust-grid,
+  .cust-links,.su-ops-grid,.bl-parties,.hosting-grid,.sk-monitor-grid,.res-legend,.res-trend-grid,.quick-grid,
+  .mail-form-grid,.dns-options,.cu-layout,.dom-pano,.sub-row-layout,.rs-quota-grid,.wr-user{grid-template-columns:minmax(0,1fr)!important}
+  .stat-card{flex:1 1 calc(50% - 1px)!important;flex-basis:calc(50% - 1px)!important}
+  .detail-item.wide{grid-column:auto}
+  .sub-pie{width:110px;height:110px}
+
+  /* Forms: full width, 16px text (no iOS zoom), 44px controls. */
+  input:not([type=checkbox]):not([type=radio]):not([type=range]):not([type=file]):not([type=color]),select,textarea{font-size:16px!important;max-width:100%}
+  input:not([type=checkbox]):not([type=radio]):not([type=range]):not([type=file]):not([type=color]),select{min-height:44px!important;height:44px!important;line-height:1.3!important}
+  input[type=checkbox],input[type=radio]{width:20px;height:20px;min-height:0!important}
+  label,.field,.inline-field{min-width:0}
+  .formgrid button,.quota button{width:100%}
+  .quota label{grid-template-columns:minmax(0,1fr)!important}
+
+  /* Modals (app modal, DNS, files) → full screen, scrolling body, sticky footer. */
+  .modal-backdrop,.dns-overlay,.files-overlay{padding:0!important;align-items:stretch!important;overflow:hidden!important}
+  .modal,.modal.wide,.dns-dialog,.files-dialog,.files-overlay .files-dialog,.fm-dialog-wide{
+    width:100%!important;max-width:none!important;height:100dvh!important;max-height:100dvh!important;margin:0!important;
+    border:0!important;border-radius:0!important;box-shadow:none!important}
+  .modal{display:flex!important;flex-direction:column}
+  .modal-head{flex:0 0 auto;padding:max(10px,env(safe-area-inset-top)) 14px 10px!important;border-radius:0!important;align-items:center!important}
+  .modal-head .icon-btn{width:44px!important;height:44px!important;min-height:44px!important}
+  .modal-body{flex:1 1 auto;min-height:0;overflow-y:auto;overscroll-behavior:contain;-webkit-overflow-scrolling:touch;padding:14px!important}
+  .modal-foot{flex:0 0 auto;padding:10px 14px max(10px,env(safe-area-inset-bottom))!important}
+  .modal-foot>button,.dns-modal-actions>button,.files-dialog-footer>button{flex:1 1 auto}
+  .dns-dialog,.files-dialog{display:flex!important;flex-direction:column;overflow-y:auto!important;overscroll-behavior:contain;padding:max(12px,env(safe-area-inset-top)) 14px 0!important}
+  .dns-dialog-title,.files-dialog-title{margin:calc(-1 * max(12px,env(safe-area-inset-top))) -14px 12px!important;padding:max(12px,env(safe-area-inset-top)) 14px 12px!important}
+  .dns-modal-actions,.files-dialog-footer{position:sticky;bottom:0;z-index:2;margin:auto -14px 0!important;padding:10px 14px max(10px,env(safe-area-inset-bottom))!important}
+  .files-dialog .files-editor{max-height:none;min-height:50dvh}
+
+  /* Wizard (new subscription) */
+  .wizard-steps{flex-wrap:nowrap!important;overflow-x:auto;scrollbar-width:none;padding-bottom:2px}
+  .wizard-steps::-webkit-scrollbar{display:none}
+  .wizard-steps span{flex:0 0 auto;white-space:nowrap}
+  .intent-card{min-height:0!important}
+
+  /* Toasts: bottom, above the home indicator; on top while a modal is open. */
+  #notice:not(:empty){top:auto!important;bottom:calc(12px + env(safe-area-inset-bottom))!important;
+    left:max(12px,env(safe-area-inset-left))!important;right:max(12px,env(safe-area-inset-right))!important;
+    max-width:none!important;z-index:95!important;font-size:14px!important}
+  body:has(#modal-root .modal-backdrop,.dns-overlay,.files-overlay) #notice:not(:empty){bottom:auto!important;top:calc(8px + env(safe-area-inset-top))!important}
+  .fm-status{left:12px;right:12px;bottom:calc(12px + env(safe-area-inset-bottom));max-width:none}
+
+  /* Charts */
+  .health-spark{display:block;max-width:100%}
+  .sk-chart-svg{height:72px}
+  .res-spark{width:100%;max-width:160px}
+  .backup-trend svg{max-width:100%}
+  .sk-traffic-panel .sk-card-head h2{font-size:18px}
+
+  /* ---- Tables → cards (only tables whose cells carry data-label) ---- */
+  table:not(.fm-table):not(.lg-table):has(td[data-label]){display:block;min-width:0!important;width:100%;font-size:14px}
+  table:not(.fm-table):not(.lg-table):has(td[data-label]) thead{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+  table:not(.fm-table):not(.lg-table):has(td[data-label]) tbody{display:grid;gap:10px}
+  table:not(.fm-table):not(.lg-table):has(td[data-label]) tr{position:relative;display:block;padding:10px 12px;border:1px solid var(--sk-border);border-radius:var(--sk-radius);background:var(--sk-surface)}
+  table:not(.fm-table):not(.lg-table):has(td[data-label]) td{display:grid;grid-template-columns:minmax(88px,36%) minmax(0,1fr);gap:0 10px;align-items:start;
+    padding:6px 0!important;border:0!important;background:transparent!important;text-align:left!important;width:auto!important;max-width:none!important;height:auto!important;min-height:0!important;white-space:normal;overflow-wrap:anywhere}
+  table:not(.fm-table):not(.lg-table):has(td[data-label]) td>*{justify-self:start;max-width:100%}
+  /* The label owns column 1, so extra lines of a cell stay under the value. */
+  table:not(.fm-table):not(.lg-table):has(td[data-label]) td::before{grid-row:1/span 12}
+  table:not(.fm-table):not(.lg-table):has(td[data-label]) td[data-label]:empty{display:none}
+  table:not(.fm-table):not(.lg-table):has(td[data-label]) td+td{border-top:1px solid var(--sk-grid,var(--sk-border))!important}
+  table:not(.fm-table):not(.lg-table):has(td[data-label]) td::before{content:attr(data-label);font-size:12px;font-weight:600;color:var(--sk-muted);line-height:1.5}
+  table:not(.fm-table):not(.lg-table):has(td[data-label]) td:not([data-label]),
+  table:not(.fm-table):not(.lg-table):has(td[data-label]) td[data-label=""]{display:block}
+  table:not(.fm-table):not(.lg-table):has(td[data-label]) td:not([data-label])::before,
+  table:not(.fm-table):not(.lg-table):has(td[data-label]) td[data-label=""]::before{display:none}
+  table:not(.fm-table):not(.lg-table):has(td[data-label]) td[colspan]{display:block;text-align:center!important}
+  /* group/header rows inside tbody (th cells) become card captions */
+  table:not(.fm-table):not(.lg-table):has(td[data-label]) tbody tr:has(>th){padding:8px 2px 0;border:0;background:transparent}
+  table:not(.fm-table):not(.lg-table):has(td[data-label]) tbody th{display:block;padding:0!important;border:0!important;background:transparent!important}
+  /* row actions → card footer; a lone ⋮ menu → top-right corner */
+  table:not(.fm-table):not(.lg-table):has(td[data-label]) td:is(.row-actions,[class*="-row-actions"],.sub-mail-actions,.actions,.cell-actions),
+  table:not(.fm-table):not(.lg-table):has(td[data-label]) td:last-child:not(.km-cell,.cu-menu-cell,.dom-menu-cell):has(>button,>a.button,>.btn,>.row,>div>button){
+    display:flex!important;flex-wrap:wrap;gap:8px;justify-content:flex-end;margin-top:4px;padding-top:10px!important}
+  table:not(.fm-table):not(.lg-table):has(td[data-label]) td:is(.row-actions,[class*="-row-actions"],.sub-mail-actions,.actions,.cell-actions)::before,
+  table:not(.fm-table):not(.lg-table):has(td[data-label]) td:last-child:not(.km-cell,.cu-menu-cell,.dom-menu-cell):has(>button,>a.button,>.btn,>.row,>div>button)::before{display:none}
+  table:not(.fm-table):not(.lg-table):has(td[data-label]) td:is(.row-actions,[class*="-row-actions"],.sub-mail-actions,.actions,.cell-actions) button,
+  table:not(.fm-table):not(.lg-table):has(td[data-label]) td:last-child:has(>button,>a.button,>.btn) :is(button,a.button,.btn){flex:1 1 auto}
+  table:not(.fm-table):not(.lg-table):has(td[data-label]) td:is(.km-cell,.cu-menu-cell,.dom-menu-cell){position:absolute;top:4px;right:4px;display:block;padding:0!important;border:0!important}
+  table:not(.fm-table):not(.lg-table):has(td[data-label]) td:is(.km-cell,.cu-menu-cell,.dom-menu-cell)::before{display:none}
+  table:not(.fm-table):not(.lg-table):has(td[data-label]) tr:has(>td:is(.km-cell,.cu-menu-cell,.dom-menu-cell)){padding-right:52px}
+  table:not(.fm-table):not(.lg-table):has(td[data-label]) td.check-cell{display:block;width:auto!important}
+  /* wrapper: no nested vertical scroll / box around cards */
+  :is(.tablewrap,.table-wrap,.dns-tablewrap):has(>table td[data-label]){max-height:none!important;overflow:visible!important;border:0!important;background:transparent!important;margin-right:0!important;padding-right:0!important}
+  /* tables without labels: keep a readable horizontal scroll */
+  .tablewrap,.table-wrap,.dns-tablewrap{max-height:none!important;overflow-x:auto!important;margin-right:0!important;padding-right:0!important}
+  table:not(:has(td[data-label])) th{white-space:nowrap}
+  table:not(:has(td[data-label])) td{overflow-wrap:normal;word-break:normal}
+
+  /* ---- File manager ---- */
+  .fm .fm-btn{min-height:44px!important;height:44px!important;padding:0 12px;font-size:14px}
+  .fm .fm-icon-btn{width:44px}
+  .fm input.fm-input.fm-input:not([type=checkbox]):not([type=radio]),.fm select.fm-input.fm-input{height:44px!important;min-height:44px!important;font-size:16px!important}
+  .fm-pathrow,.fm-toolbar{gap:8px}
+  .fm-area{flex:1 1 100%!important;max-width:none!important}
+  .fm-pathgroup{flex:1 1 100%!important}
+  .fm-pathbar{height:44px!important}
+  .fm .fm-crumb{height:36px!important;min-height:36px!important;max-width:42vw}
+  .fm-searchbox{flex:1 1 100%!important}
+  .fm .fm-search{width:auto!important;flex:1 1 auto}
+  .fm-tb-left,.fm-tb-right{flex:1 1 100%}
+  .fm-selbar{flex:1 1 100%}
+  .fm-scroll{max-height:none!important}
+  .fm-th-size,.fm-td-size{width:84px}
+  .fm-td{height:52px!important}
+  .fm-td-name{font-size:15px}
+  .fm-td-check,.fm-th-check{width:44px}
+  .fm .fm-more,.fm .km-trigger{width:44px!important;height:44px!important;min-height:44px!important}
+  .fm-grid{grid-template-columns:repeat(auto-fill,minmax(104px,1fr))}
+  .files-table{min-width:640px}
+  .lg-table{min-width:640px}
+
+  .password-field button{min-height:38px!important}
+
+  /* Billing / invoice lines */
+  .bl-totals{width:100%;min-width:0}
+  .bl-line-row{grid-template-columns:1fr 1fr!important}
+}
+
+/* ------------------------------------------ touch targets (phones + touch tablets) */
+@media (max-width:720px),(pointer:coarse) and (max-width:1024px){
+  :is(button,[role="button"],a.button,.btn):not(.crumb-link,.fm-crumb,.fm-sort,.fm-name,.res-toggle,.hp-btn,.password-field>button){min-height:44px!important}
+  /* Küçük yuvarlak kalır; dokunma alanı görünmeden büyür. */
+  .hp-btn{position:relative}
+  .hp-btn::after{content:"";position:absolute;inset:-12px}
+  .app-shell .nav :is(.nav-item,.nav-group-btn,.nav-single){min-height:44px!important}
+  .icon-btn,.km-trigger,.user-btn{min-width:44px!important;width:44px!important;height:44px!important;min-height:44px!important}
+  .user-btn .avatar{width:34px!important;height:34px!important}
+  .tab{min-height:44px!important}
+  .res-toggle{width:36px;height:36px}
+  .top-page button{height:44px!important}
+}
+
+/* --------------------------------------------------------- ≤360 small phone */
+@media (max-width:360px){
+  .stat-card{flex-basis:100%!important}
+  .app-topbar{gap:4px!important;padding-left:max(6px,env(safe-area-inset-left))!important;padding-right:max(6px,env(safe-area-inset-right))!important}
+  .workspace-main{padding-left:max(10px,env(safe-area-inset-left))!important;padding-right:max(10px,env(safe-area-inset-right))!important}
+  table:not(.fm-table):not(.lg-table):has(td[data-label]) td{grid-template-columns:minmax(0,1fr)}
+  table:not(.fm-table):not(.lg-table):has(td[data-label]) td::before{font-size:11px;grid-row:auto}
+  .fm-th-size,.fm-td-size{display:none}
+  .mini-grid,.kv-grid,.status-strip{grid-template-columns:minmax(0,1fr)!important}
+}
+
+@media (prefers-reduced-motion:reduce){
+  .app-shell aside.sidebar{transition:none!important}
+}

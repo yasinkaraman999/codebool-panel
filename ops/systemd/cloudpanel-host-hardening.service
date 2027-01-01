@@ -1,0 +1,6 @@
+[Unit]
+Description=Reconcile host hardening and scan the clp sudo log
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/cloudpanel-host-hardening apply

@@ -1,0 +1,42 @@
+[Unit]
+Description=CloudPanel metrics exporter and alert evaluator
+After=network.target postgresql@16-main.service
+Wants=postgresql@16-main.service
+
+[Service]
+Type=simple
+User=cloudpanel-metrics
+Group=cloudpanel-metrics
+ExecStart=/usr/bin/python3 -I /usr/local/sbin/cloudpanel-metrics
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=METRICS_SNAPSHOT_DIR=/run/cloudpanel-metrics
+Environment=METRICS_STATE_DIR=/var/lib/cloudpanel-metrics
+Restart=always
+RestartSec=5
+StateDirectory=cloudpanel-metrics
+StateDirectoryMode=0700
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_UNIX AF_INET
+IPAddressAllow=localhost
+IPAddressDeny=any
+MemoryMax=48M
+TasksMax=8
+CPUQuota=10%
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

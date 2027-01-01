@@ -1,0 +1,13 @@
+[Unit]
+Description=Sweep rate-limited mail out of the maildrop every 30 seconds
+
+[Timer]
+# Pickup retries a soft-rejected file every few seconds and each retry is a
+# full rspamd scan; a short sweep interval keeps a spam burst cheap.
+OnBootSec=1min
+OnUnitActiveSec=30s
+AccuracySec=5s
+Unit=cloudpanel-mail-limit.service
+
+[Install]
+WantedBy=timers.target

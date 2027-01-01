@@ -1,0 +1,6 @@
+[Unit]
+Description=Copy the panel host certificate to MariaDB (docs/database-remote.md)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/cloudpanel-db-tls

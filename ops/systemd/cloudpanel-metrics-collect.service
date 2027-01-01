@@ -1,0 +1,19 @@
+[Unit]
+Description=Collect privileged CloudPanel metrics snapshots
+After=docker.service mariadb.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/cloudpanel-metrics-collect
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+ReadWritePaths=/run/cloudpanel-metrics
+RuntimeDirectory=cloudpanel-metrics
+RuntimeDirectoryPreserve=yes
+RuntimeDirectoryMode=0755
+MemoryMax=64M
+# 8 probe threads + coordinator run beside docker/psql children (uptime.json).
+TasksMax=32
+CPUQuota=20%

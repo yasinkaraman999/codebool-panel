@@ -1,0 +1,1870 @@
+#!/usr/bin/python3 -I
+"""Root helper for the CloudPanel WordPress toolkit (M1).
+
+Every privileged WordPress action enters here, never through the API process
+and never through PHP-FPM. The contract is deliberately narrow:
+
+* exactly one verb from ``VERBS`` on argv, no other argument;
+* one JSON object on stdin (bounded), no shell string anywhere;
+* WP-CLI runs as the *site user* with a fixed environment and an explicit
+  ``--path``; ``open_basedir`` is cleared only for the CLI child because the
+  FPM pool's jail would otherwise block WP-CLI's own file operations;
+* ``WPCLI`` is a pinned, digest-verified phar, installed root-owned 0644;
+* one ``flock`` per site serialises operations (4 GB envelope);
+* audit lines contain verb/site/status only -- never stdin, passwords, argv
+  secrets or raw WP-CLI stderr;
+* the site owns its home, so every path below it is attacker-controlled: files
+  there are read and written with the site's own privileges (``as_site``), and
+  the few root-only steps (chown, reading for a backup) work on directory file
+  descriptors opened component by component without following symlinks.
+
+The helper is also importable for tests; ``main`` is inert unless executed.
+"""
+from __future__ import annotations
+
+import base64
+import contextlib
+import dataclasses
+import datetime
+import fcntl
+import hashlib
+import json
+import os
+import pwd
+import re
+import secrets
+import shutil
+import stat
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+VERBS = ('detect', 'status', 'install', 'password', 'update', 'scan', 'backup', 'restore',
+         'clone-staging', 'health')
+
+WPCLI_VERSION = '2.12.0'
+WPCLI_SHA256 = 'ce34ddd838f7351d6759068d09793f26755463b4a4610a5a5c0a97b68220d85c'
+WPCLI = Path('/usr/local/share/cloudpanel-wp/wp-cli-%s.phar' % WPCLI_VERSION)
+WPCLI_FALLBACK = Path('/usr/bin/wp')
+_WPCLI_CACHE = []
+PHP_BIN = '/usr/bin/php8.3'
+CURL = '/usr/bin/curl'
+TAR = '/usr/bin/tar'
+ZSTD = '/usr/bin/zstd'
+NGINX = '/usr/sbin/nginx'
+SYSTEMCTL = '/usr/bin/systemctl'
+
+HOME_ROOT = Path('/home')
+BACKUP_ROOT = Path('/var/backups/cloudpanel/wp')
+AUDIT_PATH = Path('/var/log/cloudpanel/wp-audit.jsonl')
+LOCK_DIR = Path('/run/lock/cloudpanel-wp')
+RUNTIME_DIR = Path('/run/cloudpanel-wp')
+NGINX_BACKUP = Path('/var/lib/cloudpanel/wp/nginx')
+HTPASSWD_DIR = Path('/etc/nginx/wp-staging')
+SITES_ENABLED = Path('/etc/nginx/sites-enabled')
+ABANDONED_CACHE = Path('/usr/local/share/cloudpanel-wp/abandoned-plugins.json')
+
+SITE_RE = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
+DOMAIN_RE = re.compile(r'^[a-z0-9](?:[a-z0-9.-]{1,251})[a-z0-9]$')
+SLUG_RE = re.compile(r'^[a-z0-9][a-z0-9._-]{0,99}$')
+LOCALE_RE = re.compile(r'^[a-z]{2,3}(?:_[A-Z]{2})?$')
+DB_RE = re.compile(r'^[a-z][a-z0-9-]{2,30}$')
+DBUSER_RE = re.compile(r'^[a-z][a-z0-9-]{2,30}$')
+EMAIL_RE = re.compile(r'^[^@\s<>]{1,64}@[^@\s<>]{1,190}\.[A-Za-z]{2,24}$')
+ADMIN_USER_RE = re.compile(r'^[A-Za-z0-9._@-]{1,60}$')
+BACKUP_RE = re.compile(r'^\d{8}T\d{6}Z-[a-z0-9][a-z0-9-]{0,39}$')
+TAG_RE = re.compile(r'^[a-z0-9][a-z0-9-]{0,19}$')
+PASSWORD_RE = re.compile(r'^[A-Za-z0-9._~!@#%^+=-]{12,128}$')
+MAX_STDIN = 64 * 1024
+# WordPress core comes only from the panel's pin (wordpress_api.WORDPRESS_CORE): the exact release tarball on
+# wordpress.org, verified against the pinned sha256 before a byte is extracted.
+CORE_VERSION_RE = re.compile(r'^\d{1,2}\.\d{1,2}(?:\.\d{1,3})?$')
+CORE_URL = 'https://wordpress.org/wordpress-%s.tar.gz'
+SHA256_RE = re.compile(r'^[0-9a-f]{64}$')
+CORE_MAX_BYTES = 64 * 1024 * 1024
+CORE_FETCH_TIMEOUT = 120
+MAX_OUTPUT = 2 << 20
+
+TIMEOUTS = {
+    'detect': 60, 'status': 120, 'install': 900, 'update': 1200,
+    'scan': 300, 'backup': 1200, 'restore': 1200, 'clone-staging': 1800,
+    'health': 30,
+}
+
+# WordPress support windows published by the project. Branches older than the
+# oldest entry are treated as EOL as well. Kept offline by design.
+EOL_BRANCHES = {
+    '5.9': '2024-01-24', '6.0': '2024-04-02', '6.1': '2024-11-12',
+    '6.2': '2025-04-08', '6.3': '2025-07-15', '6.4': '2025-11-04',
+    '6.5': '2026-04-08', '6.6': '2026-07-16', '6.7': '2026-11-04',
+    '6.8': '2027-04-08', '6.9': '2027-07-15',
+}
+
+EXIT = {'invalid': 2, 'not_found': 3, 'conflict': 4, 'busy': 5,
+        'unsupported': 6, 'failed': 7, 'timeout': 8, 'capacity': 4,
+        'rolled_back': 9}
+
+
+class HelperError(Exception):
+    def __init__(self, code, message='', exit_code=None):
+        super().__init__(message or code)
+        self.code = code if code in EXIT else 'failed'
+        self.message = message or self.code
+        self.exit_code = exit_code if exit_code is not None else EXIT[self.code]
+
+
+@dataclasses.dataclass(frozen=True)
+class Site:
+    site_id: str
+    domain: str
+    user: str
+    uid: int
+    gid: int
+    home: Path
+    docroot: Path
+
+
+# ---------------------------------------------------------------- validation
+
+def site_user(site_id):
+    if not SITE_RE.match(str(site_id or '')):
+        raise HelperError('unsupported', 'A managed UUID site is required')
+    return 'ks' + str(site_id).replace('-', '')[:18]
+
+
+def validate_domain(value):
+    raw = str(value or '')
+    # No silently trimmed input: a trailing newline or a space is a rejection,
+    # not something to normalise away.
+    if raw != raw.strip():
+        raise HelperError('invalid', 'Invalid domain')
+    domain = raw.lower()
+    if domain != raw or not DOMAIN_RE.match(domain):
+        raise HelperError('invalid', 'Invalid domain')
+    if '..' in domain or '/' in domain or '\\' in domain:
+        raise HelperError('invalid', 'Invalid domain')
+    return domain
+
+
+def validate_site_id(value):
+    site_id = str(value or '').strip()
+    if not SITE_RE.match(site_id):
+        raise HelperError('unsupported', 'A managed UUID site is required')
+    return site_id
+
+
+def validate_slug(value):
+    slug = str(value or '').strip()
+    if not SLUG_RE.match(slug):
+        raise HelperError('invalid', 'Invalid plugin/theme slug')
+    return slug
+
+
+def validate_db_identifier(value, label='database'):
+    text = str(value or '').strip()
+    if not DB_RE.match(text) and not DBUSER_RE.match(text):
+        raise HelperError('invalid', 'Invalid %s identifier' % label)
+    return text
+
+
+def validate_locale(value):
+    locale = str(value or 'en_US').strip()
+    if not LOCALE_RE.match(locale):
+        raise HelperError('invalid', 'Invalid locale')
+    return locale
+
+
+def validate_email(value):
+    email = str(value or '').strip()
+    if not EMAIL_RE.match(email):
+        raise HelperError('invalid', 'Invalid email')
+    return email
+
+
+def validate_admin_user(value):
+    user = str(value or '').strip()
+    if not ADMIN_USER_RE.match(user):
+        raise HelperError('invalid', 'Invalid administrator user name')
+    return user
+
+
+def validate_password(value):
+    password = str(value or '')
+    if not PASSWORD_RE.match(password):
+        raise HelperError('invalid', 'Invalid database password')
+    return password
+
+
+def validate_backup_id(value):
+    name = str(value or '').strip()
+    if not BACKUP_RE.match(name):
+        raise HelperError('invalid', 'Invalid backup identifier')
+    return name
+
+
+def _plain_dir(path):
+    """Return True only when *path* is a real directory (never a symlink)."""
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    return stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode)
+
+
+def site_layout(site_id, domain, home_root=None, user_lookup=None, uid_override=None):
+    site_id = validate_site_id(site_id)
+    domain = validate_domain(domain)
+    user = site_user(site_id)
+    root = Path(home_root) if home_root is not None else HOME_ROOT
+    lookup = user_lookup or pwd.getpwnam
+    try:
+        info = lookup(user)
+        uid, gid = int(info.pw_uid), int(info.pw_gid)
+    except KeyError:
+        raise HelperError('unsupported', 'Site account is missing') from None
+    home = root / user
+    docroot = home / 'htdocs' / domain
+    for path in (root, home, home / 'htdocs', docroot):
+        if not _plain_dir(path):
+            raise HelperError('not_found', 'Site docroot is missing or unsafe')
+    if uid_override is not None:
+        uid = int(uid_override)
+    owner = docroot.lstat().st_uid
+    # php-hardening seals the starter docroot as root:www-data 0755. That is a
+    # trusted state for detection; `do_install` hands an empty docroot back to
+    # the site account before WP-CLI writes to it. Any third-party owner is
+    # rejected so a request can never point WP-CLI at another site's tree.
+    if owner not in (uid, 0):
+        raise HelperError('conflict', 'Docroot owner does not match the site account')
+    if docroot.resolve().parent != (home / 'htdocs').resolve():
+        raise HelperError('invalid', 'Docroot escapes the site home')
+    return Site(site_id, domain, user, uid, gid, home, docroot)
+
+
+def parse_payload(raw):
+    if len(raw) > MAX_STDIN:
+        raise HelperError('invalid', 'Input too large')
+    if not raw.strip():
+        return {}
+    try:
+        value = json.loads(raw.decode('utf-8'))
+    except (ValueError, UnicodeError):
+        raise HelperError('invalid', 'Input must be JSON') from None
+    if not isinstance(value, dict):
+        raise HelperError('invalid', 'Input must be a JSON object')
+    return value
+
+
+# ---------------------------------------------------------------- tenant paths
+
+@contextlib.contextmanager
+def as_site(site):
+    """Do file work below the site home with the site's own privileges.
+
+    A symlink planted by the site (final component or any parent, at any
+    moment) then reaches only what the site can already reach. The real uid
+    stays 0, so the site cannot signal or trace the helper meanwhile.
+    """
+    if os.geteuid() != 0:
+        yield
+        return
+    groups, gid = os.getgroups(), os.getegid()
+    try:
+        os.setgroups([site.gid])
+        os.setegid(site.gid)
+        os.seteuid(site.uid)
+        yield
+    finally:
+        os.seteuid(0)
+        os.setegid(gid)
+        os.setgroups(groups)
+
+
+def open_docroot(site):
+    """Directory fd of the docroot; no component may be a symlink."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    root = site.home.parent
+    fd = os.open(str(root), flags)
+    try:
+        for name in site.docroot.relative_to(root).parts:
+            child = os.open(name, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        if os.geteuid() == 0 and os.fstat(fd).st_uid not in (site.uid, 0):
+            raise HelperError('conflict', 'Docroot owner does not match the site account')
+    except OSError:
+        os.close(fd)
+        raise HelperError('conflict', 'Site docroot is missing or unsafe') from None
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def read_regular(path, limit):
+    """Bounded read of a regular file: no symlink, no FIFO. None when unusable."""
+    try:
+        fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        return None
+    with os.fdopen(fd, 'rb') as handle:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        try:
+            return handle.read(limit)
+        except OSError:
+            return None
+
+
+def create_file(path, data, mode):
+    """Create a new file; an existing name (also a dangling symlink) is an error."""
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
+    with os.fdopen(fd, 'wb') as handle:
+        os.fchmod(fd, mode)
+        handle.write(data)
+        handle.flush()
+        os.fsync(fd)
+
+
+# ---------------------------------------------------------------- primitives
+
+def sanitize_log(value, limit=2048):
+    text = str(value or '')
+    text = re.sub(r'(?i)(password|passwd|db_password|admin_password|wp_password)'
+                  r'\s*[=:]\s*\S+', r'\1=[redacted]', text)
+    text = re.sub(r'--(?:dbpass|user_pass)(?:=|\s+)\S+', '--secret=[redacted]', text)
+    text = re.sub(r'\b[A-Za-z0-9+/=]{48,}\b', '[redacted]', text)
+    return text[-int(limit):]
+
+
+def _demote(uid, gid):
+    def apply():
+        try:
+            os.setgroups([])
+        except OSError:
+            pass
+        os.setgid(gid)
+        os.setuid(uid)
+    return apply
+
+
+def _enter(dir_fd, then=None):
+    def apply():
+        os.fchdir(dir_fd)
+        if then is not None:
+            then()
+    return apply
+
+
+def run(argv, *, uid=None, gid=None, cwd=None, env=None, timeout=60,
+        stdin_data=None, stdin_path=None, stdout_path=None, dir_fd=None):
+    """Run one argv list. ``shell`` is never used and never accepted.
+
+    ``dir_fd`` starts the child inside an already opened directory, so a path
+    that is swapped for a symlink afterwards cannot redirect it.
+    """
+    if not isinstance(argv, list) or not argv:
+        raise HelperError('invalid', 'Empty command')
+    if not all(isinstance(item, str) and '\x00' not in item for item in argv):
+        raise HelperError('invalid', 'Invalid command argument')
+    kwargs = {
+        'stdout': subprocess.PIPE,
+        'stderr': subprocess.PIPE,
+        'timeout': int(timeout),
+        'check': False,
+        'env': env or {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C.UTF-8'},
+        'cwd': str(cwd) if cwd else '/',
+    }
+    # A pipe that is never written to makes `wp db import -` import zero rows
+    # and still exit 0; pass the payload as `input` (subprocess forbids setting
+    # both) so the clone/restore dump actually reaches the child's stdin.
+    if stdin_data is None:
+        kwargs['stdin'] = subprocess.DEVNULL
+    else:
+        kwargs['input'] = stdin_data if isinstance(stdin_data, bytes) else str(stdin_data).encode('utf-8')
+    if uid is not None and os.geteuid() == 0:
+        kwargs['preexec_fn'] = _demote(int(uid), int(gid))
+    if dir_fd is not None:
+        kwargs['preexec_fn'] = _enter(dir_fd, kwargs.get('preexec_fn'))
+    handle = source = None
+    try:
+        if stdin_path is not None:
+            source = os.open(str(stdin_path), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            kwargs['stdin'] = source
+        if stdout_path is not None:
+            handle = os.open(str(stdout_path),
+                             os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+            kwargs['stdout'] = handle
+        result = subprocess.run(argv, **kwargs)
+    except subprocess.TimeoutExpired:
+        raise HelperError('timeout', 'Operation timed out') from None
+    except OSError:
+        raise HelperError('failed', 'Command could not be started') from None
+    finally:
+        for fd in (handle, source):
+            if fd is not None:
+                os.close(fd)
+    if result.stdout is not None and len(result.stdout) > MAX_OUTPUT:
+        result = subprocess.CompletedProcess(result.args, result.returncode,
+                                             result.stdout[:MAX_OUTPUT],
+                                             result.stderr[:MAX_OUTPUT] if result.stderr else b'')
+    return result
+
+
+def wpcli_path():
+    """Resolve and verify WP-CLI once per helper process.
+
+    The helper process handles exactly one verb, so one digest check is enough;
+    without this cache every WP-CLI child would re-hash a 7 MiB phar.
+    """
+    if _WPCLI_CACHE:
+        return _WPCLI_CACHE[0]
+    path = wpcli_available()
+    if not path:
+        raise HelperError('failed', 'WP-CLI is not installed')
+    _WPCLI_CACHE.append(path)
+    return path
+
+
+def wp_argv(site, args):
+    # The pinned phar (or the digest-identical /usr/bin/wp fallback) is executed
+    # by the PHP 8.3 CLI. The CLI is not covered by the FPM pool's
+    # open_basedir/disable_functions; those are re-asserted for web requests by
+    # the hardening helper, not by this CLI child.
+    return [PHP_BIN, '-d', 'open_basedir=', '-d', 'disable_functions=',
+            '-d', 'max_execution_time=0', wpcli_path(), '--path=' + str(site.docroot)] + list(args)
+
+
+def wp_env(site, extra=None):
+    env = {
+        'PATH': '/usr/sbin:/usr/bin:/sbin:/bin',
+        'LANG': 'C.UTF-8',
+        'LC_ALL': 'C.UTF-8',
+        'HOME': str(site.home),
+        'WP_CLI_CACHE_DIR': str(site.home / '.wp-cli' / 'cache'),
+        'WP_CLI_PHP_ARGS': '-d open_basedir=',
+    }
+    if extra:
+        env.update({key: str(value) for key, value in extra.items()})
+    return env
+
+
+def wp(site, args, timeout=120, stdin_data=None, stdout_path=None, extra_env=None):
+    return run(wp_argv(site, args), uid=site.uid, gid=site.gid, cwd=site.docroot,
+               env=wp_env(site, extra_env), timeout=timeout,
+               stdin_data=stdin_data, stdout_path=stdout_path)
+
+
+def wp_json(site, args, timeout=120, default=None, allow_status=(0,)):
+    """Run a JSON-returning WP-CLI command.
+
+    Some read-only commands (notably ``core check-update``) use a non-zero exit
+    status to signal a result rather than a failure, so callers can widen
+    ``allow_status`` while the JSON envelope is still required.
+    """
+    result = wp(site, args, timeout=timeout)
+    text = result.stdout.decode('utf-8', 'replace').strip()
+    if result.returncode not in allow_status:
+        raise HelperError('failed', sanitize_log(result.stderr.decode('utf-8', 'replace')))
+    if not text:
+        return default if default is not None else []
+    try:
+        return json.loads(text)
+    except ValueError:
+        raise HelperError('failed', 'WP-CLI returned invalid JSON') from None
+
+
+def wpcli_available():
+    """Return the phar path only when it is the pinned (or trusted) build.
+
+    The primary path is the installed phar and must match the pinned digest.
+    The image's /usr/bin/wp fallback is accepted only when it is root-owned,
+    not group/other writable, and matches the same digest; a different build
+    must be installed through ops/wp/install-wpcli.sh first.
+    """
+    candidates = [WPCLI, WPCLI_FALLBACK]
+    for candidate in candidates:
+        try:
+            info = candidate.lstat()
+        except OSError:
+            continue
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+            continue
+        if info.st_uid != 0 or info.st_mode & 0o022:
+            continue
+        try:
+            if _sha256(candidate) != WPCLI_SHA256:
+                continue
+        except OSError:
+            continue
+        return str(candidate)
+    return None
+
+
+# ---------------------------------------------------------------- parsing
+
+def version_tuple(value):
+    parts = re.findall(r'\d+', str(value or ''))
+    return tuple(int(part) for part in parts[:3]) or (0,)
+
+
+def branch_of(version):
+    parts = version_tuple(version)
+    if len(parts) < 2:
+        return ''
+    return '%d.%d' % (parts[0], parts[1])
+
+
+def is_eol(version, today=None):
+    branch = branch_of(version)
+    if not branch:
+        return True
+    cutoff = EOL_BRANCHES.get(branch)
+    if cutoff is None:
+        # A branch newer than the published table is not assumed dead; an
+        # older/unknown branch is.
+        newest = max(EOL_BRANCHES, key=version_tuple)
+        return version_tuple(branch) < version_tuple(newest)
+    today = today or datetime.date.today()
+    try:
+        return today >= datetime.date.fromisoformat(cutoff)
+    except ValueError:
+        return True
+
+
+def _truthy(value):
+    return str(value or '').strip().lower() in ('1', 'true', 'yes', 'available', 'on')
+
+
+def parse_plugin_list(rows):
+    items = []
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, dict):
+            continue
+        slug = str(row.get('name') or '').strip()
+        if not slug:
+            continue
+        items.append({
+            'slug': slug,
+            'name': str(row.get('title') or slug),
+            'version': str(row.get('version') or ''),
+            'status': str(row.get('status') or 'unknown'),
+            'update': _truthy(row.get('update')),
+            'update_version': str(row.get('update_version') or ''),
+        })
+    return sorted(items, key=lambda item: item['slug'])
+
+
+def parse_theme_list(rows):
+    items = []
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, dict):
+            continue
+        slug = str(row.get('name') or '').strip()
+        if not slug:
+            continue
+        items.append({
+            'slug': slug,
+            'name': str(row.get('title') or slug),
+            'version': str(row.get('version') or ''),
+            'status': str(row.get('status') or 'unknown'),
+            'update': _truthy(row.get('update')),
+            'update_version': str(row.get('update_version') or ''),
+        })
+    return sorted(items, key=lambda item: item['slug'])
+
+
+def core_update_from(rows):
+    if isinstance(rows, dict):
+        rows = [rows]
+    for row in rows if isinstance(rows, list) else []:
+        if isinstance(row, dict) and row.get('version'):
+            return {'update_available': True,
+                    'update_version': str(row.get('version')),
+                    'update_type': str(row.get('update_type') or '')}
+    return {'update_available': False, 'update_version': '', 'update_type': ''}
+
+
+def config_flags(text):
+    def value(name):
+        match = re.search(r"define\(\s*['\"]%s['\"]\s*,\s*([^)]+)\)" % re.escape(name), text)
+        if not match:
+            return None
+        raw = match.group(1).strip().lower()
+        return raw.strip("'\"")
+    return {
+        'disallow_file_edit': _truthy(value('DISALLOW_FILE_EDIT')),
+        'wp_debug': _truthy(value('WP_DEBUG')),
+        'wp_debug_display': _truthy(value('WP_DEBUG_DISPLAY')),
+        'force_ssl_admin': _truthy(value('FORCE_SSL_ADMIN')),
+    }
+
+
+def readme_tested_up_to(path):
+    head = (read_regular(path, 16384) or b'').decode('utf-8', 'replace')
+    match = re.search(r'^\s*Tested up to:\s*([0-9.]+)', head, re.MULTILINE | re.IGNORECASE)
+    return match.group(1) if match else ''
+
+
+def abandoned_reason(item, kind, docroot, cache, current_branch):
+    slug = item.get('slug', '')
+    if not SLUG_RE.match(str(slug or '')):
+        return ''
+    if slug in cache:
+        return 'listed as abandoned in the offline cache'
+    base = docroot / ('wp-content/plugins' if kind == 'plugin' else 'wp-content/themes') / slug
+    tested = readme_tested_up_to(base / 'readme.txt')
+    try:
+        tested_parts = version_tuple(tested)
+        current_parts = version_tuple(current_branch)
+        if tested and len(tested_parts) >= 2 and len(current_parts) >= 2:
+            major_gap = current_parts[0] - tested_parts[0]
+            minor_gap = current_parts[1] - tested_parts[1]
+            if major_gap >= 1 or (major_gap == 0 and minor_gap >= 4):
+                return 'readme tested up to %s' % tested
+    except Exception:
+        pass
+    return ''
+
+
+def build_findings(*, version, plugins, themes, core, config, wp_config_mode,
+                   docroot_mode, admin_count, checksums_ok, abandoned,
+                   now=None):
+    now = now or datetime.date.today()
+    findings = []
+
+    def add(identifier, severity, title, detail, remediation):
+        findings.append({'id': identifier, 'severity': severity, 'title': title,
+                         'detail': detail, 'remediation': remediation})
+
+    if is_eol(version, now):
+        add('core_eol', 'high', 'WordPress sürümü desteklenmiyor',
+            'Sürüm %s için güvenlik desteği sona erdi.' % version,
+            'Çekirdeği desteklenen bir sürüme güncelleyin.')
+    if core.get('update_available'):
+        add('core_update', 'medium', 'Çekirdek güncellemesi var',
+            'Yeni sürüm: %s' % core.get('update_version'),
+            'Önce yedek alıp çekirdeği güncelleyin.')
+    for item in plugins:
+        if item.get('update'):
+            add('plugin_update:' + item['slug'], 'low', 'Eklenti güncellemesi var',
+                '%s -> %s' % (item['slug'], item.get('update_version')),
+                'Yedek alıp eklentiyi güncelleyin.')
+        reason = abandoned.get('plugin:' + item['slug'])
+        if reason:
+            add('plugin_abandoned:' + item['slug'], 'high', 'Terk edilmiş eklenti',
+                '%s: %s' % (item['slug'], reason),
+                'Eklentiyi kaldırın veya sürdürülen bir alternatifle değiştirin.')
+    for item in themes:
+        if item.get('update'):
+            add('theme_update:' + item['slug'], 'low', 'Tema güncellemesi var',
+                '%s -> %s' % (item['slug'], item.get('update_version')),
+                'Yedek alıp temayı güncelleyin.')
+        reason = abandoned.get('theme:' + item['slug'])
+        if reason:
+            add('theme_abandoned:' + item['slug'], 'high', 'Terk edilmiş tema',
+                '%s: %s' % (item['slug'], reason),
+                'Temayı kaldırın veya sürdürülen bir alternatifle değiştirin.')
+    if config.get('wp_debug'):
+        severity = 'medium' if config.get('wp_debug_display') else 'low'
+        add('debug_enabled', severity, 'WP_DEBUG açık',
+            'Hata ayrıntıları üretimde görünür olabilir.',
+            "wp-config.php içinde WP_DEBUG ve WP_DEBUG_DISPLAY değerlerini false yapın.")
+    if not config.get('disallow_file_edit'):
+        add('file_edit', 'medium', 'Dosya düzenleme açık',
+            'Yönetici panelinden PHP düzenlenebilir.',
+            "define('DISALLOW_FILE_EDIT', true); ekleyin.")
+    # 0640 is the documented mode (site user + web group). World access or a
+    # group/other write bit is the finding.
+    if wp_config_mode & 0o037:
+        add('wp_config_permissions', 'high', 'wp-config.php izinleri gevşek',
+            'Dosya diğer kullanıcılar tarafından okunabilir veya yazılabilir.',
+            'wp-config.php iznini 0640 yapın.')
+    if docroot_mode & 0o022:
+        add('docroot_writable', 'medium', 'Belge kökü yazılabilir',
+            'Docroot grup veya diğer kullanıcılar tarafından yazılabilir.',
+            'Belge kökünü 0750 yapın; yalnızca uploads yazılabilir kalsın.')
+    if admin_count > 2:
+        add('admin_count', 'medium', 'Çok sayıda yönetici',
+            '%d yönetici hesabı var.' % admin_count,
+            'Kullanılmayan yönetici hesaplarını kaldırın.')
+    if admin_count == 0:
+        add('admin_missing', 'high', 'Yönetici hesabı yok',
+            'Yönetim için etkin bir administrator bulunamadı.',
+            'En az bir yönetici hesabı oluşturun.')
+    if checksums_ok is False:
+        add('core_checksums', 'high', 'Çekirdek dosyaları değişmiş',
+            'wp core verify-checksums uyuşmazlık bildirdi.',
+            'Değişen dosyaları inceleyin; bilinmeyen değişiklikleri geri alın.')
+    weights = {'critical': 25, 'high': 15, 'medium': 8, 'low': 3, 'info': 0}
+    score = max(0, 100 - sum(weights.get(item['severity'], 0) for item in findings))
+    counts = {}
+    for item in findings:
+        counts[item['severity']] = counts.get(item['severity'], 0) + 1
+    return {'score': score, 'counts': counts, 'findings': findings,
+            'checked_at': datetime.datetime.now(datetime.timezone.utc)
+            .isoformat().replace('+00:00', 'Z'),
+            'version': version, 'eol': is_eol(version, now)}
+
+
+# ---------------------------------------------------------------- detection
+
+def _wp_config(site):
+    path = site.docroot / 'wp-config.php'
+    with as_site(site):
+        if not _plain_file(path):
+            return None, ''
+        data = read_regular(path, 1 << 20)
+    return path, (data or b'').decode('utf-8', 'replace')
+
+
+def _plain_file(path):
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    return stat.S_ISREG(info.st_mode) and not stat.S_ISLNK(info.st_mode)
+
+
+def _sha256(path):
+    digest = hashlib.sha256()
+    with open(path, 'rb') as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def do_detect(site):
+    config_path, config_text = _wp_config(site)
+    flags = config_flags(config_text) if config_text else {}
+    installed = False
+    version = ''
+    locale = 'en_US'
+    site_url = ''
+    if config_path is not None:
+        probe = wp(site, ['core', 'is-installed'], timeout=30)
+        installed = probe.returncode == 0
+        if installed:
+            result = wp(site, ['core', 'version'], timeout=30)
+            if result.returncode == 0:
+                version = result.stdout.decode('utf-8', 'replace').strip()
+            result = wp(site, ['option', 'get', 'WPLANG'], timeout=30)
+            if result.returncode == 0:
+                locale = result.stdout.decode('utf-8', 'replace').strip() or 'en_US'
+            result = wp(site, ['option', 'get', 'home'], timeout=30)
+            if result.returncode == 0:
+                site_url = result.stdout.decode('utf-8', 'replace').strip()
+    return {
+        'status': 'ok', 'site_id': site.site_id, 'domain': site.domain,
+        'supported': True, 'detected': config_path is not None,
+        'installed': installed, 'version': version, 'locale': locale,
+        'site_url': site_url or 'https://%s' % site.domain,
+        'admin_url': (site_url or 'https://%s' % site.domain) + '/wp-admin/',
+        'docroot': str(site.docroot), 'user': site.user,
+        'php_version': _php_version(), 'wpcli_version': _wpcli_version(),
+        'config': flags, 'eol': is_eol(version) if version else None,
+        'wp_config': str(config_path) if config_path else None,
+        'wp_config_mode': _mode(config_path) if config_path else 0,
+        'docroot_mode': _mode(site.docroot),
+    }
+
+
+def _mode(path):
+    try:
+        return path.lstat().st_mode & 0o777
+    except OSError:
+        return 0
+
+
+def _php_version():
+    result = run([PHP_BIN, '-r', 'echo PHP_VERSION;'], timeout=10)
+    return result.stdout.decode('utf-8', 'replace').strip() if result.returncode == 0 else ''
+
+
+def _wpcli_version():
+    try:
+        path = wpcli_path()
+    except HelperError:
+        return ''
+    result = run([PHP_BIN, '-d', 'open_basedir=', path, '--version'], timeout=15)
+    text = result.stdout.decode('utf-8', 'replace').strip()
+    match = re.search(r'([0-9]+\.[0-9]+\.[0-9]+)', text)
+    return match.group(1) if match else ''
+
+
+SET_PASSWORD = ("$user = get_user_by('login', getenv('CLOUDPANEL_WP_ADMIN_USER'));"
+                " if (!$user) { exit(3); }"
+                " wp_set_password(getenv('CLOUDPANEL_WP_ADMIN_PASSWORD'), $user->ID);")
+
+
+def do_password(site, body):
+    """A new password for one WordPress user; it reaches PHP through the environment, never argv."""
+    user, password = validate_admin_user(body.get('admin_user')), validate_password(body.get('admin_password'))
+    out = wp(site, ['eval', SET_PASSWORD, '--skip-plugins', '--skip-themes'], timeout=60, extra_env={
+        'CLOUDPANEL_WP_ADMIN_USER': user, 'CLOUDPANEL_WP_ADMIN_PASSWORD': password})
+    if out.returncode == 3:
+        raise HelperError('not_found', 'WordPress user was not found')
+    if out.returncode:
+        raise HelperError('failed', 'The password could not be changed')
+    return {'status': 'ok'}
+
+
+def do_status(site):
+    data = do_detect(site)
+    data.update({'core': {'update_available': False, 'update_version': ''},
+                 'plugins': [], 'themes': [], 'db_size_bytes': 0})
+    if not data['installed']:
+        return data
+    plugins = wp_json(site, ['plugin', 'list', '--format=json', '--fields=name,title,status,version,update,update_version'], timeout=120)
+    themes = wp_json(site, ['theme', 'list', '--format=json', '--fields=name,title,status,version,update,update_version'], timeout=120)
+    updates = wp_json(site, ['core', 'check-update', '--format=json'], timeout=60,
+                      default=[], allow_status=(0, 1))
+    data['plugins'] = parse_plugin_list(plugins)
+    data['themes'] = parse_theme_list(themes)
+    data['core'] = core_update_from(updates)
+    size = wp(site, ['db', 'size', '--size_format=b', '--skip-plugins', '--skip-themes'], timeout=120)
+    if size.returncode == 0:
+        digits = re.findall(r'\d+', size.stdout.decode('utf-8', 'replace'))
+        data['db_size_bytes'] = int(digits[-1]) if digits else 0
+    return data
+
+
+def do_scan(site):
+    data = do_status(site)
+    if not data['installed']:
+        raise HelperError('conflict', 'WordPress is not installed')
+    admins = wp(site, ['user', 'list', '--role=administrator', '--format=count'], timeout=90)
+    try:
+        admin_count = int(admins.stdout.decode('utf-8', 'replace').strip() or 0)
+    except ValueError:
+        admin_count = 0
+    checksums = wp(site, ['core', 'verify-checksums'], timeout=180)
+    checksums_ok = checksums.returncode == 0
+    cache = abandoned_cache()
+    current = data.get('version', '')
+    abandoned = {}
+    for kind, items in (('plugin', data['plugins']), ('theme', data['themes'])):
+        for item in items:
+            with as_site(site):
+                reason = abandoned_reason(item, kind, site.docroot, cache, current)
+            if reason:
+                abandoned[kind + ':' + item['slug']] = reason
+    summary = build_findings(
+        version=data.get('version', ''), plugins=data['plugins'],
+        themes=data['themes'], core=data['core'],
+        config=data.get('config') or {}, wp_config_mode=data.get('wp_config_mode', 0),
+        docroot_mode=data.get('docroot_mode', 0), admin_count=admin_count,
+        checksums_ok=checksums_ok, abandoned=abandoned)
+    summary.update({'plugins': data['plugins'], 'themes': data['themes'],
+                    'core': data['core'], 'admin_count': admin_count,
+                    'checksums_ok': checksums_ok,
+                    'checksum_detail': sanitize_log(checksums.stderr.decode('utf-8', 'replace'), 400)
+                    if not checksums_ok else ''})
+    return {'status': 'ok', 'site_id': site.site_id, 'domain': site.domain,
+            'summary': summary, 'findings': summary['findings']}
+
+
+def abandoned_cache(path=None):
+    target = Path(path) if path is not None else ABANDONED_CACHE
+    try:
+        raw = json.loads(target.read_text('utf-8'))
+    except (OSError, ValueError):
+        return frozenset()
+    items = raw.get('plugins') if isinstance(raw, dict) else None
+    return frozenset(str(item) for item in items or [] if isinstance(item, str))
+
+
+# ---------------------------------------------------------------- install
+
+WP_CONFIG_TEMPLATE = """<?php
+/**
+ * CloudPanel-managed WordPress configuration.
+ * Secrets stay in this 0640 file; the API never stores them again.
+ */
+define('DB_NAME', {db_name});
+define('DB_USER', {db_user});
+define('DB_PASSWORD', {db_password});
+define('DB_HOST', {db_host});
+define('DB_CHARSET', 'utf8mb4');
+define('DB_COLLATE', '');
+
+{Salts}
+
+$table_prefix = 'wp_';
+
+define('WP_DEBUG', false);
+define('WP_DEBUG_DISPLAY', false);
+define('DISALLOW_FILE_EDIT', true);
+define('DISALLOW_FILE_MODS', false);
+define('WP_AUTO_UPDATE_CORE', 'minor');
+define('FORCE_SSL_ADMIN', true);
+define('WP_MEMORY_LIMIT', '256M');
+
+if ( ! defined('ABSPATH') ) {{
+    define('ABSPATH', __DIR__ . '/');
+}}
+require_once ABSPATH . 'wp-settings.php';
+"""
+
+SALT_NAMES = ('AUTH_KEY', 'SECURE_AUTH_KEY', 'LOGGED_IN_KEY', 'NONCE_KEY',
+              'AUTH_SALT', 'SECURE_AUTH_SALT', 'LOGGED_IN_SALT', 'NONCE_SALT')
+
+
+def php_quote(value):
+    return "'" + str(value).replace('\\', '\\\\').replace("'", "\\'") + "'"
+
+
+def render_wp_config(*, db_name, db_user, db_password, db_host, salts=None):
+    salts = salts or {name: secrets.token_urlsafe(48) for name in SALT_NAMES}
+    salt_lines = '\n'.join("define('%s', %s);" % (name, php_quote(salts[name]))
+                           for name in SALT_NAMES)
+    return WP_CONFIG_TEMPLATE.format(
+        db_name=php_quote(db_name), db_user=php_quote(db_user),
+        db_password=php_quote(db_password), db_host=php_quote(db_host),
+        Salts=salt_lines)
+
+
+def write_wp_config(site, body):
+    path = site.docroot / 'wp-config.php'
+    payload = render_wp_config(db_name=body['db_name'], db_user=body['db_user'],
+                               db_password=body['db_password'],
+                               db_host=body.get('db_host') or 'localhost')
+    with as_site(site):
+        if os.path.lexists(path):
+            if not _plain_file(path):
+                raise HelperError('conflict', 'wp-config.php is not a regular file')
+            path.unlink()
+        try:
+            create_file(path, payload.encode('utf-8'), 0o640)
+        except OSError:
+            raise HelperError('failed', 'wp-config.php could not be written') from None
+    return path
+
+
+INSTALL_SCRIPT = """<?php
+// `wp eval-file` normally bootstraps WordPress first, which fails before the
+// first install. Deploy runs it with --skip-wordpress, so the script loads the
+// environment itself with WP_INSTALLING set (the same state `wp core install`
+// uses) and then upgrades.
+if (!defined('WP_INSTALLING')) { define('WP_INSTALLING', true); }
+require_once ABSPATH . 'wp-load.php';
+require_once ABSPATH . 'wp-admin/includes/upgrade.php';
+add_filter('pre_wp_mail', '__return_false');
+$url = getenv('CLOUDPANEL_WP_URL');
+$password = getenv('CLOUDPANEL_WP_ADMIN_PASSWORD');
+if (!$url || !$password) { fwrite(STDERR, "missing install environment\\n"); exit(1); }
+$result = wp_install(
+    getenv('CLOUDPANEL_WP_TITLE'),
+    getenv('CLOUDPANEL_WP_ADMIN_USER'),
+    getenv('CLOUDPANEL_WP_ADMIN_EMAIL'),
+    true, '', $password,
+    getenv('CLOUDPANEL_WP_LOCALE') ?: 'en_US'
+);
+update_option('home', $url);
+update_option('siteurl', $url);
+"""
+
+
+def _docroot_entries(site):
+    try:
+        return {child.name for child in site.docroot.iterdir()}
+    except OSError:
+        raise HelperError('not_found', 'Docroot is not readable') from None
+
+
+def _claim_docroot(site):
+    """Hand an empty, root-sealed docroot to the site account.
+
+    php-hardening owns the starter tree as root:www-data 0755 so PHP-FPM can
+    never write to it. WordPress is the opposite kind of site: WP-CLI runs as
+    the site user and must write core, plugins and uploads. Only the reviewed
+    starter entries are re-owned; an unexpected entry was rejected before this
+    call, and symlinks fail closed.
+    """
+    if os.geteuid() != 0:
+        return
+    fd = open_docroot(site)
+    try:
+        if os.fstat(fd).st_uid == 0:
+            os.fchown(fd, site.uid, site.gid)
+            os.fchmod(fd, 0o750)
+        for name in sorted(os.listdir(fd)):
+            child = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            if stat.S_ISLNK(child.st_mode):
+                raise HelperError('conflict', 'Docroot contains a symlink')
+            with contextlib.suppress(OSError):
+                os.chown(name, site.uid, site.gid, dir_fd=fd, follow_symlinks=False)
+    finally:
+        os.close(fd)
+
+
+def validate_core_pin(value):
+    """The panel's WordPress pin: exact version, its wordpress.org URL, sha256."""
+    if not isinstance(value, dict) or set(value) != {'version', 'url', 'sha256'}:
+        raise HelperError('invalid', 'A pinned WordPress core version is required')
+    version = str(value.get('version') or '')
+    if not CORE_VERSION_RE.match(version):
+        raise HelperError('invalid', 'Invalid WordPress core version')
+    if value.get('url') != CORE_URL % version:
+        raise HelperError('invalid', 'WordPress core URL does not match the pinned version')
+    digest = str(value.get('sha256') or '')
+    if not SHA256_RE.match(digest):
+        raise HelperError('invalid', 'Invalid WordPress core checksum')
+    return {'version': version, 'url': CORE_URL % version, 'sha256': digest}
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A pinned digest is only meaningful for the exact URL requested."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def fetch_core(pin):
+    """Download the pinned tarball into memory; fail closed on any mismatch."""
+    request = urllib.request.Request(pin['url'], headers={'User-Agent': 'cloudpanel-wp/1'})
+    try:
+        with urllib.request.build_opener(_NoRedirect).open(
+                request, timeout=CORE_FETCH_TIMEOUT) as response:
+            if response.status != 200:
+                raise HelperError('failed', 'WordPress core could not be downloaded')
+            data = response.read(CORE_MAX_BYTES + 1)
+    except HelperError:
+        raise
+    except Exception:
+        raise HelperError('failed', 'WordPress core could not be downloaded') from None
+    if len(data) > CORE_MAX_BYTES:
+        raise HelperError('failed', 'WordPress core archive is oversized')
+    if hashlib.sha256(data).hexdigest() != pin['sha256']:
+        raise HelperError('failed', 'WordPress core checksum mismatch')
+    return data
+
+
+def install_core(site, pin):
+    """Extract the verified core into the docroot as the site user.
+
+    The archive is checked before extraction, and tar runs demoted to the site
+    account, so an archive member can never write outside what the site
+    itself may write."""
+    data = fetch_core(pin)
+    result = run([TAR, '-xzf', '-', '--strip-components=1', '--no-same-owner',
+                  '--no-same-permissions', '-C', str(site.docroot)],
+                 uid=site.uid, gid=site.gid, cwd=site.docroot, timeout=300,
+                 stdin_data=data)
+    if result.returncode != 0:
+        raise HelperError('failed', 'WordPress core could not be extracted: '
+                          + sanitize_log(result.stderr.decode('utf-8', 'replace'), 300))
+    if not _plain_file(site.docroot / 'wp-settings.php'):
+        raise HelperError('failed', 'WordPress core archive is incomplete')
+
+
+def do_install(site, body):
+    if (site.docroot / 'wp-config.php').exists():
+        raise HelperError('conflict', 'WordPress is already installed')
+    entries = _docroot_entries(site)
+    allowed = {'index.php', 'index.html', '.gitignore', '.htaccess'}
+    if entries - allowed:
+        raise HelperError('conflict', 'Docroot is not empty; remove existing files first')
+    core = validate_core_pin(body.get('core'))
+    _claim_docroot(site)
+    title = str(body.get('title') or '').strip()
+    if not 1 <= len(title) <= 200:
+        raise HelperError('invalid', 'Invalid site title')
+    admin_user = validate_admin_user(body.get('admin_user'))
+    admin_email = validate_email(body.get('admin_email'))
+    locale = validate_locale(body.get('locale'))
+    db_name = validate_db_identifier(body.get('db_name'))
+    db_user = validate_db_identifier(body.get('db_user'), 'database user')
+    db_password = validate_password(body.get('db_password'))
+    admin_password = validate_password(body.get('admin_password'))
+    db_host = str(body.get('db_host') or 'localhost').strip()
+    if db_host not in ('localhost', '127.0.0.1') and not re.match(r'^[a-z0-9.-]{1,253}$', db_host):
+        raise HelperError('invalid', 'Invalid database host')
+
+    starter = site.docroot / 'index.php'
+    starter_backup = None
+    with as_site(site):
+        if _plain_file(starter):
+            starter_backup = site.home / ('.cloudpanel-wp-starter-%s.php' % secrets.token_hex(6))
+            shutil.copy2(starter, starter_backup, follow_symlinks=False)
+    try:
+        # Pinned en_US core only; a non-English locale is added as a language
+        # pack once WordPress is installed (WP-CLI refuses it before).
+        install_core(site, core)
+        write_wp_config(site, {'db_name': db_name, 'db_user': db_user,
+                               'db_password': db_password, 'db_host': db_host})
+        script = site.home / ('.cloudpanel-wp-install-%s.php' % secrets.token_hex(6))
+        with as_site(site):
+            create_file(script, INSTALL_SCRIPT.encode('utf-8'), 0o600)
+        try:
+            install = wp(site, ['eval-file', '--skip-wordpress', str(script)], timeout=600, extra_env={
+                'CLOUDPANEL_WP_URL': 'https://' + site.domain,
+                'CLOUDPANEL_WP_TITLE': title,
+                'CLOUDPANEL_WP_ADMIN_USER': admin_user,
+                'CLOUDPANEL_WP_ADMIN_EMAIL': admin_email,
+                'CLOUDPANEL_WP_ADMIN_PASSWORD': admin_password,
+                'CLOUDPANEL_WP_LOCALE': locale,
+            })
+        finally:
+            with as_site(site), contextlib.suppress(OSError):
+                script.unlink()
+        if install.returncode != 0:
+            raise HelperError('failed', sanitize_log(install.stderr.decode('utf-8', 'replace')))
+        if locale != 'en_US':
+            language = wp(site, ['language', 'core', 'install', locale, '--activate'], timeout=300)
+            if language.returncode != 0:
+                raise HelperError('failed', 'WordPress language could not be installed: '
+                                  + sanitize_log(language.stderr.decode('utf-8', 'replace'), 300))
+        harden(site)
+        if starter_backup is not None:
+            with as_site(site), contextlib.suppress(OSError):
+                starter_backup.unlink()
+    except Exception:
+        # A failed install must not leave a half-configured WordPress that the
+        # next request mistakes for a working site. The docroot was empty, so
+        # only files produced by the core extraction are removed.
+        with as_site(site):
+            for name in ('wp-admin', 'wp-includes', 'wp-content',
+                         'wp-config.php', 'wp-config-sample.php', 'wp-load.php',
+                         'wp-login.php', 'wp-settings.php', 'wp-blog-header.php',
+                         'wp-comments-post.php', 'wp-cron.php', 'wp-links-opml.php',
+                         'wp-mail.php', 'wp-signup.php', 'wp-trackback.php',
+                         'xmlrpc.php', 'license.txt', 'readme.html',
+                         'wp-activate.php'):
+                path = site.docroot / name
+                if path.is_dir() and not path.is_symlink():
+                    shutil.rmtree(path, ignore_errors=True)
+                else:
+                    with contextlib.suppress(OSError):
+                        path.unlink()
+            if starter_backup is not None and not starter.exists():
+                with contextlib.suppress(OSError):
+                    shutil.copy2(starter_backup, starter, follow_symlinks=False)
+        raise
+    version = wp(site, ['core', 'version'], timeout=30)
+    return {
+        'status': 'ok', 'site_id': site.site_id, 'domain': site.domain,
+        'detected': True, 'installed': True,
+        'url': 'https://' + site.domain,
+        'admin_url': 'https://' + site.domain + '/wp-admin/',
+        'site_url': 'https://' + site.domain,
+        'admin_user': admin_user,
+        'version': version.stdout.decode('utf-8', 'replace').strip() if version.returncode == 0 else '',
+        'locale': locale, 'database': {'name': db_name, 'user': db_user},
+        'harden': True,
+    }
+
+
+def harden(site):
+    guards = ('wp-content/index.php', 'wp-content/plugins/index.php',
+              'wp-content/themes/index.php', 'wp-content/uploads/index.php')
+    with as_site(site):
+        for relative in guards:
+            with contextlib.suppress(OSError):
+                create_file(site.docroot / relative, b'<?php // Silence is golden.\n', 0o640)
+        with contextlib.suppress(OSError):
+            fd = os.open(str(site.docroot / 'wp-config.php'),
+                         os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            try:
+                if stat.S_ISREG(os.fstat(fd).st_mode):
+                    os.fchmod(fd, 0o640)
+            finally:
+                os.close(fd)
+
+
+# ---------------------------------------------------------------- update
+
+def _run_update(site, args, dry_run, timeout=900):
+    if dry_run:
+        args = list(args) + ['--dry-run']
+    return wp(site, args, timeout=timeout)
+
+
+def _rollback(site, backup, reason):
+    """Restore files and database, then fail with a rolled-back envelope."""
+    if backup is not None:
+        try:
+            restore_backup(site, backup['backup_id'], restore_db=True)
+        except Exception:
+            # Never report a clean rollback when the restore itself failed.
+            raise HelperError('failed', 'Restore after a failed update failed') from None
+    raise HelperError('rolled_back', reason)
+
+
+def do_update(site, body):
+    targets = str(body.get('targets') or 'all')
+    if targets not in ('core', 'plugins', 'themes', 'all'):
+        raise HelperError('invalid', 'Invalid update target')
+    slugs = [validate_slug(item) for item in body.get('slugs') or []]
+    if len(slugs) > 50:
+        raise HelperError('invalid', 'Too many slugs')
+    if slugs and targets not in ('plugins', 'themes'):
+        raise HelperError('invalid', 'Selected slugs require the plugins or themes target')
+    dry_run = bool(body.get('dry_run'))
+    status = do_status(site)
+    if not status['installed']:
+        raise HelperError('conflict', 'WordPress is not installed')
+    if not dry_run:
+        # Fail closed before anything is written: an already-unhealthy site is
+        # not updated, because the post-update health check could not tell the
+        # update apart from the pre-existing failure.
+        pre_health = do_health(site)
+        if not pre_health.get('ok'):
+            raise HelperError('failed', 'Site health check failed before update')
+    # Fail closed: a real update always backs up first. `create_backup` is kept
+    # in the contract for a client that asks for one explicitly, but it can
+    # never turn the backup off; only a dry run skips it.
+    backup = None if dry_run else do_backup(site, {'tag': 'pre-wp'})
+    results = []
+
+    def update_failed(result, label):
+        if result.returncode != 0 and not dry_run:
+            raise HelperError('failed', '%s: %s' % (
+                label, sanitize_log(result.stderr.decode('utf-8', 'replace'))))
+
+    try:
+        if targets in ('core', 'all'):
+            result = _run_update(site, ['core', 'update'], dry_run, timeout=900)
+            results.append({'target': 'core', 'code': result.returncode,
+                            'output': sanitize_log(result.stdout.decode('utf-8', 'replace'), 600)})
+            update_failed(result, 'core update')
+            if not dry_run:
+                result = wp(site, ['core', 'update-db'], timeout=300)
+                update_failed(result, 'core update-db')
+        if targets in ('plugins', 'all'):
+            args = ['plugin', 'update']
+            if slugs and targets == 'plugins':
+                args.extend(slugs)
+            else:
+                args.append('--all')
+            result = _run_update(site, args, dry_run, timeout=900)
+            results.append({'target': 'plugins', 'code': result.returncode,
+                            'output': sanitize_log(result.stdout.decode('utf-8', 'replace'), 900)})
+            update_failed(result, 'plugin update')
+        if targets in ('themes', 'all'):
+            args = ['theme', 'update']
+            if slugs and targets == 'themes':
+                args.extend(slugs)
+            else:
+                args.append('--all')
+            result = _run_update(site, args, dry_run, timeout=900)
+            results.append({'target': 'themes', 'code': result.returncode,
+                            'output': sanitize_log(result.stdout.decode('utf-8', 'replace'), 900)})
+            update_failed(result, 'theme update')
+        if not dry_run:
+            wp(site, ['cache', 'flush'], timeout=120)
+            wp(site, ['rewrite', 'flush', '--hard'], timeout=120)
+    except HelperError:
+        if backup is not None:
+            _rollback(site, backup, 'Update failed; files and database restored')
+        raise
+
+    try:
+        after = do_status(site)
+        health = do_health(site)
+    except HelperError:
+        # A post-update verification failure is a failed update: restore before
+        # reporting, never leave a half-updated site running.
+        if backup is not None:
+            _rollback(site, backup, 'Verification failed after update')
+        raise
+    core_before = status.get('core') or {}
+    rollback_reason = ''
+    if not dry_run:
+        if (targets in ('core', 'all') and core_before.get('update_available')
+                and version_tuple(after.get('version')) <= version_tuple(status.get('version'))):
+            rollback_reason = 'Core update did not raise the installed version'
+        elif not health['ok']:
+            rollback_reason = 'Health check failed after update'
+    rolled_back = bool(rollback_reason)
+    if rolled_back:
+        _rollback(site, backup, rollback_reason)
+    return {
+        'status': 'ok',
+        'site_id': site.site_id, 'domain': site.domain,
+        'targets': targets, 'slugs': slugs, 'dry_run': dry_run,
+        'backup': backup, 'before': {'version': status.get('version'),
+                                     'plugins': status.get('plugins')},
+        'after': {'version': after.get('version'), 'plugins': after.get('plugins'),
+                  'themes': after.get('themes'), 'core': after.get('core')},
+        'health': health, 'results': results,
+        'verified': bool(health['ok']), 'rolled_back': False,
+    }
+
+
+# ---------------------------------------------------------------- backup
+
+def _ensure_dir(path, mode=0o700):
+    path.mkdir(mode=mode, parents=True, exist_ok=True)
+    os.chmod(path, mode)
+
+
+def _free_bytes(path):
+    try:
+        return shutil.disk_usage(str(path)).free
+    except OSError:
+        return 0
+
+
+def do_backup(site, body):
+    tag = str(body.get('tag') or 'pre-wp')
+    if not TAG_RE.match(tag):
+        raise HelperError('invalid', 'Invalid backup tag')
+    _ensure_dir(BACKUP_ROOT)
+    if _free_bytes(BACKUP_ROOT) < 200 * 1024 * 1024:
+        raise HelperError('capacity', 'Insufficient backup space')
+    stamp = time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())
+    name = '%s-%s' % (stamp, tag)
+    directory = BACKUP_ROOT / site.site_id / name
+    if directory.exists():
+        raise HelperError('conflict', 'Backup already exists for this second')
+    _ensure_dir(BACKUP_ROOT / site.site_id)
+    _ensure_dir(directory)
+    files = directory / 'files.tar.zst'
+    docroot = open_docroot(site)
+    try:
+        result = run([TAR, '--zstd', '--numeric-owner', '--one-file-system',
+                      '--exclude=./wp-content/cache', '--exclude=./wp-content/upgrade',
+                      '-cf', str(files), '.'], dir_fd=docroot, timeout=1200)
+    finally:
+        os.close(docroot)
+    if result.returncode not in (0, 1):
+        raise HelperError('failed', sanitize_log(result.stderr.decode('utf-8', 'replace')))
+    db_raw = directory / 'db.sql'
+    export = wp(site, ['db', 'export', '-'], timeout=1200, stdout_path=db_raw)
+    if export.returncode != 0:
+        raise HelperError('failed', sanitize_log(export.stderr.decode('utf-8', 'replace')))
+    db_archive = directory / 'db.sql.zst'
+    if Path(ZSTD).exists():
+        compress = run([ZSTD, '-q', '-f', '-T0', '-o', str(db_archive), str(db_raw)], timeout=1200)
+        if compress.returncode != 0:
+            raise HelperError('failed', 'Database compression failed')
+        db_raw.unlink()
+    else:
+        # Keep the uncompressed suffix truthful so restore never runs zstd on
+        # a plain SQL file.
+        db_archive = db_raw
+    manifest = {
+        'backup_id': name, 'site_id': site.site_id, 'domain': site.domain,
+        'tag': tag, 'created_at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+        'files': {'name': files.name, 'bytes': files.stat().st_size, 'sha256': _sha256(files)},
+        'db': {'name': db_archive.name, 'bytes': db_archive.stat().st_size, 'sha256': _sha256(db_archive)},
+    }
+    manifest_path = directory / 'manifest.json'
+    fd = os.open(str(manifest_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        os.write(fd, json.dumps(manifest, sort_keys=True).encode('utf-8'))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    prune_backups(site, keep=5)
+    total = files.stat().st_size + db_archive.stat().st_size
+    return {'status': 'ok', 'site_id': site.site_id, 'backup_id': name,
+            'path': str(directory), 'bytes': total,
+            'files_sha256': manifest['files']['sha256'],
+            'db_sha256': manifest['db']['sha256'], 'tag': tag}
+
+
+def prune_backups(site, keep=5):
+    root = BACKUP_ROOT / site.site_id
+    try:
+        entries = sorted([item for item in root.iterdir() if item.is_dir()],
+                         key=lambda item: item.name, reverse=True)
+    except OSError:
+        return 0
+    removed = 0
+    for directory in entries[int(keep):]:
+        if BACKUP_RE.match(directory.name):
+            shutil.rmtree(directory, ignore_errors=True)
+            removed += 1
+    return removed
+
+
+def restore_backup(site, backup_id, restore_db=False):
+    backup_id = validate_backup_id(backup_id)
+    directory = BACKUP_ROOT / site.site_id / backup_id
+    manifest = directory / 'manifest.json'
+    if not _plain_file(manifest):
+        raise HelperError('not_found', 'Backup not found')
+    try:
+        meta = json.loads(manifest.read_text('utf-8'))
+    except ValueError:
+        raise HelperError('conflict', 'Backup manifest is invalid') from None
+    files = directory / str(meta['files']['name'])
+    if _sha256(files) != meta['files']['sha256']:
+        raise HelperError('conflict', 'Backup checksum mismatch')
+    # Root-owned leftovers are handed over first; the extraction itself runs as
+    # the site user, so a symlink in the docroot cannot redirect a write.
+    if os.geteuid() == 0:
+        chown_tree(site)
+    docroot = open_docroot(site)
+    try:
+        result = run([TAR, '--zstd', '--no-same-owner', '--same-permissions', '-xf', '-'],
+                     uid=site.uid, gid=site.gid, dir_fd=docroot, stdin_path=files, timeout=1200)
+    finally:
+        os.close(docroot)
+    if result.returncode != 0:
+        raise HelperError('failed', 'Backup extraction failed')
+    if restore_db:
+        db = directory / str(meta['db']['name'])
+        if _sha256(db) != meta['db']['sha256']:
+            raise HelperError('conflict', 'Database backup checksum mismatch')
+        raw = directory / 'restore.sql'
+        if db.suffix == '.zst':
+            result = run([ZSTD, '-d', '-q', '-f', '-o', str(raw), str(db)], timeout=1200)
+            if result.returncode != 0:
+                raise HelperError('failed', 'Database decompression failed')
+        else:
+            shutil.copy2(db, raw)
+        try:
+            with open(raw, 'rb') as handle:
+                imported = wp(site, ['db', 'import', '-'], timeout=1200, stdin_data=handle.read())
+            if imported.returncode != 0:
+                raise HelperError('failed', 'Database import failed')
+        finally:
+            with contextlib.suppress(OSError):
+                raw.unlink()
+    return {'status': 'ok', 'site_id': site.site_id, 'backup_id': backup_id,
+            'restored_db': bool(restore_db)}
+
+
+def do_restore(site, body):
+    backup_id = validate_backup_id(body.get('backup_id'))
+    result = restore_backup(site, backup_id, bool(body.get('restore_db')))
+    result['health'] = do_health(site)
+    return result
+
+
+# ---------------------------------------------------------------- health
+
+def do_health(site, body=None):
+    """Verify the site answers 200 after an update or a clone.
+
+    A staging subdomain may not have its certificate yet and a fresh vhost may
+    only listen on 80, so https is tried first and http is the fallback. The
+    request is pinned to 127.0.0.1 with --resolve so it never leaves the host.
+    """
+    from urllib.parse import urlparse
+    explicit = str((body or {}).get('url') or '').strip()
+    base = explicit
+    if not base:
+        try:
+            base = do_detect(site).get('site_url') or ''
+        except HelperError:
+            base = ''
+    candidates = []
+    for candidate in (base, 'https://' + site.domain, 'http://' + site.domain):
+        if candidate and candidate not in candidates:
+            candidates.append(candidate)
+    last_code, last_error, last_url = '000', '', ''
+    for url in candidates:
+        if any(ord(char) < 0x20 for char in url) or not url[:8].lower().startswith(('http://', 'https://')):
+            continue
+        try:
+            parsed = urlparse(url)
+            port = parsed.port or (443 if parsed.scheme == 'https' else 80)
+        except ValueError:
+            continue
+        if parsed.scheme not in ('http', 'https') or not parsed.hostname:
+            continue
+        # `--` ends curl options: the stored home URL is database content, not
+        # a trusted argv fragment.
+        result = run([CURL, '-sS', '-L', '--max-redirs', '3', '-o', '/dev/null',
+                      '-w', '%{http_code}', '--max-time', '15', '-k',
+                      '--resolve', '%s:%s:127.0.0.1' % (parsed.hostname, port),
+                      '--', url],
+                     timeout=30)
+        code = result.stdout.decode('utf-8', 'replace').strip()
+        last_code, last_url = code or '000', url
+        last_error = '' if code == '200' else sanitize_log(
+            result.stderr.decode('utf-8', 'replace'), 300)
+        if code == '200':
+            return {'status': 'ok', 'ok': True, 'http_code': '200',
+                    'url': url, 'error': ''}
+    return {'status': 'ok', 'ok': False, 'http_code': last_code or '000',
+            'url': last_url or base, 'error': last_error}
+
+
+# ---------------------------------------------------------------- clone
+
+def _copy_tree(source, target):
+    """Copy the source docroot; everything is written as the target site user."""
+    source_fd = open_docroot(source)
+    try:
+        target_fd = open_docroot(target)
+    except BaseException:
+        os.close(source_fd)
+        raise
+    demote = _demote(target.uid, target.gid) if os.geteuid() == 0 else None
+    try:
+        reader = subprocess.Popen([TAR, '--numeric-owner', '-cf', '-', '.'],
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, shell=False,
+                                  preexec_fn=_enter(source_fd))
+        writer = subprocess.Popen([TAR, '--no-same-owner', '--same-permissions', '-xf', '-'],
+                                  stdin=reader.stdout, stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.PIPE, shell=False,
+                                  preexec_fn=_enter(target_fd, demote))
+    finally:
+        os.close(source_fd)
+        os.close(target_fd)
+    if reader.stdout is not None:
+        reader.stdout.close()
+    writer_out, writer_err = writer.communicate(timeout=1800)
+    reader.wait(timeout=60)
+    if reader.returncode != 0 or writer.returncode != 0:
+        raise HelperError('failed', sanitize_log((writer_err or b'').decode('utf-8', 'replace')))
+
+
+def chown_tree(site):
+    """Hand the docroot to the site account; never leaves the opened tree."""
+    top = open_docroot(site)
+    try:
+        for _current, dirs, files, fd in os.fwalk('.', dir_fd=top, follow_symlinks=False):
+            for name in dirs + files:
+                with contextlib.suppress(OSError):
+                    os.chown(name, site.uid, site.gid, dir_fd=fd, follow_symlinks=False)
+        os.fchown(top, site.uid, site.gid)
+    finally:
+        os.close(top)
+
+
+def htpasswd_line(user, password):
+    digest = hashlib.sha1(password.encode('utf-8')).digest()
+    return '%s:{SHA}%s\n' % (user, base64.b64encode(digest).decode('ascii'))
+
+
+def nginx_auth_block(domain, path):
+    return (
+        '# BEGIN CLOUDPANEL WP STAGING AUTH (managed; do not edit)\n'
+        '    auth_basic "Staging";\n'
+        '    auth_basic_user_file %s;\n'
+        '# END CLOUDPANEL WP STAGING AUTH\n' % path)
+
+
+def patch_vhost(domain, docroot, *, path=None, reload=True):
+    domain = validate_domain(domain)
+    target = Path(path) if path is not None else SITES_ENABLED / (domain + '.conf')
+    if not _plain_file(target):
+        raise HelperError('not_found', 'Nginx vhost not found')
+    info = target.lstat()
+    if os.geteuid() == 0 and info.st_uid != 0:
+        raise HelperError('conflict', 'Nginx vhost is not root-owned')
+    text = target.read_text('utf-8')
+    if ('server_name %s;' % domain) not in text or ('root %s;' % docroot) not in text:
+        raise HelperError('conflict', 'Vhost does not match the site')
+    auth_path = HTPASSWD_DIR / (domain + '.htpasswd')
+    block = nginx_auth_block(domain, str(auth_path))
+    marker = '# BEGIN CLOUDPANEL WP STAGING AUTH (managed; do not edit)'
+    if marker in text:
+        text = re.sub(r'# BEGIN CLOUDPANEL WP STAGING AUTH.*?# END CLOUDPANEL WP STAGING AUTH\n',
+                      block, text, flags=re.DOTALL)
+    else:
+        # A CloudPanel vhost usually has two server blocks (80 and 443). The
+        # auth block must land in every block that names the domain, otherwise
+        # HTTPS stays public while HTTP is protected.
+        output = []
+        inserted = 0
+        for line in text.splitlines(keepends=True):
+            output.append(line)
+            match = re.match(r'^[ \t]*server_name[ \t]+([^;]+);', line)
+            if match and domain in match.group(1).split():
+                output.append(block + '\n')
+                inserted += 1
+        if not inserted:
+            raise HelperError('conflict', 'Vhost server_name not found')
+        text = ''.join(output)
+    _ensure_dir(NGINX_BACKUP, 0o700)
+    backup = NGINX_BACKUP / (domain + '.conf.bak')
+    shutil.copy2(target, backup)
+    os.chmod(backup, 0o600)
+    target.write_text(text, encoding='utf-8')
+    os.chmod(target, 0o644)
+    if reload:
+        test = run([NGINX, '-t'], timeout=30)
+        if test.returncode != 0:
+            shutil.copy2(backup, target)
+            raise HelperError('failed', 'nginx -t failed; vhost restored')
+        reloaded = run([SYSTEMCTL, 'reload', 'nginx'], timeout=60)
+        if reloaded.returncode != 0:
+            shutil.copy2(backup, target)
+            raise HelperError('failed', 'nginx reload failed; vhost restored')
+    return {'status': 'ok', 'path': str(target), 'auth_file': str(auth_path)}
+
+
+def write_htpasswd(domain, user, password):
+    domain = validate_domain(domain)
+    _ensure_dir(HTPASSWD_DIR, 0o750)
+    path = HTPASSWD_DIR / (domain + '.htpasswd')
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o640)
+    try:
+        os.write(fd, htpasswd_line(user, password).encode('utf-8'))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    with contextlib.suppress(KeyError, OSError):
+        www = pwd.getpwnam('www-data')
+        os.chown(path, 0, www.pw_gid)
+    return path
+
+
+
+def target_detect_locale(site):
+    """Best-effort locale for the clone response; never fails the clone."""
+    try:
+        result = wp(site, ['option', 'get', 'WPLANG'], timeout=30)
+    except HelperError:
+        return 'en_US'
+    if result.returncode != 0:
+        return 'en_US'
+    return result.stdout.decode('utf-8', 'replace').strip() or 'en_US'
+
+
+def do_clone_staging(source, body):
+    target = site_layout(body.get('target_site_id'), body.get('target_domain'))
+    if target.site_id == source.site_id or target.docroot == source.docroot:
+        raise HelperError('invalid', 'Staging target must be a different site')
+    db_name = validate_db_identifier(body.get('db_name'))
+    db_user = validate_db_identifier(body.get('db_user'), 'database user')
+    db_password = validate_password(body.get('db_password'))
+    db_host = str(body.get('db_host') or 'localhost').strip()
+    if (target.docroot / 'wp-config.php').exists() or _docroot_entries(target) - {'index.php', 'index.html', '.gitignore'}:
+        raise HelperError('conflict', 'Staging docroot is not empty')
+    if not (source.docroot / 'wp-config.php').exists():
+        raise HelperError('conflict', 'Source WordPress is not installed')
+    source_url = do_detect(source).get('site_url') or ('https://' + source.domain)
+    target_url = 'https://' + target.domain
+    _claim_docroot(target)
+    _copy_tree(source, target)
+    if os.geteuid() == 0:
+        with as_site(target):
+            os.chmod(target.docroot, 0o750)
+    # The copied wp-config.php still points at the *source* database. Replace
+    # it before any target-side WP-CLI call, otherwise `db import` would write
+    # the cloned dump into the live source database.
+    write_wp_config(target, {'db_name': db_name, 'db_user': db_user,
+                             'db_password': db_password, 'db_host': db_host})
+    raw = RUNTIME_DIR / (target.site_id + '-clone.sql')
+    _ensure_dir(raw.parent, 0o700)
+    try:
+        exported = wp(source, ['db', 'export', '-'], timeout=1200, stdout_path=raw)
+        if exported.returncode != 0:
+            raise HelperError('failed', sanitize_log(exported.stderr.decode('utf-8', 'replace')))
+        data = raw.read_bytes()
+        imported = wp(target, ['db', 'import', '-'], timeout=1200, stdin_data=data)
+        if imported.returncode != 0:
+            raise HelperError('failed', sanitize_log(imported.stderr.decode('utf-8', 'replace')))
+    finally:
+        with contextlib.suppress(OSError):
+            raw.unlink()
+    if source_url.rstrip('/') != target_url.rstrip('/'):
+        replaced = wp(target, ['search-replace', source_url, target_url,
+                               '--all-tables', '--skip-columns=guid',
+                               '--precise', '--report-changed-only'], timeout=900)
+        if replaced.returncode != 0:
+            raise HelperError('failed', sanitize_log(replaced.stderr.decode('utf-8', 'replace')))
+    wp(target, ['option', 'update', 'home', target_url], timeout=120)
+    wp(target, ['option', 'update', 'siteurl', target_url], timeout=120)
+    wp(target, ['cache', 'flush'], timeout=120)
+    harden(target)
+    # Verify the clone answers before basic auth is enabled: the health probe
+    # must not carry the staging password on argv, and after the auth block is
+    # live an unauthenticated request is correctly a 401.
+    health = do_health(target)
+    version_result = wp(target, ['core', 'version'], timeout=30)
+    version = version_result.stdout.decode('utf-8', 'replace').strip() \
+        if version_result.returncode == 0 else ''
+    auth_user = 'staging'
+    auth_password = secrets.token_urlsafe(18)
+    write_htpasswd(target.domain, auth_user, auth_password)
+    patch_vhost(target.domain, str(target.docroot))
+    return {'status': 'ok', 'detected': True, 'installed': True,
+            'source_site_id': source.site_id,
+            'target_site_id': target.site_id, 'domain': target.domain,
+            'url': target_url, 'admin_url': target_url + '/wp-admin/',
+            'version': version, 'locale': target_detect_locale(target),
+            'basic_auth': {'username': auth_user, 'password': auth_password},
+            'database': {'name': db_name, 'user': db_user},
+            'health': health, 'rewritten_from': source_url}
+
+
+# ---------------------------------------------------------------- audit/lock
+
+def write_audit(verb, site_id, status, code, duration_ms):
+    try:
+        _ensure_dir(AUDIT_PATH.parent, 0o700)
+        line = json.dumps({'ts': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+                           'verb': verb, 'site_id': str(site_id or ''),
+                           'status': status, 'code': code,
+                           'duration_ms': int(duration_ms)}, sort_keys=True)
+        fd = os.open(str(AUDIT_PATH), os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+        try:
+            os.write(fd, (line + '\n').encode('utf-8'))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+@contextlib.contextmanager
+def site_lock(site_id):
+    # Validate before composing a path: clone-staging passes a target id from
+    # stdin and an unchecked id would be a directory traversal in LOCK_DIR.
+    identifier = validate_site_id(site_id)
+    _ensure_dir(LOCK_DIR, 0o700)
+    path = LOCK_DIR / (identifier + '.lock')
+    fd = os.open(str(path), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise HelperError('busy', 'Another WordPress operation is running') from None
+        yield
+    finally:
+        with contextlib.suppress(OSError):
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+@contextlib.contextmanager
+def _locks(site_ids):
+    contexts = [site_lock(site_id) for site_id in sorted(set(site_ids))]
+    with contextlib.ExitStack() as stack:
+        for context in contexts:
+            stack.enter_context(context)
+        yield
+
+
+STALE_LOCK_AGE = 3600          # seconds; younger locks may belong to a live op
+STALE_LOCK_BUDGET = 50         # entries inspected per helper invocation
+
+
+def prune_stale_locks(lock_dir=None, home_root=None, now=None, budget=None):
+    """Remove lock files whose site home is gone and that nobody holds.
+
+    A lock file is only unlinked when (a) the id is a UUID, (b) its
+    ``/home/<site user>`` does not exist - the site was deleted, (c) the mtime
+    is older than an hour, and (d) a non-blocking ``flock`` proves no live
+    operation is using it. The sweep is bounded, never raises, and runs on
+    every helper invocation, so deleted sites do not leave ``lock`` litter
+    behind without a new verb or sudoers entry.
+    """
+    directory = Path(lock_dir or LOCK_DIR)
+    root = Path(home_root or os.environ.get('CLOUDPANEL_WP_HOME', '/home'))
+    moment = now if now is not None else time.time()
+    limit = STALE_LOCK_BUDGET if budget is None else max(0, int(budget))
+    try:
+        names = sorted(os.listdir(directory))[:limit]
+    except OSError:
+        return 0
+    removed = 0
+    for name in names:
+        if not name.endswith('.lock') or limit <= 0:
+            continue
+        identifier = name[:-5]
+        try:
+            validate_site_id(identifier)
+        except HelperError:
+            continue
+        path = directory / name
+        try:
+            info = os.lstat(path)
+        except OSError:
+            continue
+        if (not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
+                or moment - info.st_mtime < STALE_LOCK_AGE):
+            continue
+        if os.path.lexists(root / site_user(identifier)):
+            continue                      # live site: keep the lock file
+        try:
+            fd = os.open(str(path), os.O_RDWR | os.O_NOFOLLOW)
+        except OSError:
+            continue
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                continue                  # an operation still holds it
+            os.unlink(str(path))
+            removed += 1
+        except OSError:
+            continue
+        finally:
+            os.close(fd)
+    return removed
+
+
+# ---------------------------------------------------------------- dispatch
+
+def handle(verb, body, *, home_root=None, user_lookup=None, uid_override=None):
+    if verb not in VERBS:
+        raise HelperError('invalid', 'Unknown verb')
+    with contextlib.suppress(Exception):
+        prune_stale_locks()
+    if verb == 'clone-staging':
+        source = site_layout(body.get('site_id'), body.get('domain'),
+                             home_root=home_root, user_lookup=user_lookup,
+                             uid_override=uid_override)
+        target_id = validate_site_id(body.get('target_site_id'))
+        with _locks([source.site_id, target_id]):
+            return do_clone_staging(source, body)
+    site = site_layout(body.get('site_id'), body.get('domain'),
+                       home_root=home_root, user_lookup=user_lookup,
+                       uid_override=uid_override)
+    with _locks([site.site_id]):
+        if verb == 'detect':
+            return do_detect(site)
+        if verb == 'status':
+            return do_status(site)
+        if verb == 'install':
+            return do_install(site, body)
+        if verb == 'password':
+            return do_password(site, body)
+        if verb == 'update':
+            return do_update(site, body)
+        if verb == 'scan':
+            return do_scan(site)
+        if verb == 'backup':
+            return do_backup(site, body)
+        if verb == 'restore':
+            return do_restore(site, body)
+        if verb == 'health':
+            return do_health(site, body)
+    raise HelperError('invalid', 'Unknown verb')
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    started = time.monotonic()
+    verb = argv[0] if len(argv) == 1 else ''
+    site_id = ''
+    try:
+        if os.geteuid() != 0:
+            raise HelperError('failed', 'Root required')
+        if len(argv) != 1 or argv[0] not in VERBS:
+            raise HelperError('invalid', 'Exactly one reviewed verb is required')
+        body = parse_payload(sys.stdin.buffer.read(MAX_STDIN + 1))
+        site_id = str(body.get('site_id') or body.get('target_site_id') or '')
+        result = handle(verb, body)
+        write_audit(verb, site_id, 'ok', result.get('status') or 'ok',
+                    (time.monotonic() - started) * 1000)
+        print(json.dumps(result, sort_keys=True))
+        return 0
+    except HelperError as error:
+        write_audit(verb, site_id, 'error', error.code,
+                    (time.monotonic() - started) * 1000)
+        print(json.dumps({'status': 'error', 'code': error.code,
+                          'message': sanitize_log(error.message, 300)}, sort_keys=True))
+        return error.exit_code
+    except Exception:
+        write_audit(verb, site_id, 'error', 'internal',
+                    (time.monotonic() - started) * 1000)
+        print(json.dumps({'status': 'error', 'code': 'internal',
+                          'message': 'WordPress operation failed'}, sort_keys=True))
+        return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

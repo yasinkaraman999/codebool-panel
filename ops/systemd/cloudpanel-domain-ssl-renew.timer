@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily renewal pass for DNS-01 site certificates
+
+[Timer]
+OnCalendar=*-*-* 03:50:00
+RandomizedDelaySec=30min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

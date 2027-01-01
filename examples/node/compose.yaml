@@ -1,0 +1,33 @@
+name: cloudpanel-node-demo
+services:
+  app:
+    image: node:24-alpine@sha256:116b800c3754b440ee0aa3ed2f20f5bf3d99a554bfd9adeea09ea8017f6e85f5
+    user: node
+    working_dir: /app
+    command: [node, --max-old-space-size=64, server.mjs]
+    volumes:
+      - ./server.mjs:/app/server.mjs:ro
+    ports:
+      - 127.0.0.1:13001:3000
+    restart: unless-stopped
+    init: true
+    cpus: 0.5
+    mem_limit: 128m
+    memswap_limit: 128m
+    pids_limit: 64
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,noexec,nosuid,nodev
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      test: [CMD, wget, -q, -O, /dev/null, http://127.0.0.1:3000/health]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+    logging:
+      driver: json-file
+      options:
+        max-size: 5m
+        max-file: '2'

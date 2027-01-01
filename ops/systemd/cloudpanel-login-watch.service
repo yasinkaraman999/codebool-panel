@@ -1,0 +1,15 @@
+[Unit]
+Description=Record SSH logins for panel notifications (docs/panel-access.md)
+After=postgresql.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/cloudpanel-login-watch
+StateDirectory=katman-login-watch
+StateDirectoryMode=0700
+Nice=10
+MemoryMax=96M
+TimeoutStartSec=90
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only

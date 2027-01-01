@@ -1,0 +1,15 @@
+# CloudPanel WAF audit log. Serial audit only records relevant transactions
+# (rule match or 4xx/5xx) and no bodies, so growth is bounded by attack volume.
+# copytruncate keeps ModSecurity's open file descriptor valid; USR1 only
+# reopens nginx's own access/error logs, not the engine's audit stream.
+/var/log/nginx/modsec-audit.log {
+    weekly
+    rotate 4
+    size 50M
+    missingok
+    notifempty
+    compress
+    delaycompress
+    copytruncate
+    create 0640 root www-data
+}

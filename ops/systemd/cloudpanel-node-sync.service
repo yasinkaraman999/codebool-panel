@@ -1,0 +1,9 @@
+[Unit]
+Description=Match Node.js applications to the panel (docs/node-apps.md)
+After=postgresql.service local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/cloudpanel-node sync
+Nice=5
+TimeoutStartSec=300

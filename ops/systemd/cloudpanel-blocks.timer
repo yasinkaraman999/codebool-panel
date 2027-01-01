@@ -1,0 +1,10 @@
+[Unit]
+Description=Load blocked addresses and drop expired ones
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=5min
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target

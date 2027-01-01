@@ -1,0 +1,14 @@
+[Unit]
+Description=Persistent folders of subscription Docker applications (id-mapped binds)
+DefaultDependencies=no
+RequiresMountsFor=/home /run /etc
+After=local-fs.target
+Before=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/cloudpanel-apps mounts
+
+[Install]
+WantedBy=multi-user.target

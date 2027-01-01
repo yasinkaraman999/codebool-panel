@@ -1,0 +1,13 @@
+[Unit]
+Description=CloudPanel failure notice for %i
+# Target of OnFailure=cloudpanel-alert@%n.service. The panel alert itself is
+# raised by cloudpanel-metrics (rule systemd_failure, open while the unit stays
+# failed); this oneshot records the event in the journal and is where the mail
+# drop-in (cloudpanel-alert@.service.d/10-mail.conf) appends its step.
+DefaultDependencies=no
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/logger -t cloudpanel-alert -p daemon.err "unit failed: %i"
+NoNewPrivileges=yes
+PrivateTmp=yes

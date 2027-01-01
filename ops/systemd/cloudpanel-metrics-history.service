@@ -1,0 +1,29 @@
+[Unit]
+Description=CloudPanel metric history sampler (30-day graphs, oneshot)
+Documentation=file:/opt/cloudpanel-control/api/metrics_history.py
+After=postgresql@16-main.service cloudpanel-metrics.service
+
+[Service]
+Type=oneshot
+User=controlapi
+Group=controlapi
+Environment="CONTROL_DATABASE_URL=dbname=cloudpanel_control user=controlapi host=/var/run/postgresql"
+Environment=PYTHONDONTWRITEBYTECODE=1
+WorkingDirectory=/opt/cloudpanel-control/api
+ExecStart=/opt/cloudpanel-control/venv/bin/python /opt/cloudpanel-control/api/metrics_history.py --once
+Nice=10
+MemoryMax=96M
+TasksMax=8
+TimeoutStartSec=60
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+IPAddressAllow=localhost
+IPAddressDeny=any
+LockPersonality=yes

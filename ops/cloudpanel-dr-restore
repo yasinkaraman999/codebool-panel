@@ -1,0 +1,789 @@
+#!/usr/bin/python3 -I
+"""Full host disaster recovery: rebuild a dead server from one backup run.
+
+    fresh Ubuntu 24.04
+      -> scripts/provision-server.sh root@new-host      (panel + CloudPanel)
+      -> put rclone.conf (offsite copy) and the backup key or passphrase
+      -> sudo cloudpanel-dr-restore --remote offsite:<bucket>/<path> --run latest
+         (dry run: prints the plan and the run id to confirm)
+      -> sudo cloudpanel-dr-restore ... --apply --confirm <run_id>
+
+Steps, in order (each one can be skipped with --skip, or run alone with --only):
+
+  preflight  root, Ubuntu 24.04, installed panel (/opt/cloudpanel-control,
+             clpctl, /root/cloudpanel-src for the redeploy)
+  fetch      remote run + its whole incremental chain -> <root>/runs/
+             (rclone lsf/cat/copy only: the offsite copy is never modified)
+  key        backup key: --key-file, or the passphrase (`key-restore` path)
+  verify     manifest hash/MAC, artifact sha256/zstd/tar/pg_restore, chain
+  guard      backup timers off during the restore (and kept off with --drill)
+  stop       panel, wake, metrics, pdns, nginx, CloudPanel UI, panel timers
+  accounts   Linux site accounts (accounts.json.zst, or --accounts-file for
+             runs made before 2026-12-13) with their original uid/gid
+  postgres   control DB: pg_restore --clean into cloudpanel_control
+  mariadb    grant tables (REPLACE, matching the restored admin cnf) + every DB
+  sqlite     CloudPanel db.sq3 and the PowerDNS database, in place
+  configs    configs.tar.zst (not /etc/hosts) and secrets.tar.zst; api.tar.zst
+             only with --with-api-code (the redeploy installs the code)
+  dbadmin    the restored mariadb-admin.cnf must log in; runs made before
+             2026-12-13 have no `global_priv` rows, so its password is set on
+             the local account (skip-grant-tables, password never printed)
+  files      every site and mail chain, docker volumes; numeric owners of old
+             runs are mapped to local accounts by name
+  deploy     ops/deploy-control-api.sh: migrations, grants, units, helpers
+  runtimes   PHP-FPM hardening (per-site masters/slices); Node.js, Python and
+             .NET versions the sites use, their applications
+  services   php-fpm, nginx, pdns, panel, wake, timers back on
+  check      /health, PG/MariaDB counts vs manifest, every domain via nginx
+
+--drill (rehearsal host, not a replacement): backup timers stay off, ACME/
+Let's Encrypt renewals, the CloudPanel LE cron and the mail reconcile timer
+are disabled, the mail mode is set to dev (loopback) and postfix is stopped
+so no queued mail leaves the host.
+
+Nothing is written without --apply; --apply needs --confirm <run_id> (the
+UUID printed by the dry run). Secrets are never printed: the passphrase is
+read from stdin/tty, key files are copied with install -m 600.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime
+import getpass
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+SERVICE_DIR = Path(__file__).resolve().parents[1] / 'services' / 'control-api'
+# The source tree next to this file wins (run from /root/cloudpanel-src before
+# the redeploy); the installed copy is /usr/local/sbin -> the API tree.
+for candidate in (SERVICE_DIR, Path('/opt/cloudpanel-control/api')):
+    if (candidate / 'backup_helper.py').is_file():
+        sys.path.insert(0, str(candidate))
+        break
+
+import backup_helper as bh  # noqa: E402
+
+STEPS = ('preflight', 'fetch', 'key', 'verify', 'guard', 'stop', 'accounts', 'postgres',
+         'mariadb', 'sqlite', 'configs', 'dbadmin', 'files', 'deploy', 'runtimes', 'services',
+         'check')
+REMOTE_RE = re.compile(r'\A[A-Za-z0-9][A-Za-z0-9_-]{0,63}:[A-Za-z0-9._/-]{0,200}\Z')
+RCLONE_VERBS = ('lsf', 'cat', 'copy')
+RCLONE = '/usr/local/bin/rclone'
+SRC = Path('/root/cloudpanel-src')
+LOG = Path('/var/log/cloudpanel-dr-restore.log')
+DEPLOY_LOG = Path('/var/log/cloudpanel-dr-restore-deploy.log')
+STATE = Path('/var/lib/cloudpanel-dr-restore/stopped-timers.json')
+CONTROL_URL = 'http://127.0.0.1:18080/health'
+BACKUP_TIMERS = ('cloudpanel-backup.timer', 'cloudpanel-backup-verify.timer',
+                 'cloudpanel-backup-verify-queue.timer')
+DRILL_TIMERS = ('cloudpanel-mail-acme.timer', 'cloudpanel-webmail-acme.timer',
+                'cloudpanel-domain-ssl-renew.timer',
+                'cloudpanel-mail-names.timer',
+                'certbot.timer', 'cloudpanel-mailer.timer', 'cloudpanel-mail-reconcile.timer')
+STOP_UNITS = ('cloudpanel-control.service', 'cloudpanel-metrics.service', 'pdns.service', 'nginx.service',
+              'clp-nginx.service', 'clp-php-fpm.service', 'clp-agent.service')
+START_UNITS = ('pdns.service', 'nginx.service', 'cloudpanel-control.service',
+               'cloudpanel-metrics.service', 'clp-php-fpm.service', 'clp-nginx.service',
+               'clp-agent.service')
+# Host-specific files a replacement keeps from its own install.
+CONFIG_EXCLUDES = ('etc/hosts',)
+ENV = {'PATH': '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+       'LANG': 'C.UTF-8', 'HOME': '/root', 'DEBIAN_FRONTEND': 'noninteractive'}
+
+
+class DrError(Exception):
+    pass
+
+
+# --------------------------------------------------------------------------- pure helpers
+
+def rclone_argv(config, verb, *args):
+    """The only rclone calls this tool makes: read-only on the remote side."""
+    if verb not in RCLONE_VERBS:
+        raise DrError('rclone verb not allowed: %s' % verb)
+    if verb == 'copy' and (len(args) != 2 or ':' not in args[0] or ':' in args[1]):
+        raise DrError('rclone copy must go remote -> local')
+    return [RCLONE, '--config', str(config), verb, *[str(item) for item in args]]
+
+
+def validate_remote(remote):
+    if not isinstance(remote, str) or not REMOTE_RE.match(remote) or '..' in remote.split('/'):
+        raise DrError('--remote must look like name:bucket/path')
+    return remote.rstrip('/')
+
+
+def chain_runs(manifests, snapshot):
+    """Every run needed to restore ``snapshot``: parent runs + artifact bases.
+
+    ``manifests`` maps snapshot -> manifest dict (a callable is accepted so
+    the remote walk can fetch lazily). Returned oldest first.
+    """
+    fetch = manifests if callable(manifests) else manifests.__getitem__
+    needed, todo = set(), [snapshot]
+    while todo:
+        current = todo.pop()
+        if current in needed:
+            continue
+        if not bh.SNAPSHOT_RE.match(str(current)):
+            raise DrError('invalid run in chain: %r' % (current,))
+        needed.add(current)
+        if len(needed) > bh.MAX_CHAIN_LENGTH:
+            raise DrError('chain is too long')
+        manifest = fetch(current)
+        if manifest.get('type') == 'incremental' and manifest.get('parent_run'):
+            todo.append(manifest['parent_run'])
+        for item in manifest.get('artifacts') or []:
+            if int(item.get('level') or 0) > 0:
+                for key in ('prev_run', 'base_run'):
+                    if item.get(key):
+                        todo.append(item[key])
+    return sorted(needed)
+
+
+def restore_groups(manifest, *, with_api=False):
+    """Artifact names per restore step, in the manifest's own order."""
+    groups = {'accounts': [], 'postgres': [], 'mariadb': [], 'sqlite': [], 'configs': [],
+              'files': []}
+    grants = []
+    for item in manifest.get('artifacts') or []:
+        if item.get('status') != 'ok':
+            continue
+        name, kind = item['name'], item.get('kind')
+        if kind == 'accounts':
+            groups['accounts'].append(name)
+        elif kind == 'pg_dump':
+            groups['postgres'].append(name)
+        elif kind == 'mariadb':
+            (grants if name.startswith('mariadb-grants') else groups['mariadb']).append(name)
+        elif kind == 'sqlite':
+            groups['sqlite'].append(name)
+        elif name in ('configs.tar.zst', 'secrets.tar.zst'):
+            groups['configs'].append(name)
+        elif name == 'api.tar.zst':
+            if with_api:
+                groups['configs'].append(name)
+        elif kind == 'tar':
+            groups['files'].append(name)
+    # Grants first: the per-database import may create objects owned by them.
+    groups['mariadb'] = grants + groups['mariadb']
+    groups['configs'].sort(key=lambda name: ('configs', 'secrets', 'api').index(name.split('.')[0]))
+    return groups
+
+
+def timers_off(drill):
+    return list(BACKUP_TIMERS) + (list(DRILL_TIMERS) if drill else [])
+
+
+# --------------------------------------------------------------------------- runtime
+
+class Runner:
+    def __init__(self, args):
+        self.args = args
+        self.apply = bool(args.apply)
+        self.root = Path(args.target_root)
+        self.timings = []
+        self.notes = []
+        self.snapshot = None
+        self.manifest = None
+        self.chain = []
+        self.verified = None
+        self.stopped_timers = []
+
+    # -- output ------------------------------------------------------------
+    def say(self, text):
+        print(text, flush=True)
+
+    def note(self, text):
+        self.notes.append(text)
+        self.say('  ! ' + text)
+
+    def journal(self, entry):
+        if not self.apply:
+            return
+        try:
+            fd = os.open(LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, 'a') as stream:
+                stream.write(json.dumps(entry, sort_keys=True, default=str) + '\n')
+        except OSError:
+            pass
+
+    # -- commands ----------------------------------------------------------
+    def run(self, argv, *, check=True, timeout=1800, capture=True, stdin=None, log=None):
+        if log:
+            with open(log, 'ab') as handle:
+                os.chmod(log, 0o600)
+                result = subprocess.run(argv, stdout=handle, stderr=subprocess.STDOUT,
+                                        stdin=subprocess.DEVNULL, timeout=timeout, env=ENV,
+                                        cwd='/')
+                result.stdout = ''
+        else:
+            result = subprocess.run(argv, capture_output=capture, text=True, timeout=timeout,
+                                    env=ENV, cwd='/', input=stdin,
+                                    stdin=None if stdin is not None else subprocess.DEVNULL)
+        if check and result.returncode:
+            raise DrError('%s failed (exit %d)%s' % (' '.join(argv[:3]), result.returncode,
+                                                     (': ' + bh.scrub(result.stderr or '')[-300:])
+                                                     if capture and not log else ''))
+        return result
+
+    def systemctl(self, *args, check=False):
+        return self.run(['systemctl', *args], check=check)
+
+    def psql(self, sql):
+        result = self.run(['runuser', '-u', 'postgres', '--', 'psql', '-X', '-A', '-t', '-q',
+                           '-v', 'ON_ERROR_STOP=1', '-d', bh.PG_DATABASE, '-f', '-'], stdin=sql)
+        return result.stdout
+
+    def run_dir(self, snapshot=None):
+        return self.root / 'runs' / (snapshot or self.snapshot)
+
+    def restore(self, artifact, into, **extra):
+        options = {'run': self.snapshot, 'artifact': artifact, 'into': into, 'destination': '/',
+                   'apply': True, 'confirm': self.manifest['run_id'], 'force': True}
+        if self.args.accounts_file:
+            options['accounts_file'] = self.args.accounts_file
+        options.update(extra)
+        result = bh.restore(self.root, options, preverified=self.verified)
+        if result.get('status') != 'restored':
+            raise DrError('restore of %s failed: %s' % (artifact, result.get('error')))
+        return result
+
+    # -- steps -------------------------------------------------------------
+    def step_preflight(self):
+        if os.geteuid() != 0:
+            raise DrError('run as root')
+        release = Path('/etc/os-release').read_text() if Path('/etc/os-release').exists() else ''
+        if 'VERSION_ID="24.04"' not in release:
+            raise DrError('Ubuntu 24.04 required')
+        missing = [path for path in ('/opt/cloudpanel-control/api', '/usr/bin/clpctl',
+                                     str(SRC / 'ops/deploy-control-api.sh'))
+                   if not Path(path).exists()]
+        if missing:
+            raise DrError('panel is not installed (missing %s): run scripts/provision-server.sh first'
+                          % ', '.join(missing))
+        for tool in ('zstd', 'tar', 'pg_restore', 'mariadb', 'sqlite3', 'docker'):
+            if not shutil.which(tool, path=ENV['PATH']):
+                raise DrError('missing tool: %s' % tool)
+        if self.args.source == 'remote' and not Path(RCLONE).is_file():
+            raise DrError('rclone missing: run cloudpanel-install-rclone')
+        self.say('  host ok: %s' % os.uname().machine)
+
+    def _remote_manifest(self, snapshot):
+        raw = self.run(rclone_argv(self.args.rclone_config, 'cat',
+                                   '%s/%s/manifest.json' % (self.remote, snapshot))).stdout
+        try:
+            return json.loads(raw)
+        except ValueError:
+            raise DrError('remote manifest of %s is not JSON' % snapshot) from None
+
+    def step_fetch(self):
+        if self.args.source == 'local':
+            run_dir = bh.resolve_run(self.root, self.args.run)
+            self.snapshot = run_dir.name
+            self.manifest = json.loads((run_dir / 'manifest.json').read_text())
+            local = {}
+
+            def load(snapshot):
+                if snapshot not in local:
+                    path = self.run_dir(snapshot) / 'manifest.json'
+                    if not path.is_file():
+                        raise DrError('chain run %s is not in %s' % (snapshot, self.root / 'runs'))
+                    local[snapshot] = json.loads(path.read_text())
+                return local[snapshot]
+            self.chain = chain_runs(load, self.snapshot)
+            self.say('  local run %s, chain %s' % (self.snapshot, ' -> '.join(self.chain)))
+            return
+        config = Path(self.args.rclone_config)
+        if not config.is_file():
+            raise DrError('rclone config %s is missing' % config)
+        listing = self.run(rclone_argv(config, 'lsf', '--dirs-only', self.remote + '/')).stdout
+        snapshots = sorted(line.strip().rstrip('/') for line in listing.splitlines()
+                           if bh.SNAPSHOT_RE.match(line.strip().rstrip('/')))
+        if not snapshots:
+            raise DrError('no runs under %s' % self.remote)
+        wanted = snapshots[-1] if self.args.run in ('', 'latest') else self.args.run
+        if wanted not in snapshots:
+            raise DrError('run %s is not on the remote' % wanted)
+        cache = {}
+
+        def load(snapshot):
+            if snapshot not in cache:
+                cache[snapshot] = self._remote_manifest(snapshot)
+            return cache[snapshot]
+        self.snapshot = wanted
+        self.manifest = load(wanted)
+        self.chain = chain_runs(load, wanted)
+        self.say('  remote run %s (%s), chain %s' % (wanted, self.manifest.get('type'),
+                                                      ' -> '.join(self.chain)))
+        size = sum(int(item.get('bytes') or 0) for snapshot in self.chain
+                   for item in cache[snapshot].get('artifacts') or [])
+        self.say('  download about %s' % bh.human_bytes(size))
+        if not self.apply:
+            return
+        runs = self.root / 'runs'
+        runs.mkdir(parents=True, exist_ok=True, mode=0o700)
+        for snapshot in self.chain:
+            final = runs / snapshot
+            if (final / 'manifest.json').is_file():
+                self.say('  %s already present' % snapshot)
+                continue
+            staging = runs / ('.dr-fetch-' + snapshot)
+            if staging.exists():
+                shutil.rmtree(staging)
+            staging.mkdir(mode=0o700)
+            self.run(rclone_argv(config, 'copy', '%s/%s' % (self.remote, snapshot), str(staging)),
+                     timeout=6 * 3600)
+            for path in staging.iterdir():
+                os.chmod(path, 0o600)
+            os.rename(staging, final)
+            self.say('  fetched %s' % snapshot)
+
+    def step_key(self):
+        encryption = self.manifest.get('encryption') or {}
+        if not encryption.get('enabled'):
+            self.say('  run is not encrypted')
+            return
+        key_file = Path(encryption.get('key_file') or '')
+        if not str(key_file).startswith('/etc/cloudpanel-control/'):
+            raise DrError('manifest key path is unexpected')
+        if key_file.is_file():
+            self.say('  key %s present' % encryption.get('key_id'))
+            return
+        if self.args.key_file:
+            self.say('  install key file -> %s' % key_file)
+            if self.apply:
+                key_file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                self.run(['install', '-m', '600', '-o', 'root', '-g', 'root',
+                          self.args.key_file, str(key_file)])
+        elif self.args.passphrase_stdin or encryption.get('kdf'):
+            self.say('  derive key %s from the passphrase (key-restore)' % encryption.get('key_id'))
+            if self.apply:
+                if self.args.passphrase_stdin:
+                    passphrase = sys.stdin.readline().rstrip('\n')
+                else:
+                    passphrase = getpass.getpass('Yedek şifresi (passphrase): ')
+                try:
+                    result = bh.key_restore({'run': self.snapshot, 'passphrase': passphrase,
+                                             'root': str(self.root)})
+                finally:
+                    passphrase = None
+                if result.get('status') != 'ok':
+                    raise DrError('key-restore failed')
+        else:
+            raise DrError('run is encrypted with a key file: pass --key-file')
+
+    def step_verify(self):
+        if not self.apply and self.args.source == 'remote':
+            self.say('  (after fetch) verify %d run(s)' % len(self.chain))
+            return
+        for snapshot in self.chain:
+            result = bh.verify_run(self.run_dir(snapshot), check_chain=snapshot == self.snapshot)
+            if result['status'] != 'ok':
+                raise DrError('verify %s failed: %s' % (snapshot, '; '.join(result['errors'])[:400]))
+            self.say('  %s ok (%d artifacts)' % (snapshot, len(result['artifacts'])))
+            if snapshot == self.snapshot:
+                self.verified = result
+        self.manifest = bh.read_manifest(self.run_dir())
+
+    def step_guard(self):
+        timers = timers_off(self.args.drill)
+        self.say('  disable %s' % ' '.join(timers))
+        if self.apply:
+            for timer in timers:
+                self.systemctl('disable', '--now', timer)
+            if self.args.drill:
+                self._drill_cron()
+
+    def _drill_cron(self):
+        # CloudPanel renews certificates from /etc/cron.d/clp; a rehearsal
+        # host must not hit Let's Encrypt for the production names.
+        path = Path('/etc/cron.d/clp')
+        if path.is_file():
+            text = path.read_text()
+            lines = ['# katman-drill ' + line if 'lets-encrypt' in line and not line.startswith('#')
+                     else line for line in text.splitlines()]
+            path.write_text('\n'.join(lines) + '\n')
+
+    def step_stop(self):
+        active = self.run(['systemctl', 'list-units', '--type=timer', '--state=active',
+                           '--no-legend', '--plain', 'cloudpanel-*'], check=False).stdout
+        self.stopped_timers = [line.split()[0] for line in active.splitlines() if line.strip()]
+        # A re-run after a failed attempt finds the timers already stopped:
+        # remember them across runs so the services step starts them again.
+        try:
+            previous = json.loads(STATE.read_text()) if STATE.is_file() else []
+        except ValueError:
+            previous = []
+        self.stopped_timers = sorted(set(self.stopped_timers) | {
+            item for item in previous if isinstance(item, str) and re.match(r'\Acloudpanel-[a-z0-9@.-]+\.timer\Z', item)})
+        if self.apply:
+            STATE.parent.mkdir(mode=0o700, exist_ok=True)
+            STATE.write_text(json.dumps(self.stopped_timers))
+        self.say('  stop %s + %d panel timers' % (' '.join(STOP_UNITS), len(self.stopped_timers)))
+        if self.apply:
+            for unit in self.stopped_timers + list(STOP_UNITS):
+                self.systemctl('stop', unit)
+            for unit in self.run(['systemctl', 'list-units', '--no-legend', '--plain',
+                                  'cloudpanel-php-*.service'], check=False).stdout.splitlines():
+                if unit.strip():
+                    self.systemctl('stop', unit.split()[0])
+
+    def step_accounts(self):
+        names = self.groups['accounts']
+        if not names and not self.args.accounts_file:
+            self.note('run has no accounts artifact and no --accounts-file: site accounts '
+                      'must exist already or files will keep foreign numeric owners')
+            return
+        source = names[0] if names else self.args.accounts_file
+        self.say('  site accounts from %s' % source)
+        if not self.apply:
+            return
+        if names:
+            result = self.restore(names[0], 'accounts')
+            report = result.get('accounts') or {}
+        else:
+            report = bh.restore_accounts(bh.load_accounts_file(self.args.accounts_file))
+        self.say('  created %d, existing %d, renumbered %s, dirs %d'
+                 % (len(report.get('created') or []), len(report.get('existing') or []),
+                    report.get('renumbered') or '-', report.get('dirs') or 0))
+        if report.get('status') != 'ok':
+            raise DrError('account restore failed: %s' % report.get('errors'))
+
+    def step_postgres(self):
+        for name in self.groups['postgres']:
+            self.say('  %s -> %s (pg_restore --clean)' % (name, bh.PG_DATABASE))
+            if self.apply:
+                self.restore(name, 'pg')
+
+    def step_mariadb(self):
+        cnf = Path('/etc/cloudpanel-control/mariadb-admin.cnf')
+        for name in self.groups['mariadb']:
+            self.say('  %s' % name)
+            if self.apply:
+                self.restore(name, 'mariadb', cnf=str(cnf))
+                if name.startswith('mariadb-grants'):
+                    self.note('MariaDB accounts now match the backup; the restored '
+                              'mariadb-admin.cnf (secrets) must be in place before the next login')
+
+    def step_sqlite(self):
+        for name in self.groups['sqlite']:
+            self.say('  %s -> in place' % name)
+            if self.apply:
+                self.restore(name, 'host')
+
+    def step_configs(self):
+        for name in self.groups['configs']:
+            self.say('  %s -> /%s' % (name, ' (except /etc/hosts)' if name.startswith('configs') else ''))
+            if self.apply:
+                result = self.restore(name, 'files', exclude=list(CONFIG_EXCLUDES))
+                if result.get('remapped'):
+                    self.say('    owners mapped: %d' % result['remapped'])
+        if not self.args.with_api_code and any(item.get('name') == 'api.tar.zst'
+                                               for item in self.manifest.get('artifacts') or []):
+            self.say('  api.tar.zst skipped (the deploy step installs the code)')
+
+    def _cnf_login(self, cnf):
+        return self.run(['mariadb', '--defaults-file=' + str(cnf), '-N', '-B', '-e', 'SELECT 1'],
+                        check=False).returncode == 0
+
+    def step_dbadmin(self):
+        cnf = Path('/etc/cloudpanel-control/mariadb-admin.cnf')
+        self.say('  check %s login' % cnf)
+        if not self.apply:
+            return
+        if self._cnf_login(cnf):
+            self.say('  ok')
+            return
+        values = {}
+        for line in cnf.read_text().splitlines():
+            if '=' in line:
+                key, value = line.split('=', 1)
+                values[key.strip()] = value.strip()
+        user, host, password = values.get('user'), values.get('host', 'localhost'), values.get('password')
+        if not (user and password and re.match(r'\A[A-Za-z0-9_.-]{1,80}\Z', user)
+                and re.match(r'\A[A-Za-z0-9_.:-]{1,80}\Z', host)):
+            raise DrError('mariadb-admin.cnf is incomplete')
+        if "'" in password or '\\' in password:
+            raise DrError('mariadb-admin.cnf password needs manual handling')
+        self.note('backup has no MariaDB accounts (run before 2026-12-13): admin %s@%s reset to '
+                  'the restored cnf; site DB users must get new passwords (panel: rotate)'
+                  % (user, host))
+        # Password goes over stdin only, never argv or output.
+        sql = ("FLUSH PRIVILEGES;\n"
+               "CREATE USER IF NOT EXISTS '%(u)s'@'%(h)s' IDENTIFIED BY '%(p)s';\n"
+               "ALTER USER '%(u)s'@'%(h)s' IDENTIFIED BY '%(p)s';\n"
+               "GRANT ALL PRIVILEGES ON *.* TO '%(u)s'@'%(h)s' WITH GRANT OPTION;\n"
+               "FLUSH PRIVILEGES;\n") % {'u': user, 'h': host, 'p': password}
+        self.systemctl('stop', 'mariadb', check=True)
+        self.systemctl('set-environment', 'MYSQLD_OPTS=--skip-grant-tables --skip-networking',
+                       check=True)
+        try:
+            self.systemctl('start', 'mariadb', check=True)
+            result = self.run(['mariadb', '-u', 'root'], stdin=sql, check=False)
+            if result.returncode:
+                raise DrError('could not reset the MariaDB admin account')
+        finally:
+            sql = None
+            self.systemctl('unset-environment', 'MYSQLD_OPTS')
+            self.systemctl('restart', 'mariadb', check=True)
+        if not self._cnf_login(cnf):
+            raise DrError('restored mariadb-admin.cnf still cannot log in')
+        self.say('  admin login restored')
+
+    def step_files(self):
+        names = self.groups['files']
+        self.say('  %d archive(s): %s' % (len(names), ', '.join(names)))
+        if not self.apply:
+            return
+        remapped = 0
+        for name in names:
+            result = self.restore(name, 'files')
+            remapped += int(result.get('remapped') or 0)
+        self.say('  owners mapped: %d' % remapped)
+
+    def fill_missing_certs(self):
+        """Self-signed stand-ins for vhost certificates the backup lacks.
+
+        Runs before 2026-12-13 did not carry /etc/cloudpanel-mail/webmail;
+        one missing file makes `nginx -t` (and so the deploy) fail. The
+        stand-in is clearly self-signed; ACME/clpctl replaces it later.
+        """
+        pairs = {}
+        for conf in Path('/etc/nginx').rglob('*.conf'):
+            try:
+                text = conf.read_text(errors='replace')
+            except OSError:
+                continue
+            for cert, key in re.findall(r'(?ms)^\s*ssl_certificate\s+([^;\s$]+);.*?^\s*ssl_certificate_key\s+([^;\s$]+);', text):
+                pairs[cert] = key
+        created = []
+        for cert, key in sorted(pairs.items()):
+            if Path(cert).is_file() and Path(key).is_file():
+                continue
+            if not (cert.startswith('/etc/') and key.startswith('/etc/')):
+                continue
+            name = re.sub(r'(\.le)?\.crt\Z', '', Path(cert).name)
+            if not re.match(r'\A[a-z0-9.-]{1,120}\Z', name):
+                name = 'restored.invalid'
+            self.note('missing TLS pair %s: self-signed stand-in created' % cert)
+            Path(cert).parent.mkdir(parents=True, exist_ok=True)
+            self.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '30',
+                      '-subj', '/CN=' + name, '-keyout', key, '-out', cert])
+            os.chmod(key, 0o600)
+            created.append(cert)
+        return created
+
+    def step_deploy(self):
+        self.say('  bash %s (log %s)' % (SRC / 'ops/deploy-control-api.sh', DEPLOY_LOG))
+        if self.apply:
+            self.fill_missing_certs()
+            self.systemctl('daemon-reload')
+            self.systemctl('start', 'postgresql', 'mariadb', 'docker')
+            # The deploy reloads nginx and pdns (WAF patcher, DNS reconcile).
+            self.run(['nginx', '-t'])
+            self.systemctl('start', 'nginx', 'pdns', check=True)
+            self.run(['bash', str(SRC / 'ops/deploy-control-api.sh')], log=DEPLOY_LOG, timeout=3600)
+
+    def step_runtimes(self):
+        self.say('  cloudpanel-php-hardening reconcile --all --apply')
+        if self.apply:
+            self.run(['/usr/local/sbin/cloudpanel-php-hardening', 'reconcile', '--all', '--apply'])
+        self.say('  cloudpanel-node ensure, sync (Node.js, Python and .NET versions the sites use)')
+        if not self.apply:
+            return
+        self.systemctl('restart', 'nginx')
+        for verb in ('ensure', 'sync'):
+            result = self.run(['/usr/local/sbin/cloudpanel-node', verb], check=False, timeout=1800)
+            if result.returncode:
+                self.note('cloudpanel-node %s: %s' % (verb, (result.stdout or '').strip()[-300:]))
+
+    def step_services(self):
+        self.say('  restart php-fpm, nginx, %s; panel timers back on' % ' '.join(START_UNITS))
+        if not self.apply:
+            return
+        self.systemctl('daemon-reload')
+        for version in sorted(Path('/etc/php').glob('*/fpm')):
+            unit = 'php%s-fpm.service' % version.parent.name
+            if self.run(['systemctl', 'is-enabled', unit], check=False).returncode == 0:
+                self.systemctl('restart', unit)
+        self.run(['nginx', '-t'])
+        for unit in START_UNITS:
+            self.systemctl('restart', unit)
+        skip = set(BACKUP_TIMERS) | (set(DRILL_TIMERS) if self.args.drill else set())
+        if not self.args.drill and not self.args.no_backup_timers:
+            skip = set(DRILL_TIMERS) & skip
+            for timer in BACKUP_TIMERS:
+                self.systemctl('enable', '--now', timer)
+        for timer in self.stopped_timers:
+            if timer not in skip:
+                self.systemctl('start', timer)
+        if self.args.drill or self.args.no_backup_timers:
+            # The deploy re-enables its units; keep the guard in force.
+            for timer in timers_off(self.args.drill):
+                self.systemctl('disable', '--now', timer)
+        if self.args.drill:
+            self._drill_cron()
+            # The restored panel says "public" mail; a rehearsal host stays on
+            # loopback (dev) and never runs postfix towards the internet.
+            self.psql("UPDATE mail_hosting_settings SET mode='dev' WHERE mode='public';")
+            self.systemctl('stop', 'postfix')
+            self.note('drill: postfix stopped, ACME timers and LE cron disabled, backups off')
+
+    def step_check(self):
+        if not self.apply:
+            self.say('  /health, counts, domains')
+            return
+        problems = []
+        health = '000'
+        for _ in range(30):
+            health = self.run(['curl', '-s', '-o', '/dev/null', '-w', '%{http_code}', CONTROL_URL],
+                              check=False).stdout.strip()
+            if health == '200':
+                break
+            time.sleep(1)
+        self.say('  /health %s' % health)
+        if health != '200':
+            problems.append('health %s' % health)
+        expected = (self.manifest.get('counts') or {}).get('pg') or {}
+        for table in ('users', 'customers', 'subscriptions', 'sites', 'domains', 'site_databases',
+                      'mailboxes', 'mail_domains'):
+            if table not in expected:
+                continue
+            got = self.psql('SELECT count(*) FROM %s;' % table).strip()
+            mark = 'ok' if str(expected[table]) == got else 'DIFF'
+            if mark != 'ok':
+                problems.append('%s %s != %s' % (table, got, expected[table]))
+            self.say('  pg %-15s %s (backup %s) %s' % (table, got, expected[table], mark))
+        cnf = '/etc/cloudpanel-control/mariadb-admin.cnf'
+        for database, tables in ((self.manifest.get('counts') or {}).get('mariadb') or {}).items():
+            for table, count in sorted(tables.items()):
+                got = self.run(['mariadb', '--defaults-file=' + cnf, '-N', '-B', '-e',
+                                'SELECT COUNT(*) FROM `%s`.`%s`' % (database, table)],
+                               check=False).stdout.strip()
+                if str(count) != got:
+                    problems.append('mariadb %s.%s %s != %s' % (database, table, got, count))
+            self.say('  mariadb %s: %d table(s) checked' % (database, len(tables)))
+        domains = self.psql("SELECT hostname FROM domains WHERE status='active' ORDER BY 1;").split()
+        for domain in domains:
+            codes = []
+            for scheme in ('https', 'http'):
+                codes.append(self.run(['curl', '-sk', '-o', '/dev/null', '-w', '%{http_code}',
+                                       '--max-time', '10', '--resolve',
+                                       '%s:%d:127.0.0.1' % (domain, 443 if scheme == 'https' else 80),
+                                       '%s://%s/' % (scheme, domain)], check=False).stdout.strip())
+            self.say('  %-34s https %s  http %s' % (domain, codes[0], codes[1]))
+            if codes[0] in ('000', '') or codes[0].startswith('5'):
+                problems.append('%s https %s' % (domain, codes[0]))
+        failed = self.run(['systemctl', '--failed', '--no-legend', '--plain'], check=False).stdout
+        for line in failed.splitlines():
+            if line.strip():
+                self.note('failed unit: %s' % line.split()[0])
+        for problem in problems:
+            self.note('check: %s' % problem)
+        self.check_problems = problems
+
+    # -- driver ------------------------------------------------------------
+    def selected(self):
+        if self.args.only:
+            return [step for step in STEPS if step in self.args.only]
+        return [step for step in STEPS if step not in (self.args.skip or [])]
+
+    def main(self):
+        self.remote = validate_remote(self.args.remote) if self.args.source == 'remote' else None
+        self.check_problems = []
+        steps = self.selected()
+        # The run (and its groups) must be known before any data step.
+        for required in ('fetch',):
+            if required not in steps:
+                steps.insert(0, required)
+        if 'preflight' in self.selected() and steps[0] != 'preflight':
+            steps.remove('preflight')
+            steps.insert(0, 'preflight')
+        started = time.monotonic()
+        mode = 'APPLY' if self.apply else 'DRY RUN'
+        self.say('cloudpanel-dr-restore (%s)%s' % (mode, ' --drill' if self.args.drill else ''))
+        for step in steps:
+            if step != 'fetch' and step != 'preflight' and self.manifest is None:
+                raise DrError('no run selected')
+            if self.manifest is not None:
+                self.groups = restore_groups(self.manifest, with_api=self.args.with_api_code)
+                if self.apply and self.args.confirm != str(self.manifest.get('run_id')):
+                    raise DrError('--confirm must equal the run id %s' % self.manifest.get('run_id'))
+            self.say('\n== %s' % step)
+            begin = time.monotonic()
+            getattr(self, 'step_' + step)()
+            elapsed = time.monotonic() - begin
+            self.timings.append((step, elapsed))
+            self.journal({'at': datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                          'step': step, 'seconds': round(elapsed, 1), 'run': self.snapshot})
+        total = time.monotonic() - started
+        self.say('\n== timings')
+        for step, elapsed in self.timings:
+            self.say('  %-10s %7.1f s' % (step, elapsed))
+        self.say('  %-10s %7.1f s' % ('total', total))
+        if self.manifest is not None and not self.apply:
+            self.say('\nrun id: %s\napply:  --apply --confirm %s'
+                     % (self.manifest.get('run_id'), self.manifest.get('run_id')))
+        if self.notes:
+            self.say('\nnotes:')
+            for note in self.notes:
+                self.say('  - ' + note)
+        if self.args.json:
+            print(json.dumps({'status': 'failed' if self.check_problems else 'ok',
+                              'snapshot': self.snapshot, 'chain': self.chain,
+                              'run_id': (self.manifest or {}).get('run_id'), 'apply': self.apply,
+                              'timings': {step: round(value, 1) for step, value in self.timings},
+                              'total_seconds': round(total, 1), 'notes': self.notes}))
+        return 1 if self.check_problems else 0
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(
+        description='Full host restore from one backup run (dry run unless --apply).')
+    parser.add_argument('--run', default='latest', help='snapshot (YYYYMMDDTHHMMSSZ) or latest')
+    parser.add_argument('--from', dest='source', choices=('remote', 'local'), default='remote')
+    parser.add_argument('--remote', help='rclone remote and path, e.g. offsite:bucket/katman/cp1')
+    parser.add_argument('--rclone-config', default='/etc/cloudpanel-control/rclone.conf')
+    parser.add_argument('--target-root', default='/var/backups/cloudpanel')
+    parser.add_argument('--key-file', help='backup key file (runs encrypted with a key file)')
+    parser.add_argument('--passphrase-stdin', action='store_true',
+                        help='read the backup passphrase from stdin (else: prompt)')
+    parser.add_argument('--accounts-file', help='accounts JSON for runs without accounts.json.zst')
+    parser.add_argument('--with-api-code', action='store_true')
+    parser.add_argument('--drill', action='store_true',
+                        help='rehearsal host: no backups, no ACME, no outgoing mail')
+    parser.add_argument('--no-backup-timers', action='store_true')
+    parser.add_argument('--skip', action='append', choices=STEPS)
+    parser.add_argument('--only', action='append', choices=STEPS)
+    parser.add_argument('--apply', action='store_true')
+    parser.add_argument('--confirm', default='')
+    parser.add_argument('--json', action='store_true')
+    args = parser.parse_args(argv)
+    if args.run not in ('', 'latest') and not bh.SNAPSHOT_RE.match(args.run):
+        parser.error('--run must be latest or YYYYMMDDTHHMMSSZ')
+    if args.source == 'remote' and not args.remote:
+        parser.error('--remote is required with --from remote')
+    if args.apply and not args.confirm:
+        parser.error('--apply requires --confirm <run_id> (see the dry run)')
+    return args
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    runner = Runner(args)
+    try:
+        return runner.main()
+    except (DrError, bh.BackupError) as error:
+        detail = error.detail if isinstance(error, bh.BackupError) else str(error)
+        print('HATA: %s' % bh.scrub(detail or getattr(error, 'code', 'failed')), file=sys.stderr)
+        return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

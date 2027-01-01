@@ -1,0 +1,12 @@
+[Unit]
+Description=Daily re-harden of CloudPanel own snapshot modes (after clp backup)
+
+[Timer]
+OnCalendar=*-*-* 04:45:00 UTC
+RandomizedDelaySec=300
+AccuracySec=1min
+Persistent=true
+Unit=cloudpanel-backup-modes.service
+
+[Install]
+WantedBy=timers.target

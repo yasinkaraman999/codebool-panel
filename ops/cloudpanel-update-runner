@@ -1,0 +1,742 @@
+#!/usr/bin/python3 -I
+"""Detached root runner for panel-triggered server updates.
+
+Usage (root only, normally started by ``cloudpanel-updates-helper apply`` as a
+transient systemd unit ``katman-update-<id>``, never as a child of the API):
+
+    cloudpanel-update-runner <os|security|cloudpanel> <job-id>
+
+Why a separate unit: a PostgreSQL package upgrade stops ``cloudpanel-control``
+(the API) and can leave it stopped. A runner that lived inside the API process
+would die with it half-way through dpkg. This runner owns its own cgroup, takes
+an exclusive lock so only one job runs, writes a JSON state file after every
+step and a plain log, and restores the services afterwards.
+
+Steps (each logged with a ``== step`` marker and recorded in the state file):
+
+  1. preflight   disk >= 1.5 GB free, no apt/dpkg lock holder, ``dpkg --configure -a`` if needed
+  2. backup      ``cloudpanel-backup run`` (failure stops the job, nothing was changed)
+  3. snapshot    nginx version, package versions, local HTTPS status of every site
+  4. action      os: apt dist-upgrade | security: apt --only-upgrade of the packages the
+                 simulation marks as ``-security`` | cloudpanel: cloudpanel-safe-update
+  5. waf         when the nginx version changed or ``nginx -t`` complains about modsecurity:
+                 ``cloudpanel-waf-build``. A missing source pin is established only from a
+                 tarball whose detached GPG signature verifies against the pinned nginx
+                 release key fingerprints. The WAF is never switched off here; if the rebuild
+                 fails the step fails and the result says nginx/WAF needs manual action.
+  6. nginx       ``nginx -t`` then ``systemctl reload-or-restart nginx``
+  7. services    start every enabled-but-inactive service of the platform
+  8. verify      failed units, local HTTPS status of every site, reboot marker
+
+A failed action never skips steps 5-8: restoring the services is exactly what a
+failed upgrade needs. Only a failed preflight/backup stops the job (nothing has
+been changed at that point).
+
+State: /var/lib/cloudpanel-updates/jobs/<id>.json (atomic), log:
+/var/log/cloudpanel-updates/<id>.log (0640). Exit code 0 only when every step
+that ran succeeded.
+"""
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import traceback
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from pathlib import Path
+
+ACTIONS = ('os', 'security', 'cloudpanel')
+JOB_ID_RE = re.compile(r'^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{6}\Z')
+ACTION_LABELS = {'os': 'İşletim sistemi güncellemesi', 'security': 'Güvenlik güncellemeleri',
+                 'cloudpanel': 'CloudPanel güncellemesi'}
+
+STATE_DIR = Path('/var/lib/cloudpanel-updates')
+JOBS_DIR = STATE_DIR / 'jobs'
+LOG_DIR = Path('/var/log/cloudpanel-updates')
+LOCK_PATH = Path('/run/cloudpanel-update.lock')
+KEEP_JOBS = 30
+
+ENV = {'PATH': '/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin', 'LC_ALL': 'C', 'LANG': 'C',
+       'DEBIAN_FRONTEND': 'noninteractive', 'NEEDRESTART_MODE': 'a',
+       'APT_LISTCHANGES_FRONTEND': 'none', 'HOME': '/root'}
+APT_GET = '/usr/bin/apt-get'
+DPKG = '/usr/bin/dpkg'
+DPKG_QUERY = '/usr/bin/dpkg-query'
+SYSTEMCTL = '/usr/bin/systemctl'
+NGINX = '/usr/sbin/nginx'
+CURL = '/usr/bin/curl'
+GPG = '/usr/bin/gpg'
+BACKUP = '/usr/local/sbin/cloudpanel-backup'
+# Fresh while packages restart the panel; the monitor stays quiet (10 min limit).
+QUIET_FLAG = Path('/run/katman-deploy')
+SAFE_UPDATE = '/usr/local/sbin/cloudpanel-safe-update'
+WAF_BUILD = '/usr/local/sbin/cloudpanel-waf-build'
+SITES_ENABLED = Path('/etc/nginx/sites-enabled')
+REBOOT_FLAG = Path('/var/run/reboot-required')
+NGINX_KEYS = Path('/usr/local/lib/cloudpanel/nginx-signing-keys.asc')
+APT_LOCKS = ('/var/lib/dpkg/lock-frontend', '/var/lib/dpkg/lock',
+             '/var/lib/apt/lists/lock', '/var/cache/apt/archives/lock')
+
+MIN_FREE_BYTES = int(1.5 * 1024 ** 3)
+APT_LOCK_WAIT = 120
+MAX_SITES = 200
+PROBE_TIMEOUT = 10
+LOG_CAP = 256 * 1024
+KEYSERVER = 'hkps://keyserver.ubuntu.com'
+
+# Primary-key fingerprints of the nginx.org release signers. A source tarball
+# is accepted only when its detached signature is GOODSIG from one of these.
+NGINX_KEY_FPRS = ('13C82A63B603576156E30A4EA0EA981B66B0D967',
+                  'D6786CE303D9A9022998DC6CC8464D549AF75C0A',
+                  '43387825DDB1BB97EC36BA5D007C8D7C15D87369')
+
+APT_BASE = [APT_GET, '-y', '-q', '-o', 'Dpkg::Options::=--force-confdef',
+            '-o', 'Dpkg::Options::=--force-confold', '-o', 'Dpkg::Use-Pty=0']
+
+# Start order matters: databases and PHP before the web server and the panel.
+SERVICE_ORDER = ('postgresql@16-main', 'mariadb', 'redis-server', '@php', 'nginx',
+                 'cloudpanel-control', 'cloudpanel-metrics', 'postfix', 'dovecot', 'pdns',
+                 'docker', 'fail2ban', 'katman-dbadmin')
+ENABLED_STATES = ('enabled', 'enabled-runtime')
+
+STEP_DEFS = (('preflight', 'Ön kontrol'), ('backup', 'Yedek alma'),
+             ('snapshot', 'Sürüm ve site durumu kaydı'), ('action', 'Güncelleme'),
+             ('waf', 'WAF modülü'), ('nginx', 'Nginx doğrulama ve yeniden yükleme'),
+             ('services', 'Servislerin geri getirilmesi'), ('verify', 'Doğrulama'))
+STOPPING_STEPS = ('preflight', 'backup')
+
+SIM_INST = re.compile(r'^Inst (\S+)(?: \[([^\]]*)\])? \((\S+) ([^\[\)]*?)(?: \[[^\]]*\])?\)')
+PKG_NAME_RE = re.compile(r'^[a-z0-9][a-z0-9+.:_-]{0,100}$')
+HOST_RE = re.compile(r'^(?=.{4,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$')
+SERVER_NAME_RE = re.compile(r'^\s*server_name\s+([^;]+);', re.M)
+NGINX_VERSION_RE = re.compile(r'nginx/(\d+\.\d+\.\d+)')
+
+
+# ---------------------------------------------------------------- plumbing
+
+def iso(epoch=None):
+    epoch = time.time() if epoch is None else epoch
+    return datetime.fromtimestamp(float(epoch), timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+
+def write_json_atomic(path, data):
+    path = Path(path)
+    tmp = path.with_name(path.name + '.tmp')
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o640)
+    with os.fdopen(fd, 'w') as handle:
+        json.dump(data, handle, ensure_ascii=True)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(tmp, path)
+
+
+class Shell:
+    """Runs fixed argv lists (no shell). ``logged`` streams into the job log."""
+
+    def __init__(self, log_path):
+        self.log_path = Path(log_path)
+
+    def write_log(self, text):
+        fd = os.open(str(self.log_path), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o640)
+        try:
+            os.write(fd, text.encode('utf-8', 'replace'))
+        finally:
+            os.close(fd)
+
+    def capture(self, argv, timeout=60, env=None):
+        try:
+            done = subprocess.run(argv, capture_output=True, text=True, errors='replace',
+                                  timeout=timeout, env=env or ENV, check=False,
+                                  stdin=subprocess.DEVNULL, cwd='/')
+        except subprocess.TimeoutExpired:
+            return 124, 'timeout'
+        except (OSError, ValueError) as error:
+            return 127, type(error).__name__
+        return done.returncode, (done.stdout or '') + (done.stderr or '')
+
+    def logged(self, argv, timeout, env=None):
+        """Run ``argv`` with its output appended to the log; return (rc, output tail)."""
+        self.write_log('$ ' + ' '.join(argv) + '\n')
+        fd = os.open(str(self.log_path), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o640)
+        try:
+            offset = os.fstat(fd).st_size
+            try:
+                proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=fd, stderr=fd,
+                                        env=env or ENV, cwd='/', start_new_session=True)
+            except (OSError, ValueError) as error:
+                self.write_log('cannot start: ' + type(error).__name__ + '\n')
+                return 127, ''
+            try:
+                rc = proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                self.write_log('timeout after ' + str(timeout) + ' s, terminating\n')
+                for sig in (signal.SIGTERM, signal.SIGKILL):
+                    try:
+                        os.killpg(proc.pid, sig)
+                    except OSError:
+                        pass
+                    try:
+                        proc.wait(timeout=20)
+                        break
+                    except subprocess.TimeoutExpired:
+                        continue
+                rc = 124
+        finally:
+            os.close(fd)
+        self.write_log('-> exit ' + str(rc) + '\n')
+        return rc, self.read_since(offset)
+
+    def read_since(self, offset):
+        try:
+            with open(self.log_path, 'rb') as handle:
+                handle.seek(offset)
+                return handle.read(LOG_CAP).decode('utf-8', 'replace')
+        except OSError:
+            return ''
+
+
+class Job:
+    def __init__(self, job_id, action, jobs_dir=None, log_dir=None, clock=time.time):
+        self.clock = clock
+        jobs_dir = Path(jobs_dir or JOBS_DIR)
+        log_dir = Path(log_dir or LOG_DIR)
+        self.path = jobs_dir / (job_id + '.json')
+        self.log_path = log_dir / (job_id + '.log')
+        started = None
+        try:  # the helper pre-creates the file with the queued start time
+            started = json.loads(self.path.read_text()).get('started')
+        except (OSError, ValueError, AttributeError):
+            pass
+        self.data = {'id': job_id, 'action': action, 'state': 'running',
+                     'steps': [{'id': sid, 'name': label, 'state': 'pending', 'started': None,
+                                'finished': None, 'detail': ''} for sid, label in STEP_DEFS],
+                     'started': started or iso(clock()), 'finished': None, 'exit_code': None,
+                     'summary': {}}
+        self.data['steps'][3]['name'] = ACTION_LABELS.get(action, 'Güncelleme')
+        self.shell = Shell(self.log_path)
+
+    def save(self):
+        write_json_atomic(self.path, self.data)
+
+    def step(self, sid):
+        return next(s for s in self.data['steps'] if s['id'] == sid)
+
+    def begin(self, sid):
+        step = self.step(sid)
+        step['state'], step['started'] = 'running', iso(self.clock())
+        self.shell.write_log('\n== step ' + sid + ': ' + step['name'] + ' (' + step['started'] + ')\n')
+        self.save()
+
+    def end(self, sid, state, detail=''):
+        step = self.step(sid)
+        step['state'], step['finished'] = state, iso(self.clock())
+        step['detail'] = str(detail)[:400]
+        self.shell.write_log('== result ' + sid + ': ' + state + (' - ' + step['detail'] if detail else '') + '\n')
+        self.save()
+
+    def finish(self, state, code):
+        self.data['state'], self.data['exit_code'] = state, code
+        self.data['finished'] = iso(self.clock())
+        self.shell.write_log('\n== job ' + self.data['id'] + ' ' + state + ' (exit ' + str(code) + ')\n')
+        self.save()
+
+
+# ----------------------------------------------------------------- parsers
+
+def parse_nginx_version(text):
+    hit = NGINX_VERSION_RE.search(text or '')
+    return hit.group(1) if hit else None
+
+
+def parse_site_hosts(text):
+    """First valid host of every ``server_name`` directive, in file order."""
+    hosts = []
+    for hit in SERVER_NAME_RE.finditer(text or ''):
+        for token in hit.group(1).split():
+            token = token.strip().lower()
+            if (HOST_RE.match(token) and not token.split('.')[-1].isdigit()
+                    and token not in hosts):
+                hosts.append(token)
+            break  # only the primary name of each directive
+    return hosts
+
+
+def parse_dpkg_versions(text):
+    versions = {}
+    for line in (text or '').splitlines():
+        name, _, version = line.partition(' ')
+        if name and version:
+            versions[name.strip()] = version.strip()
+    return versions
+
+
+def count_upgraded(before, after):
+    return sum(1 for name, version in after.items() if name in before and before[name] != version)
+
+
+def parse_security_upgrades(text):
+    """Installed packages the apt simulation upgrades from a ``-security`` origin."""
+    names = []
+    for line in (text or '').splitlines():
+        hit = SIM_INST.match(line)
+        if not hit:
+            continue
+        name, old, _, origin = hit.groups()
+        if old and '-security' in origin and PKG_NAME_RE.match(name) and name not in names:
+            names.append(name)
+    return names
+
+
+def parse_gpg_status(text, allowed=NGINX_KEY_FPRS):
+    """True only for GOODSIG whose signing primary key is one of ``allowed``."""
+    good, primary, bad = False, None, False
+    for line in (text or '').splitlines():
+        parts = line.split()
+        if len(parts) < 2 or parts[0] != '[GNUPG:]':
+            continue
+        if parts[1] == 'GOODSIG':
+            good = True
+        elif parts[1] in ('BADSIG', 'ERRSIG', 'EXPKEYSIG', 'EXPSIG', 'REVKEYSIG'):
+            bad = True
+        elif parts[1] == 'VALIDSIG' and len(parts) >= 3:
+            primary = (parts[11] if len(parts) >= 12 else parts[2]).upper()
+    return good and not bad and primary in allowed
+
+
+def parse_failed_units(text):
+    units = []
+    for line in (text or '').splitlines():
+        parts = line.replace('●', ' ').split()
+        if parts and re.match(r'^[A-Za-z0-9@:._\\-]+\.(service|socket|timer|mount|path)$', parts[0]):
+            units.append(parts[0])
+    return units[:50]
+
+
+def parse_php_units(text):
+    units = []
+    for line in (text or '').splitlines():
+        parts = line.split()
+        if parts and re.match(r'^php\d+\.\d+-fpm\.service$', parts[0]):
+            units.append(parts[0][:-len('.service')])
+    return sorted(units, key=lambda u: [int(p) for p in re.findall(r'\d+', u)])
+
+
+def regressions(before, after):
+    """Sites that answered (<500) before and are down (000/>=500) now."""
+    broken = []
+    for host, old in sorted((before or {}).items()):
+        new = (after or {}).get(host)
+        if old and 100 <= old < 500 and new is not None and (new == 0 or new >= 500):
+            broken.append(host)
+    return broken
+
+
+# --------------------------------------------------------------- operations
+
+def disk_free(path='/'):
+    return shutil.disk_usage(path).free
+
+
+def apt_lock_holders():
+    """Lock files currently held by another process (POSIX record locks, as apt uses)."""
+    held = []
+    for name in APT_LOCKS:
+        try:
+            fd = os.open(name, os.O_RDWR)
+        except OSError:
+            continue
+        try:
+            try:
+                fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.lockf(fd, fcntl.LOCK_UN)
+            except OSError:
+                held.append(name)
+        finally:
+            os.close(fd)
+    return held
+
+
+def nginx_version(sh):
+    rc, out = sh.capture([NGINX, '-v'], 15)
+    return parse_nginx_version(out) if rc == 0 else None
+
+
+def site_hosts():
+    hosts = []
+    try:
+        files = sorted(SITES_ENABLED.glob('*.conf'))
+    except OSError:
+        return []
+    for path in files:
+        try:
+            text = path.read_text(errors='replace')[:1 << 20]
+        except OSError:
+            continue
+        for host in parse_site_hosts(text):
+            if host not in hosts:
+                hosts.append(host)
+    return hosts[:MAX_SITES]
+
+
+def probe_sites(sh, hosts):
+    def one(host):
+        rc, out = sh.capture([CURL, '-sk', '-o', '/dev/null', '--max-time', str(PROBE_TIMEOUT),
+                              '-w', '%{http_code}', '--resolve', host + ':443:127.0.0.1',
+                              'https://' + host + '/'], PROBE_TIMEOUT + 5)
+        digits = re.findall(r'\d{3}', out or '')
+        return host, int(digits[-1]) if rc == 0 and digits else 0
+    if not hosts:
+        return {}
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        return dict(pool.map(one, hosts))
+
+
+def establish_pin(sh, version, workdir=None, keys=None):
+    """Return ``(sha256, detail)`` for nginx-<version>.tar.gz after a verified signature.
+
+    The tarball and its detached ``.asc`` come from nginx.org over TLS. The
+    signature is checked in a throw-away GNUPGHOME against the shipped key file
+    (or, failing that, keys fetched by their pinned fingerprints); it must be a
+    GOODSIG whose primary key is one of NGINX_KEY_FPRS. Nothing else is trusted.
+    """
+    if not re.fullmatch(r'\d+\.\d+\.\d+', version or ''):
+        return None, 'geçersiz nginx sürümü'
+    work = Path(workdir) if workdir else Path(tempfile.mkdtemp(prefix='nginx-pin-'))
+    try:
+        gnupg = work / 'gnupg'
+        gnupg.mkdir(mode=0o700, exist_ok=True)
+        env = dict(ENV, GNUPGHOME=str(gnupg))
+        tar, sig = work / ('nginx-' + version + '.tar.gz'), work / ('nginx-' + version + '.tar.gz.asc')
+        base = 'https://nginx.org/download/nginx-' + version + '.tar.gz'
+        for url, dest in ((base, tar), (base + '.asc', sig)):
+            rc, _ = sh.logged([CURL, '-fsSL', '--proto', '=https', '--tlsv1.2', '--max-time', '300',
+                               '-o', str(dest), url], 330)
+            if rc != 0 or not dest.exists():
+                return None, 'nginx.org kaynağı indirilemedi'
+
+        def verify():
+            rc, out = sh.capture([GPG, '--batch', '--no-tty', '--status-fd', '1', '--verify',
+                                  str(sig), str(tar)], 60, env)
+            human = [line for line in out.splitlines() if not line.startswith('[GNUPG:]')]
+            sh.write_log('gpg verify exit ' + str(rc) + '\n' + '\n'.join(human)[-1500:] + '\n')
+            return rc == 0 and parse_gpg_status(out)
+
+        keyfile = Path(keys) if keys else NGINX_KEYS
+        verified = False
+        if keyfile.exists():
+            sh.logged([GPG, '--batch', '--no-tty', '--import', str(keyfile)], 60, env)
+            verified = verify()
+        if not verified:
+            sh.logged([GPG, '--batch', '--no-tty', '--keyserver', KEYSERVER, '--recv-keys',
+                       *NGINX_KEY_FPRS], 120, env)
+            verified = verify()
+        if not verified:
+            return None, 'GPG imzası doğrulanamadı (sabitlenmiş nginx anahtarı değil)'
+        digest = hashlib.sha256()
+        with open(tar, 'rb') as handle:
+            for chunk in iter(lambda: handle.read(1 << 20), b''):
+                digest.update(chunk)
+        return digest.hexdigest(), 'GPG imzası doğrulandı'
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+# ------------------------------------------------------------------- steps
+
+class Updater:
+    def __init__(self, job, sh=None):
+        self.job = job
+        self.sh = sh or job.shell
+        self.summary = job.data['summary']
+        self.pkgs_before = {}
+        self.sites_before = {}
+
+    # -- 1
+    def step_preflight(self):
+        free = disk_free('/')
+        gb = round(free / 1024 ** 3, 1)
+        if free < MIN_FREE_BYTES:
+            return 'failed', 'Diskte yeterli boş alan yok (' + str(gb) + ' GB < 1,5 GB)'
+        deadline, held = time.monotonic() + APT_LOCK_WAIT, []
+        while True:
+            held = apt_lock_holders()
+            if not held or time.monotonic() >= deadline:
+                break
+            self.sh.write_log('waiting for apt/dpkg lock: ' + ', '.join(held) + '\n')
+            time.sleep(5)
+        if held:
+            return 'failed', 'Başka bir apt/dpkg işlemi çalışıyor (' + ', '.join(held) + ')'
+        rc, out = self.sh.capture([DPKG, '--audit'], 60)
+        note = ''
+        if out.strip():
+            rc, _ = self.sh.logged([DPKG, '--configure', '-a', '--force-confdef', '--force-confold'], 900)
+            if rc != 0:
+                return 'failed', 'dpkg --configure -a başarısız'
+            note = '; dpkg yarım kalan paketleri tamamladı'
+        return 'ok', 'Boş alan ' + str(gb) + ' GB' + note
+
+    # -- 2
+    def step_backup(self):
+        if not os.path.exists(BACKUP):
+            return 'failed', 'cloudpanel-backup bulunamadı'
+        rc, _ = self.sh.logged([BACKUP, 'run'], 3600)
+        if rc != 0:
+            return 'failed', 'Yedek alınamadı (çıkış ' + str(rc) + '); güncelleme başlatılmadı'
+        return 'ok', 'Yedek alındı'
+
+    # -- 3
+    def step_snapshot(self):
+        self.summary['nginx_before'] = nginx_version(self.sh)
+        rc, out = self.sh.capture([DPKG_QUERY, '-W', '-f', '${Package} ${Version}\\n'], 60)
+        self.pkgs_before = parse_dpkg_versions(out) if rc == 0 else {}
+        hosts = site_hosts()
+        self.sites_before = probe_sites(self.sh, hosts)
+        self.summary['sites_before'] = self.sites_before
+        return 'ok', 'nginx ' + str(self.summary['nginx_before'] or '?') + ', ' + str(len(hosts)) + ' site'
+
+    # -- 4
+    def apt_update(self):
+        rc, _ = self.sh.logged([APT_GET, 'update', '-q'], 600)
+        if rc != 0:
+            self.sh.write_log('warning: apt-get update failed; continuing with the cached lists\n')
+
+    def recover_dpkg(self):
+        self.sh.logged([DPKG, '--configure', '-a', '--force-confdef', '--force-confold'], 900)
+
+    def step_action(self):
+        action = self.job.data['action']
+        try:
+            QUIET_FLAG.write_text('')
+        except OSError:
+            pass
+        if action == 'cloudpanel':
+            rc, _ = self.sh.logged([SAFE_UPDATE, '--yes', '--skip-backup'], 3600)
+            detail = 'CloudPanel güncellemesi tamamlandı' if rc == 0 else \
+                'cloudpanel-safe-update başarısız (çıkış ' + str(rc) + ')'
+        elif action == 'os':
+            self.apt_update()
+            rc, _ = self.sh.logged(APT_BASE + ['dist-upgrade'], 5400)
+            detail = 'dist-upgrade tamamlandı' if rc == 0 else 'dist-upgrade başarısız (çıkış ' + str(rc) + ')'
+            if rc != 0:
+                self.recover_dpkg()
+        elif action == 'security':
+            self.apt_update()
+            rc, sim = self.sh.capture([APT_GET, '-s', '-o', 'Debug::NoLocking=1', 'dist-upgrade'], 180)
+            names = parse_security_upgrades(sim)[:500] if rc == 0 else []
+            if rc != 0:
+                return 'failed', 'apt simülasyonu çalışmadı'
+            if not names:
+                self.sh.write_log('no security upgrades pending\n')
+                return 'ok', 'Bekleyen güvenlik güncellemesi yok'
+            self.sh.write_log('security packages: ' + ' '.join(names) + '\n')
+            rc, _ = self.sh.logged(APT_BASE + ['install', '--only-upgrade'] + names, 5400)
+            detail = (str(len(names)) + ' güvenlik paketi güncellendi') if rc == 0 else \
+                'apt install --only-upgrade başarısız (çıkış ' + str(rc) + ')'
+            if rc != 0:
+                self.recover_dpkg()
+        else:
+            return 'failed', 'bilinmeyen işlem'
+        rc2, out = self.sh.capture([DPKG_QUERY, '-W', '-f', '${Package} ${Version}\\n'], 60)
+        if rc2 == 0:
+            self.summary['upgraded_count'] = count_upgraded(self.pkgs_before, parse_dpkg_versions(out))
+        return ('ok' if rc == 0 else 'failed'), detail
+
+    # -- 5
+    def step_waf(self):
+        before = self.summary.get('nginx_before')
+        after = nginx_version(self.sh)
+        self.summary['nginx_after'] = after
+        self.summary['waf_rebuilt'] = False
+        changed = bool(before and after and before != after) or (after is not None and before is None)
+        rc, out = self.sh.capture([NGINX, '-t'], 30)
+        modsec = rc != 0 and 'modsecurity' in out.lower()
+        if not changed and not modsec:
+            return 'skipped', 'Nginx sürümü değişmedi, modül uyumlu'
+        reason = ('nginx ' + str(before) + ' -> ' + str(after)) if changed else 'nginx -t modsecurity hatası verdi'
+        rc, text = self.sh.logged([WAF_BUILD], 1800)
+        if rc != 0 and 'has no pinned source checksum' in text and after:
+            sha, why = establish_pin(self.sh, after)
+            self.sh.write_log('pin: ' + why + '\n')
+            if sha:
+                self.summary['pin_established'] = {'version': after, 'sha256': sha}
+                rc, text = self.sh.logged([WAF_BUILD], 1800, dict(ENV, NGINX_SHA256=sha))
+        if rc == 0:
+            self.summary['waf_rebuilt'] = 'is already installed' not in text
+            return 'ok', 'WAF modülü ' + ('yeniden derlendi' if self.summary['waf_rebuilt'] else 'zaten uyumlu') + ' (' + reason + ')'
+        self.summary['waf_failed'] = True
+        self.summary.setdefault('attention', []).append(
+            'WAF modülü yeni nginx için derlenemedi: nginx çalışmıyor olabilir, elle müdahale gerekir '
+            '(cloudpanel-waf-build). WAF kapatılmadı.')
+        return 'failed', 'cloudpanel-waf-build başarısız (' + reason + '); elle müdahale gerekir'
+
+    # -- 6
+    def step_nginx(self):
+        rc, out = self.sh.capture([NGINX, '-t'], 30)
+        self.sh.write_log(out[-2000:] + '\n')
+        if rc != 0:
+            return 'failed', 'nginx -t başarısız; yeniden yükleme yapılmadı'
+        rc, _ = self.sh.logged([SYSTEMCTL, 'reload-or-restart', 'nginx'], 120)
+        return ('ok', 'nginx yeniden yüklendi') if rc == 0 else ('failed', 'nginx yeniden yüklenemedi')
+
+    # -- 7
+    def service_units(self):
+        rc, out = self.sh.capture([SYSTEMCTL, 'list-unit-files', 'php*-fpm.service', '--no-legend', '--plain'], 30)
+        php = parse_php_units(out) if rc == 0 else []
+        units = []
+        for name in SERVICE_ORDER:
+            units.extend(php if name == '@php' else [name])
+        return units
+
+    def unit_state(self, unit, verb):
+        rc, out = self.sh.capture([SYSTEMCTL, verb, unit + '.service' if '.' not in unit else unit], 20)
+        return (out.strip().splitlines() or [''])[0]
+
+    def step_services(self):
+        restarted, failed = [], []
+        for unit in self.service_units():
+            enabled = self.unit_state(unit, 'is-enabled')
+            if enabled not in ENABLED_STATES and not ('@' in unit and enabled == 'indirect'):
+                continue
+            if self.unit_state(unit, 'is-active') in ('active', 'activating', 'reloading'):
+                continue
+            rc, _ = self.sh.logged([SYSTEMCTL, 'start', unit], 180)
+            if rc == 0 and self.unit_state(unit, 'is-active') == 'active':
+                restarted.append(unit)
+            else:
+                failed.append(unit)
+        self.summary['services_restarted'] = restarted
+        self.summary['services_failed'] = failed
+        if failed:
+            self.summary.setdefault('attention', []).append(
+                'Başlatılamayan servisler: ' + ', '.join(failed))
+            return 'failed', 'Başlatılamadı: ' + ', '.join(failed)
+        if restarted:
+            return 'ok', 'Yeniden başlatılan: ' + ', '.join(restarted)
+        return 'ok', 'Tüm servisler çalışıyor'
+
+    # -- 8
+    def step_verify(self):
+        rc, out = self.sh.capture([SYSTEMCTL, '--failed', '--no-legend', '--plain'], 30)
+        self.summary['failed_units'] = parse_failed_units(out) if rc == 0 else []
+        hosts = site_hosts()
+        sites = probe_sites(self.sh, hosts)
+        self.summary['sites'] = sites
+        self.summary['reboot_required'] = REBOOT_FLAG.exists()
+        try:
+            QUIET_FLAG.unlink(missing_ok=True)
+        except OSError:
+            pass
+        if self.unit_state('nginx', 'is-active') != 'active':
+            self.summary.setdefault('attention', []).append('nginx çalışmıyor: siteler yanıt vermiyor.')
+        broken = regressions(self.sites_before, sites)
+        self.summary['sites_down'] = broken
+        parts = [str(len(sites)) + ' site denetlendi']
+        if self.summary['failed_units']:
+            parts.append('başarısız birim: ' + ', '.join(self.summary['failed_units'][:5]))
+        if broken:
+            self.summary.setdefault('attention', []).append(
+                'Güncelleme sonrası yanıt vermeyen siteler: ' + ', '.join(broken[:10]))
+            return 'failed', '; '.join(parts + ['yanıt vermeyen: ' + ', '.join(broken[:10])])
+        return 'ok', '; '.join(parts)
+
+    # -- driver
+    def run(self):
+        job = self.job
+        job.save()
+        job.shell.write_log('job ' + job.data['id'] + ' action ' + job.data['action'] + ' started ' + job.data['started'] + '\n')
+        methods = {'preflight': self.step_preflight, 'backup': self.step_backup,
+                   'snapshot': self.step_snapshot, 'action': self.step_action,
+                   'waf': self.step_waf, 'nginx': self.step_nginx,
+                   'services': self.step_services, 'verify': self.step_verify}
+        stopped = False
+        any_failed = False
+        for sid, _ in STEP_DEFS:
+            if stopped:
+                job.end(sid, 'skipped', 'Önceki adım başarısız olduğu için atlandı')
+                continue
+            job.begin(sid)
+            try:
+                state, detail = methods[sid]()
+            except Exception as error:  # noqa: BLE001 - a step bug must not skip the restore steps
+                job.shell.write_log(traceback.format_exc())
+                state, detail = 'failed', 'Beklenmeyen hata: ' + type(error).__name__
+            job.end(sid, state, detail)
+            if state == 'failed':
+                any_failed = True
+                if sid in STOPPING_STEPS:
+                    stopped = True
+        self.summary.setdefault('upgraded_count', 0)
+        self.summary.setdefault('reboot_required', REBOOT_FLAG.exists())
+        self.summary.setdefault('waf_rebuilt', False)
+        self.summary.setdefault('services_restarted', [])
+        self.summary.setdefault('sites', {})
+        job.finish('failed' if any_failed else 'ok', 1 if any_failed else 0)
+        prune(job.path.parent, job.shell.log_path.parent)
+        return 1 if any_failed else 0
+
+
+def prune(jobs_dir, log_dir, keep=KEEP_JOBS):
+    try:
+        ids = sorted(p.stem for p in Path(jobs_dir).glob('*.json') if JOB_ID_RE.match(p.stem))
+    except OSError:
+        return
+    for stale in ids[:-keep]:
+        for path in (Path(jobs_dir) / (stale + '.json'), Path(log_dir) / (stale + '.log')):
+            try:
+                path.unlink()
+            except OSError:
+                pass
+
+
+def acquire_lock(path=None):
+    path = Path(path or LOCK_PATH)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle = open(path, 'a')
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        handle.close()
+        return None
+    return handle
+
+
+def main(argv):
+    if len(argv) != 3 or argv[1] not in ACTIONS or not JOB_ID_RE.match(argv[2]):
+        sys.stderr.write('usage: cloudpanel-update-runner <os|security|cloudpanel> <job-id>\n')
+        return 2
+    if os.geteuid() != 0:
+        sys.stderr.write('run as root\n')
+        return 2
+    action, job_id = argv[1], argv[2]
+    for directory in (STATE_DIR, JOBS_DIR, LOG_DIR):
+        directory.mkdir(parents=True, exist_ok=True)
+        os.chmod(directory, 0o750)
+    lock = acquire_lock()
+    job = Job(job_id, action)
+    if lock is None:
+        job.data['steps'] = []
+        job.shell.write_log('another update is running\n')
+        job.finish('failed', 3)
+        return 3
+    for sig in (signal.SIGHUP, signal.SIGPIPE):
+        signal.signal(sig, signal.SIG_IGN)
+
+    def terminated(signum, _frame):
+        job.shell.write_log('terminated by signal ' + str(signum) + '\n')
+        job.finish('failed', 128 + signum)
+        os._exit(128 + signum)
+    signal.signal(signal.SIGTERM, terminated)
+    return Updater(job).run()
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv))

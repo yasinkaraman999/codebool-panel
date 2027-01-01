@@ -1,0 +1,7 @@
+httpx==0.28.1
+pytest==9.0.1
+python-multipart==0.0.20
+# Runtime dependency imported by backup_helper/tests (encryption). Pinned here
+# too so a test-only venv (3.12 or 3.13) does not fail with
+# "No module named 'cryptography'"; requirements.txt already installs it in prod.
+cryptography==44.0.3

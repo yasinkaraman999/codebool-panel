@@ -1,0 +1,604 @@
+#!/usr/bin/python3 -I
+"""CloudPanel public DNS helper: one managed CNAME per opted-in site.
+
+Invocation (root only, JSON on stdin; the verb is argv[1]):
+
+    cloudpanel-site-dns create     <<< '{"site_id":"...","hostname":"..."}'
+    cloudpanel-site-dns delete     <<< '{"site_id":"..."}'
+    cloudpanel-site-dns status     <<< '{"site_id":"..."}'
+    cloudpanel-site-dns reconcile  <<< '{}'
+
+Safety properties:
+
+* The only Cloudflare records this tool creates are CNAMEs whose comment is
+  ``cloudpanel-site:<site_id>``. A pre-existing record without that comment is
+  never modified or deleted; it is reported as a conflict (HTTP 409 upstream).
+* Hostnames must be a single label under an allowed zone (default
+  ``acmehost.example``). Apex, wildcard, underscore service labels, the protected
+  panel/mail names, MX targets and every existing record are refused.
+* The target is always the pinned tunnel ``<id>.cfargotunnel.com`` and the
+  record is proxied (edge TLS, WAF). No DNS token is ever printed.
+* The database row is reserved before the Cloudflare write; a failed write
+  rolls the row back to its previous state. Re-running ``create`` is
+  idempotent (unchanged record + row, no API write).
+* ``reconcile`` recreates a missing record for an enabled row and deletes
+  records whose comment names a site with no row (site deleted) — nothing else.
+
+The helper never executes a shell: PostgreSQL is reached with an exact psql
+argv, Cloudflare through the stdlib client in ``cf_api``.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+for candidate in (HERE / 'cloudflare',
+                  Path('/usr/local/lib/cloudpanel'),
+                  Path('/opt/cloudpanel-control/bundle/ops/cloudflare'),
+                  Path('/root/cloudpanel-src/ops/cloudflare')):
+    if (candidate / 'cf_api.py').is_file():
+        sys.path.insert(0, str(candidate))
+        break
+
+import cf_api  # noqa: E402  (stdlib-only module, resolved above)
+
+COMMENT_PREFIX = 'cloudpanel-site:'
+AUDIT_LOG = Path('/var/log/cloudpanel-site-dns.log')
+AUDIT_LIMIT = 5 * 1024 * 1024
+VHOST_DIR = Path('/etc/nginx/sites-enabled')
+CONFIG_FILE = Path('/etc/cloudpanel-control/site-dns.json')
+UUID_RE = re.compile(r'\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z')
+LABEL_RE = re.compile(r'\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z')
+DEFAULT_ZONES = ('acmehost.example',)
+EXTRA_PROTECTED = frozenset({'cptest'})
+PSQL = '/usr/bin/psql'
+RUNUSER = '/usr/sbin/runuser'
+
+
+class HelperError(Exception):
+    """A policy or infrastructure failure with a safe public code."""
+
+    def __init__(self, code, message):
+        self.code = code
+        self.message = message
+        super().__init__(message)
+
+
+def log(event):
+    """Append one JSON line (never a token or record content) to the audit log."""
+    try:
+        path = AUDIT_LOG
+        if path.exists() and path.stat().st_size > AUDIT_LIMIT:
+            with open(path, 'r+b') as handle:
+                handle.truncate(0)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o640)
+        try:
+            os.fchmod(fd, 0o640)
+            os.write(fd, (json.dumps(event, ensure_ascii=False,
+                                     sort_keys=True) + '\n').encode())
+        finally:
+            os.close(fd)
+    except OSError:
+        # Auditing must never turn a successful DNS write into a failure.
+        pass
+
+
+def configured_zones():
+    zones = []
+    raw = os.environ.get('CLOUDPANEL_SITE_DNS_ZONES', '')
+    zones.extend(part.strip().lower() for part in raw.split(',') if part.strip())
+    try:
+        if CONFIG_FILE.is_file() and not CONFIG_FILE.is_symlink():
+            data = json.loads(CONFIG_FILE.read_text(encoding='utf-8'))
+            values = data.get('zones') if isinstance(data, dict) else None
+            if isinstance(values, list):
+                zones.extend(str(value).strip().lower() for value in values)
+    except (OSError, ValueError):
+        pass
+    if not zones:
+        try:
+            zones.append(cf_api.load_env()['CLOUDFLARE_ZONE_NAME'].lower())
+        except Exception:
+            zones = list(DEFAULT_ZONES)
+    seen = []
+    for zone in zones:
+        if zone and zone not in seen and LABEL_RE.match(zone.split('.')[0]):
+            seen.append(zone)
+    return tuple(seen) or DEFAULT_ZONES
+
+
+def normalize(value):
+    try:
+        return cf_api.normalize_name(value)
+    except cf_api.DnsPolicyError as exc:
+        raise HelperError('invalid', str(exc)) from exc
+
+
+def validate_public_hostname(hostname, zones):
+    """Return (name, zone) for one single-label name inside an allowed zone."""
+    name = normalize(hostname)
+    if '*' in name:
+        raise HelperError('invalid', 'Wildcard DNS names are not managed')
+    if '_' in name:
+        raise HelperError('invalid', 'Service labels (_) are not managed')
+    if name in zones:
+        raise HelperError('apex', 'The zone apex cannot be a CNAME')
+    zone = next((value for value in zones if name.endswith('.' + value)), None)
+    if zone is None:
+        raise HelperError('invalid', 'Hostname is outside the allowed zones')
+    label = name[:-len(zone) - 1]
+    if '.' in label:
+        raise HelperError('invalid', 'Only single-level names are supported by Universal SSL')
+    if label in cf_api.PROTECTED_NAMES or label in EXTRA_PROTECTED:
+        raise HelperError('protected', 'Protected service name refused: %s' % label)
+    if not LABEL_RE.match(label):
+        raise HelperError('invalid', 'Invalid DNS label')
+    return name, zone
+
+
+class PsqlStore:
+    """Minimal PostgreSQL access through one exact psql argv (no shell)."""
+
+    def __init__(self, timeout=30):
+        self.timeout = timeout
+
+    def _run(self, sql, params=(), timeout=None):
+        argv = [RUNUSER, '-u', 'postgres', '--', PSQL, '--no-psqlrc',
+                '--quiet', '--no-align', '--tuples-only',
+                '--set=ON_ERROR_STOP=1', '--dbname=cloudpanel_control',
+                '--file=-']
+        for key, value in params:
+            argv.append('--set=%s=%s' % (key, value))
+        result = subprocess.run(argv, input=sql.encode('utf-8'),
+                                capture_output=True,
+                                timeout=timeout or self.timeout, check=False)
+        if result.returncode:
+            error = HelperError('database', 'PostgreSQL operation failed')
+            error.stderr = result.stderr.decode('utf-8', 'replace')[-2000:]
+            raise error
+        return result.stdout.decode('utf-8', 'replace').strip()
+
+    def _json(self, sql, params=()):
+        raw = self._run(sql, params)
+        if not raw:
+            return None
+        try:
+            return json.loads(raw)
+        except ValueError:
+            raise HelperError('database', 'Invalid database response') from None
+
+    def site(self, site_id):
+        return self._json(
+            "SELECT json_build_object('id',id,'domain',domain,'kind',kind,"
+            "'state',state) FROM sites WHERE id=:'id'", (('id', site_id),))
+
+    def row(self, site_id):
+        return self._json(
+            "SELECT json_build_object('site_id',site_id,'hostname',hostname,"
+            "'record_id',record_id,'target',target,'status',status,"
+            "'last_error',last_error) FROM site_dns WHERE site_id=:'id'",
+            (('id', site_id),))
+
+    def by_hostname(self, hostname):
+        return self._json(
+            "SELECT json_build_object('site_id',site_id,'hostname',hostname,"
+            "'record_id',record_id,'target',target,'status',status,"
+            "'last_error',last_error) FROM site_dns WHERE hostname=:'host'",
+            (('host', hostname),))
+
+    def reserve(self, site_id, hostname):
+        """Insert/refresh a pending row; a lost hostname race is code 'taken'."""
+        sql = (
+            "INSERT INTO site_dns(site_id,hostname,status) VALUES(:'id',:'host','pending') "
+            "ON CONFLICT (site_id) DO UPDATE SET hostname=EXCLUDED.hostname,"
+            "status='pending',last_error=NULL,updated_at=now() "
+            "RETURNING json_build_object('site_id',site_id,'hostname',hostname)")
+        try:
+            return self._json(sql, (('id', site_id), ('host', hostname)))
+        except HelperError as exc:
+            if 'duplicate key' in getattr(exc, 'stderr', ''):
+                raise HelperError('taken', 'Hostname is already assigned') from exc
+            raise
+
+    def mark_enabled(self, site_id, hostname, record_id, target):
+        return self._json(
+            "UPDATE site_dns SET hostname=:'host',record_id=:'rec',target=:'target',"
+            "status='enabled',last_error=NULL,updated_at=now() WHERE site_id=:'id' "
+            "RETURNING json_build_object('site_id',site_id,'hostname',hostname)",
+            (('id', site_id), ('host', hostname), ('rec', record_id),
+             ('target', target)))
+
+    def mark_failed(self, site_id, message):
+        safe = (message or 'DNS operation failed')[:500]
+        return self._json(
+            "UPDATE site_dns SET status='failed',last_error=:'error',updated_at=now() "
+            "WHERE site_id=:'id' RETURNING json_build_object('site_id',site_id)",
+            (('id', site_id), ('error', safe)))
+
+    def remove(self, site_id):
+        self._run("DELETE FROM site_dns WHERE site_id=:'id'", (('id', site_id),))
+
+    def rows(self):
+        raw = self._run(
+            "SELECT coalesce(json_agg(json_build_object("
+            "'site_id',site_id,'hostname',hostname,'record_id',record_id,"
+            "'target',target,'status',status)),'[]'::json) FROM site_dns")
+        try:
+            return json.loads(raw)
+        except ValueError:
+            raise HelperError('database', 'Invalid database response') from None
+
+    def hostname_taken(self, hostname, site_id):
+        row = self._json(
+            "SELECT json_build_object('site_id',site_id) FROM site_dns "
+            "WHERE hostname=:'host' AND site_id<>:'id'",
+            (('host', hostname), ('id', site_id)))
+        return row is not None
+
+    def site_exists(self, site_id):
+        return self._json(
+            "SELECT json_build_object('id',id) FROM sites WHERE id=:'id'",
+            (('id', site_id),)) is not None
+
+
+def vhost_present(hostname):
+    """True only when a matching site vhost already serves this Host."""
+    path = VHOST_DIR / (hostname + '.conf')
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        return False
+    try:
+        text = path.read_text(encoding='utf-8', errors='replace')[:65536]
+    except OSError:
+        return False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith('server_name'):
+            continue
+        names = stripped.split(None, 1)[1].rstrip(';').split()
+        if hostname in names:
+            return True
+    return False
+
+
+def record_comment(site_id):
+    return COMMENT_PREFIX + site_id
+
+
+def list_named(api, zone_id, hostname):
+    try:
+        return api.dns_records(zone_id, name=hostname)
+    except cf_api.CloudflareError as exc:
+        raise HelperError('cloudflare', str(exc)) from exc
+
+
+def create_record(api, zone_id, hostname, target, site_id):
+    body = {'type': 'CNAME', 'name': hostname, 'content': target,
+            'proxied': True, 'ttl': 1, 'comment': record_comment(site_id)}
+    try:
+        return api.call('POST', '/zones/%s/dns_records' % zone_id, body)
+    except cf_api.CloudflareError as exc:
+        raise HelperError('cloudflare', str(exc)) from exc
+
+
+def delete_record(api, zone_id, record_id):
+    try:
+        api.delete_dns_record(zone_id, record_id)
+    except cf_api.CloudflareError as exc:
+        if getattr(exc, 'status', None) == 404:
+            return
+        raise HelperError('cloudflare', str(exc)) from exc
+
+
+class SiteDns:
+    def __init__(self, api=None, store=None, zones=None, vhost=vhost_present):
+        self._api = api
+        self.store = store or PsqlStore()
+        self.zones = tuple(zones) if zones else configured_zones()
+        self.vhost = vhost
+
+    @property
+    def api(self):
+        if self._api is None:
+            try:
+                self._api = cf_api.api_from_env()
+            except cf_api.ConfigError as exc:
+                raise HelperError('config', str(exc)) from exc
+        return self._api
+
+    # -- helpers ---------------------------------------------------------
+    def site(self, payload):
+        site_id = str(payload.get('site_id') or '')
+        if not UUID_RE.match(site_id):
+            raise HelperError('site', 'Canonical site id required')
+        site = self.store.site(site_id)
+        if not site or not site.get('kind'):
+            raise HelperError('not_found', 'Managed site not found')
+        return site_id, site
+
+    def zone(self):
+        try:
+            zone = self.api.zone()
+        except cf_api.CloudflareError as exc:
+            raise HelperError('cloudflare', str(exc)) from exc
+        return zone['id'], zone['name']
+
+    def target(self):
+        try:
+            return cf_api.tunnel_cname_target(self.api)
+        except cf_api.CloudflareError as exc:
+            raise HelperError('cloudflare', str(exc)) from exc
+
+    def matches(self, record, hostname, target, site_id):
+        try:
+            same_name = cf_api.normalize_name(record.get('name', '')) == hostname
+            same_target = cf_api.normalize_name(record.get('content', '')) == target
+        except cf_api.DnsPolicyError:
+            return False
+        return (same_name and (record.get('type') or '').upper() == 'CNAME'
+                and same_target and record.get('proxied') is True
+                and record.get('comment') == record_comment(site_id))
+
+    # -- verbs -----------------------------------------------------------
+    def create(self, payload):
+        site_id, site = self.site(payload)
+        if site['state'] != 'ready':
+            raise HelperError('not_ready', 'Site must be ready before public DNS')
+        hostname, zone = validate_public_hostname(
+            payload.get('hostname') or site['domain'], self.zones)
+        if self.store.hostname_taken(hostname, site_id):
+            raise HelperError('taken', 'Hostname is already assigned to another site')
+        if not self.vhost(hostname):
+            raise HelperError('vhost', 'No nginx vhost serves this hostname yet')
+
+        zone_id, zone_name = self.zone()
+        try:
+            mx = self.api.mx_targets(zone_id)
+            cf_api.validate_hostname(hostname, zone_name, mx)
+        except cf_api.DnsPolicyError as exc:
+            raise HelperError('protected', str(exc)) from exc
+        except cf_api.CloudflareError as exc:
+            raise HelperError('cloudflare', str(exc)) from exc
+
+        target = self.target()
+        current = self.store.row(site_id)
+        previous = dict(current) if current else None
+        self.store.reserve(site_id, hostname)
+        created_record = None
+
+        try:
+            existing = [rec for rec in list_named(self.api, zone_id, hostname)
+                        if cf_api.normalize_name(rec.get('name', '')) == hostname]
+            if existing:
+                if len(existing) != 1 or not self.matches(
+                        existing[0], hostname, target, site_id):
+                    raise HelperError(
+                        'conflict',
+                        'An existing DNS record is not managed by this panel')
+                record = existing[0]
+                changed = False
+            else:
+                record = create_record(self.api, zone_id, hostname, target, site_id)
+                changed = True
+                created_record = record.get('id') if isinstance(record, dict) else None
+            if not isinstance(record, dict) or not record.get('id'):
+                raise HelperError('cloudflare', 'Cloudflare returned no record id')
+            self.store.mark_enabled(site_id, hostname, record['id'], target)
+        except Exception as exc:
+            # Roll back the partial write: remove the record this call created
+            # (best effort), then restore the exact previous row.
+            if created_record:
+                try:
+                    delete_record(self.api, zone_id, created_record)
+                except Exception:
+                    pass
+            if previous and previous.get('status') == 'enabled':
+                self.store.mark_enabled(site_id, previous['hostname'],
+                                        previous.get('record_id') or '',
+                                        previous.get('target') or '')
+            else:
+                self.store.remove(site_id)
+            code = getattr(exc, 'code', 'cloudflare')
+            message = getattr(exc, 'message', 'DNS create failed')
+            log({'action': 'create', 'outcome': 'failed', 'code': code,
+                 'site_id': site_id, 'hostname': hostname})
+            return {'status': 'failed', 'code': code, 'message': message}
+
+        log({'action': 'create', 'outcome': 'ok', 'changed': changed,
+             'site_id': site_id, 'hostname': hostname,
+             'record_id': record['id']})
+        return {'status': 'enabled', 'hostname': hostname, 'target': target,
+                'record_id': record['id'], 'changed': changed,
+                'zone': zone, 'tls': 'universal_ssl',
+                'tls_note': 'Cloudflare Universal SSL covers one label under the zone'}
+
+    def delete(self, payload):
+        site_id, _site = self.site(payload)
+        row = self.store.row(site_id)
+        zone_id, _zone_name = self.zone()
+        target = self.target()
+        removed = 0
+        try:
+            records = list_named(self.api, zone_id, row['hostname']) if row else []
+            records = [rec for rec in records
+                       if (rec.get('type') or '').upper() == 'CNAME'
+                       and rec.get('comment') == record_comment(site_id)]
+            for rec in records:
+                delete_record(self.api, zone_id, rec['id'])
+                removed += 1
+            # Defensive: an orphan with our comment but no row (cascade) is
+            # cleaned by reconcile; delete() only owns the recorded name.
+            if row:
+                self.store.remove(site_id)
+        except Exception as exc:
+            code = getattr(exc, 'code', 'cloudflare')
+            message = getattr(exc, 'message', 'DNS delete failed')
+            if row:
+                self.store.mark_failed(site_id, message)
+            log({'action': 'delete', 'outcome': 'failed', 'code': code,
+                 'site_id': site_id})
+            return {'status': 'failed', 'code': code, 'message': message}
+        log({'action': 'delete', 'outcome': 'ok', 'removed': removed,
+             'site_id': site_id,
+             'hostname': row['hostname'] if row else None})
+        return {'status': 'disabled', 'hostname': row['hostname'] if row else None,
+                'removed': removed, 'target': target if row else None}
+
+    def status(self, payload):
+        site_id, site = self.site(payload)
+        row = self.store.row(site_id)
+        if not row:
+            return {'status': 'disabled', 'hostname': None, 'site_id': site_id}
+        zone_id, _zone_name = self.zone()
+        records = list_named(self.api, zone_id, row['hostname'])
+        ours = [rec for rec in records
+                if (rec.get('type') or '').upper() == 'CNAME'
+                and rec.get('comment') == record_comment(site_id)]
+        if not records:
+            state = 'missing'
+        elif len(ours) == 1 and len(records) == 1:
+            state = 'enabled'
+        else:
+            state = 'drift'
+        return {'status': state, 'hostname': row['hostname'],
+                'record_id': row.get('record_id'),
+                'target': row.get('target'), 'site_id': site_id,
+                'site': site['domain']}
+
+    def reconcile(self, _payload=None):
+        zone_id, zone_name = self.zone()
+        target = self.target()
+        checked = recreated = cleaned = failed = 0
+        rows = self.store.rows()
+        known = {}
+        for row in rows:
+            checked += 1
+            known[row.get('record_id')] = row
+            if not self.store.site_exists(row['site_id']):
+                try:
+                    records = list_named(self.api, zone_id, row['hostname'])
+                    for rec in records:
+                        if rec.get('comment') == record_comment(row['site_id']):
+                            delete_record(self.api, zone_id, rec['id'])
+                            cleaned += 1
+                    self.store.remove(row['site_id'])
+                except Exception:
+                    failed += 1
+                continue
+            try:
+                records = [rec for rec in list_named(self.api, zone_id, row['hostname'])
+                           if cf_api.normalize_name(rec.get('name', '')) == row['hostname']]
+            except Exception:
+                failed += 1
+                continue
+            if records and len(records) == 1 and self.matches(
+                    records[0], row['hostname'], target, row['site_id']):
+                continue
+            if records:
+                # A conflicting record is never rewritten; report the drift.
+                self.store.mark_failed(
+                    row['site_id'],
+                    'Existing DNS record differs from the managed CNAME')
+                failed += 1
+                continue
+            try:
+                record = create_record(self.api, zone_id, row['hostname'],
+                                       target, row['site_id'])
+                self.store.mark_enabled(row['site_id'], row['hostname'],
+                                        record['id'], target)
+                recreated += 1
+            except Exception:
+                self.store.mark_failed(row['site_id'], 'Reconcile create failed')
+                failed += 1
+
+        # Orphans: any comment-tagged record whose site row no longer exists
+        # (site deleted, cascade removed the row) or whose id changed.
+        try:
+            all_records = self.api.dns_records(zone_id)
+        except cf_api.CloudflareError:
+            all_records = []
+        live = {row.get('record_id') for row in self.store.rows()}
+        for rec in all_records:
+            comment = rec.get('comment')
+            if not isinstance(comment, str) or not comment.startswith(COMMENT_PREFIX):
+                continue
+            site_id = comment[len(COMMENT_PREFIX):]
+            if not UUID_RE.match(site_id):
+                continue
+            if rec.get('id') in live:
+                continue
+            if self.store.site_exists(site_id):
+                continue
+            try:
+                delete_record(self.api, zone_id, rec['id'])
+                cleaned += 1
+            except Exception:
+                failed += 1
+
+        report = {'status': 'ok', 'checked': checked, 'recreated': recreated,
+                  'cleaned': cleaned, 'failed': failed, 'zone': zone_name}
+        log({'action': 'reconcile', 'outcome': 'ok', **report})
+        return report
+
+
+def read_payload():
+    raw = sys.stdin.buffer.read(65536)
+    if not raw.strip():
+        return {}
+    try:
+        value = json.loads(raw.decode('utf-8'))
+    except (ValueError, UnicodeError):
+        raise HelperError('input', 'JSON object required on stdin') from None
+    if not isinstance(value, dict):
+        raise HelperError('input', 'JSON object required on stdin')
+    return value
+
+
+def main(argv=None):
+    args = list(sys.argv[1:] if argv is None else argv)
+    action = args[0] if args else ''
+    if os.geteuid() != 0:
+        print(json.dumps({'status': 'failed', 'code': 'privilege',
+                          'message': 'Run as root'}))
+        return 1
+    if action not in ('create', 'delete', 'status', 'reconcile'):
+        print(json.dumps({'status': 'failed', 'code': 'usage',
+                          'message': 'create|delete|status|reconcile'}))
+        return 2
+    try:
+        payload = read_payload()
+        helper = SiteDns()
+        result = getattr(helper, action)(payload)
+        print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+        return 0 if result.get('status') != 'failed' else 1
+    except HelperError as exc:
+        log({'action': action or '?', 'outcome': 'failed', 'code': exc.code})
+        print(json.dumps({'status': 'failed', 'code': exc.code,
+                          'message': exc.message}, ensure_ascii=False,
+                         sort_keys=True))
+        return 1
+    except cf_api.ConfigError as exc:
+        print(json.dumps({'status': 'failed', 'code': 'config',
+                          'message': str(exc)}, ensure_ascii=False))
+        return 1
+    except cf_api.CloudflareError as exc:
+        print(json.dumps({'status': 'failed', 'code': 'cloudflare',
+                          'message': str(exc)}, ensure_ascii=False))
+        return 1
+    except Exception:  # noqa: BLE001 - never leak a traceback to the API
+        print(json.dumps({'status': 'failed', 'code': 'internal',
+                          'message': 'Public DNS helper failed'}))
+        return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

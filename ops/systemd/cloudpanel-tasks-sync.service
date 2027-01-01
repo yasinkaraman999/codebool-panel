@@ -1,0 +1,9 @@
+[Unit]
+Description=Match always-running site jobs to the panel (docs/site-commands.md)
+After=postgresql.service local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/cloudpanel-tasks sync
+Nice=5
+TimeoutStartSec=180

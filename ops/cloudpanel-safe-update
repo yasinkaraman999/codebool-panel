@@ -1,0 +1,176 @@
+#!/usr/bin/env bash
+# CloudPanel update with backup, re-hardening and verification.
+#
+# `clp-update` (CloudPanel's own) runs `curl -sSkL https://update.cloudpanel.io/v2 | bash`:
+# TLS verification off (-k), no backup, and nothing re-applies this platform's
+# hardening afterwards. An update can re-enable the CloudPanel UI, rewrite PHP
+# pools / vhosts, or ship an nginx the ModSecurity module was not built for
+# (nginx would not start: every site down). This wrapper:
+#
+#   1. preflight  nginx -t must pass; record versions and every site's HTTP status
+#   2. fetch      update script over verified TLS, archived with its sha256
+#                 (--dry-run stops here)
+#   3. backup     cloudpanel-backup run           (skip with --skip-backup)
+#   4. update     run it                          (steps 2-4 skipped by --post-only)
+#   5. repair     UI off, WAF module rebuild if nginx rejects it, PHP hardening
+#                 reconcile --all --apply, egress sync, security scan
+#   6. verify     nginx, UI off, hardening drift 0, egress posture ok, sudoers,
+#                 no site went from <500 to >=500
+#
+# Exit 0 only when every verify step passes. Log: /var/log/cloudpanel-safe-update/
+#
+# Usage: cloudpanel-safe-update [--dry-run | --post-only] [--skip-backup] [--yes]
+set -euo pipefail
+set +x
+[[ $(id -u) == 0 ]] || { echo 'Run as root' >&2; exit 1; }
+
+UPDATE_URL=https://update.cloudpanel.io/v2
+STATE_DIR=/var/lib/cloudpanel-safe-update
+ARCHIVE_DIR=/var/backups/cloudpanel-updates
+LOG_DIR=/var/log/cloudpanel-safe-update
+SITES=/etc/nginx/sites-enabled
+DRY_RUN=0 POST_ONLY=0 SKIP_BACKUP=0 YES=0
+for arg in "$@"; do
+  case $arg in
+    --dry-run) DRY_RUN=1 ;;
+    --post-only) POST_ONLY=1 ;;
+    --skip-backup) SKIP_BACKUP=1 ;;
+    --yes) YES=1 ;;
+    -h|--help) sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "unknown argument: $arg" >&2; exit 2 ;;
+  esac
+done
+(( DRY_RUN && POST_ONLY )) && { echo '--dry-run and --post-only are exclusive' >&2; exit 2; }
+
+install -d -m 700 "$STATE_DIR" "$ARCHIVE_DIR" "$LOG_DIR"
+ts=$(date -u +%Y%m%dT%H%M%SZ)
+log=$LOG_DIR/$ts.log
+exec > >(tee -a "$log") 2>&1
+exec 9>/run/lock/cloudpanel-safe-update.lock
+flock -n 9 || { echo 'another cloudpanel-safe-update is running' >&2; exit 1; }
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+failures=()
+step() { printf '\n== %s\n' "$*"; }
+fail() { failures+=("$*"); printf 'FAIL: %s\n' "$*"; }
+
+versions() {
+  dpkg-query -W -f='${Package} ${Version}\n' cloudpanel nginx 'php*-fpm' 2>/dev/null | sort
+}
+
+site_status() {  # domain -> HTTP status over the local front door
+  curl -sk -o /dev/null --max-time 30 -w '%{http_code}' \
+    --resolve "$1:443:127.0.0.1" "https://$1/" 2>/dev/null || echo 000
+}
+
+site_domains() {
+  local file name
+  for file in "$SITES"/*.conf; do
+    [[ -f $file && ! -L $file ]] || continue
+    name=${file##*/}; name=${name%.conf}
+    [[ $name =~ ^[a-z0-9][a-z0-9.-]*[a-z0-9]$ ]] || continue
+    grep -qE '^\s*(fastcgi_pass|proxy_pass)\s' "$file" || continue
+    printf '%s\n' "$name"
+  done
+}
+
+step "1. preflight ($ts)"
+versions | tee "$work/versions.before"
+if ! nginx -t 2>"$work/nginx-t"; then
+  cat "$work/nginx-t"
+  echo 'nginx -t fails before the update: fix that first, nothing was changed.' >&2
+  exit 1
+fi
+: > "$work/sites.before"
+while read -r domain; do
+  printf '%s %s\n' "$domain" "$(site_status "$domain")" >> "$work/sites.before"
+done < <(site_domains)
+cat "$work/sites.before"
+
+if (( ! POST_ONLY )); then
+  step '2. fetch update script (TLS verified)'
+  curl -fsS --proto '=https' --tlsv1.2 --max-time 120 -o "$work/update.sh" "$UPDATE_URL"
+  sha=$(sha256sum "$work/update.sh" | cut -d' ' -f1)
+  install -m 600 "$work/update.sh" "$ARCHIVE_DIR/$ts-update.sh"
+  echo "sha256 $sha  archived $ARCHIVE_DIR/$ts-update.sh ($(wc -l < "$work/update.sh") lines)"
+  if grep -nE 'curl[^|]*\s-[a-zA-Z]*k' "$work/update.sh" | head -5; then
+    echo 'note: the update script itself downloads with TLS verification off (above)'
+  fi
+  if (( DRY_RUN )); then
+    echo 'dry-run: nothing executed'
+    exit 0
+  fi
+  if (( ! YES )); then
+    [[ -t 0 ]] || { echo 'non-interactive: pass --yes to run the update' >&2; exit 2; }
+    read -r -p 'Run this CloudPanel update now? [y/N] ' answer
+    [[ $answer == [yY] ]] || { echo 'aborted'; exit 1; }
+  fi
+  if (( ! SKIP_BACKUP )); then
+    step '3. backup'
+    /usr/local/sbin/cloudpanel-backup run </dev/null || { echo 'backup failed: update not started' >&2; exit 1; }
+  fi
+  step '4. CloudPanel update'
+  set +e
+  env DEBUG=1 bash "$work/update.sh"
+  update_rc=$?
+  set -e
+  echo "update rc=$update_rc"
+  (( update_rc == 0 )) || fail "CloudPanel update script rc=$update_rc"
+fi
+
+step '5. repair'
+/usr/local/sbin/cloudpanel-clp-ui off || fail 'CloudPanel UI could not be stopped'
+if ! nginx -t 2>"$work/nginx-t"; then
+  cat "$work/nginx-t"
+  if grep -qiE 'modsecurity|not binary compatible|module' "$work/nginx-t"; then
+    echo 'nginx rejects a dynamic module: rebuilding ModSecurity for the installed nginx'
+    /usr/local/sbin/cloudpanel-waf-build || fail 'ModSecurity rebuild failed'
+  fi
+fi
+if nginx -t 2>/dev/null; then
+  systemctl is-active --quiet nginx || systemctl start nginx || fail 'nginx did not start'
+  systemctl reload nginx || fail 'nginx reload failed'
+else
+  fail 'nginx -t still fails after repair (sites may be down)'
+fi
+/usr/local/sbin/cloudpanel-php-hardening reconcile --all --apply > "$work/reconcile.json" \
+  || fail 'PHP hardening reconcile --apply failed'
+systemctl start cloudpanel-php-hardening-reconcile.service || true
+/usr/local/sbin/cloudpanel-egress sync > /dev/null || fail 'egress sync failed or fell back to defaults'
+systemctl start cloudpanel-security-scan.service || fail 'security scan failed'
+
+step '6. verify'
+versions | tee "$STATE_DIR/versions.json.tmp" > "$work/versions.after"
+diff "$work/versions.before" "$work/versions.after" || true
+nginx -t 2>/dev/null && systemctl is-active --quiet nginx || fail 'nginx not healthy'
+for unit in clp-nginx.service clp-php-fpm.service; do
+  systemctl is-active --quiet "$unit" && fail "$unit still active"
+done
+drift=$(/usr/local/sbin/cloudpanel-php-hardening reconcile --all --dry-run \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin).get("drift_count", "?"))' || echo '?')
+[[ $drift == 0 ]] || fail "PHP hardening drift after repair: $drift"
+egress_ok=$(/usr/local/sbin/cloudpanel-egress status \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["posture"]["ok"])' || echo False)
+[[ $egress_ok == True ]] || fail 'egress posture not ok'
+visudo -c > /dev/null || fail 'sudoers do not parse'
+while read -r domain before; do
+  after=$(site_status "$domain")
+  printf '%s %s -> %s\n' "$domain" "$before" "$after"
+  if [[ $before =~ ^[1-4] && ! $after =~ ^[1-4] ]]; then
+    fail "$domain regressed: $before -> $after"
+  fi
+done < "$work/sites.before"
+
+if (( ${#failures[@]} )); then
+  printf '\nRESULT: FAIL (%d)\n' "${#failures[@]}"
+  printf ' - %s\n' "${failures[@]}"
+  echo "log: $log"
+  exit 1
+fi
+# Record the verified package set: the posture check alerts when CloudPanel or
+# nginx later changes without passing through this script.
+mv "$STATE_DIR/versions.json.tmp" "$STATE_DIR/versions.verified"
+# The scan above still saw the old record; measure again so its alert closes now.
+/usr/local/sbin/cloudpanel-security-posture --snapshot >/dev/null || true
+printf '\nRESULT: PASS  log: %s\n' "$log"
+echo 'Next: run ops/php-hardening-verify.sh from the workstation (needs a 2FA code).'

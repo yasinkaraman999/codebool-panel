@@ -1,0 +1,21 @@
+[Unit]
+# Opt-in: hosts without a Cloudflare tunnel token skip it instead of failing.
+ConditionPathExists=/etc/cloudpanel-control/cloudflare.env
+Description=Reconcile opt-in public site DNS with the Cloudflare tunnel
+Documentation=file:///opt/cloudpanel-control/bundle/docs/cloudflare.md
+After=network-online.target cloudflared.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+ExecStart=/usr/local/sbin/cloudpanel-site-dns reconcile
+# Reconcile never blocks on a human and never reads a secret from the
+# environment; the Cloudflare token stays in the root-owned 0600 env file.
+StandardInput=null
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/var/log
+TimeoutStartSec=300

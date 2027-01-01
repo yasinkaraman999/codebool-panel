@@ -1,0 +1,20 @@
+[Unit]
+Description=Check nginx cgroup memory for ModSecurity reload leaks
+Documentation=file:/usr/local/sbin/cloudpanel-waf-memory-check
+After=nginx.service
+
+[Service]
+Type=oneshot
+User=root
+ExecStart=/usr/local/sbin/cloudpanel-waf-memory-check --quiet
+StateDirectory=cloudpanel-waf
+Nice=10
+IOSchedulingClass=idle
+MemoryMax=32M
+TasksMax=8
+TimeoutStartSec=30
+UMask=0027
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/lib/cloudpanel-waf

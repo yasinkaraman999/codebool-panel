@@ -1,0 +1,257 @@
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-demo-helper status, /usr/local/sbin/cloudpanel-demo-helper reconcile, /usr/local/sbin/cloudpanel-demo-helper deploy, /usr/local/sbin/cloudpanel-demo-helper restart-node, /usr/local/sbin/cloudpanel-demo-helper set-node-quota micro, /usr/local/sbin/cloudpanel-demo-helper set-node-quota small
+
+# Regex argv plus independent canonical UUID validation inside root-owned helper.
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-site-helper ^(provision|destroy|measure)-site [0-9a-f-]{36}$
+
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-release-helper ^deploy-release [0-9a-f-]{36}$
+
+# Git deployment helper: one anchored verb, canonical release UUID. Repository,
+# branch, auth mode and build argv travel on stdin; the token/key is opened by
+# the root helper from a controlapi-owned 0600 file and never appears on argv.
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-git ^fetch [0-9a-f-]{36}$
+
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-local-network-helper ^configure-local-network [0-9a-f-]{36}$
+
+# Per-site database helper: one anchored line per verb, no wildcard argv. The
+# password arrives on stdin, never as an argument, and the helper revalidates
+# every identifier before any DDL.
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-db-helper init-schema
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-db-helper ^create [0-9a-f-]{36} [a-z][a-z0-9-]{2,30} [a-z][a-z0-9-]{2,30}$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-db-helper ^delete [0-9a-f-]{36} [a-z][a-z0-9-]{2,30}$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-db-helper ^list [0-9a-f-]{36}$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-db-helper ^verify [0-9a-f-]{36} [a-z][a-z0-9-]{2,30}$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-db-helper ^stats [0-9a-f-]{36} [a-z][a-z0-9-]{2,30}$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-db-helper ^check [0-9a-f-]{36} [a-z][a-z0-9-]{2,30}$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-db-helper ^export [0-9a-f-]{36} [a-z][a-z0-9-]{2,30}$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-db-helper ^import [0-9a-f-]{36} [a-z][a-z0-9-]{2,30} [0-9a-f]{32}\.sql(\.gz)?$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-db-helper ^rotate [0-9a-f-]{36} [a-z][a-z0-9-]{2,30}$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-db-helper ^web-grant [0-9a-f-]{36} [a-z][a-z0-9-]{2,30}$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-db-helper ^web-revoke [0-9a-f-]{36} [a-z][a-z0-9-]{2,30}$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-db-helper ^remote-sync [0-9a-f-]{36} [a-z][a-z0-9-]{2,30}$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-db-helper ^prune-dumps$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-db-helper ^inventory [0-9a-f-]{36}$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-db-helper ^inventory --all$
+# Subscription database size limit (max_db_mb): sizes of registered databases
+# only, and the per-database write lock/unlock (docs/service-plans.md §9).
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-db-helper ^sizes$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-db-helper ^write-lock [0-9a-f-]{36} [a-z][a-z0-9-]{2,30}$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-db-helper ^write-unlock [0-9a-f-]{36} [a-z][a-z0-9-]{2,30}$
+
+# Bridge MariaDB listens on for remote access: one anchored line per verb. The
+# subnet, gateway and bridge name are compiled into the root-owned helper, never argv.
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-net-helper ^ensure-network$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-net-helper ^status$
+
+# Backup status/trigger only. Two anchored lines plus one exact systemctl argv:
+# the API never runs the backup engine, it only asks systemd to start the unit.
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-backup ^list$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-backup ^verify$
+# Optional at-rest encryption, superadmin only in the API. The passphrase
+# travels on stdin; key-restore (new host) is deliberately CLI-only.
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-backup ^encryption-(status|set)$
+controlapi ALL=(root) NOPASSWD: /usr/bin/systemctl ^--no-block start cloudpanel-backup[.]service$
+# "Şimdi ölç" on the disk usage page: only starts the reviewed read-only unit.
+controlapi ALL=(root) NOPASSWD: /usr/bin/systemctl ^--no-block start cloudpanel-disk-usage[.]service$
+
+# Granular restore. Every verb reads one JSON object on stdin, so no site id,
+# database name, path or artifact name appears on argv. The helper revalidates
+# the site row, the database ownership, the relative path and every tar member;
+# callers cannot pass a destination root, jail or key path.
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-backup ^restore-site$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-backup ^restore-file$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-backup ^restore-db$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-backup ^artifact-copy$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-backup ^remote-list$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-backup ^remote-pull$
+# Backup manager (superadmin only in the API): schedule/settings in backup.json
+# (the helper validates every key and rewrites the timer drop-in), chain-aware
+# delete and the run-level restore. All parameters travel as JSON on stdin.
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-backup ^config-get$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-backup ^config-set$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-backup ^delete-runs$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-backup ^restore-run$
+# Customer self-service download: the helper re-derives the artifact (the
+# site's own files unit or one of its own databases) from the site row,
+# refuses incremental file deltas and decrypts only into the download spool.
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-backup ^site-artifact-copy$
+# Single-mailbox restore (merge-only): domain + local part on stdin; the helper
+# revalidates both, extracts only <local>/Maildir of mail-<domain>.tar.zst and
+# adds missing messages without deleting or overwriting anything.
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-backup ^restore-mailbox$
+
+# WAF helper: status is read-only; mode changes are exact anchored verbs. The
+# helper re-validates the domain, writes one managed block, runs nginx -t and
+# rolls back on any failure, so the API can expose it without a shell.
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-waf-nginx ^status --json( --events)?$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-waf-nginx ^set-mode --global (off|detection|active)$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-waf-nginx ^set-mode --domain [a-z0-9.-]{1,253} --mode (off|detection|active)$
+
+# WAF soak helper: `summary` is read-only; `apply-exceptions` takes the full
+# active snapshot as JSON on stdin (never argv), revalidates every row against
+# its own host/URI/expiry rules, rewrites one managed file and rolls back when
+# nginx -t fails. No verb can disable a rule globally.
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-waf-soak ^summary$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-waf-soak ^apply-exceptions$
+
+# PHP hardening helper: one anchored line per verb, canonical UUID only. The
+# helper re-reads site/settings from PostgreSQL and derives every path itself,
+# so no limit, path, program or shell fragment crosses the sudo boundary.
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-php-hardening ^apply [0-9a-f-]{36}$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-php-hardening ^show [0-9a-f-]{36}$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-php-hardening ^storage [0-9a-f-]{36}$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-php-hardening ^composer-status [0-9a-f-]{36}$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-php-hardening ^cleanup [0-9a-f-]{36}$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-php-hardening ^switch-version [0-9a-f-]{36}$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-php-hardening ^reconcile$
+
+# Platform mailer: delivery runs as the unprivileged `controlapi` user and the
+# SMTP password is read directly from /etc/cloudpanel-control/smtp.env (0600,
+# owner controlapi). The panel sets or clears that password only through this
+# root helper (the directory is root-owned, so an atomic rename needs root);
+# the password travels as JSON on stdin, never argv, and is never echoed.
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-smtp-secret ^set$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-smtp-secret ^clear$
+
+# Telegram channel: same pattern for the bot token in
+# /etc/cloudpanel-control/telegram.env (0600, owner controlapi). JSON on stdin,
+# never argv, never echoed; the mailer timer reads the file directly.
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-telegram-secret ^set$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-telegram-secret ^clear$
+
+# Local mail stack helper. Every verb takes JSON on stdin -- never argv -- so
+# the sudoers surface is one anchored line per verb with no wildcard arguments.
+# The helper revalidates domains, local parts, quotas and modes itself.
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-mail-helper ^apply-config$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-mail-helper ^sync-maps$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-mail-helper ^service-state$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-mail-helper ^status$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-mail-helper ^dkim-generate$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-mail-helper ^mailbox-set$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-mail-helper ^mailbox-delete$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-mail-helper ^domain-apply$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-mail-helper ^domain-delete$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-mail-helper ^reconcile$
+
+# Break-glass second-factor reset. One anchored verb, canonical username only;
+# the root-owned script validates the name again and never prints a secret.
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-2fa-reset ^[a-z0-9._-]{1,64}$
+
+# Public site DNS helper: every verb reads JSON on stdin, so the sudoers
+# surface is one anchored line per verb and no hostname, site id or token ever
+# appears on argv. The helper revalidates the hostname and refuses protected
+# names, apex, wildcards and every pre-existing record it does not own.
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-site-dns ^create$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-site-dns ^delete$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-site-dns ^status$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-site-dns ^reconcile$
+
+# Domain alias helper: every verb reads JSON on stdin (action, hostname,
+# target_domain), so no hostname appears on argv. The helper revalidates both
+# names, refuses a name owned by another vhost, keeps a private backup, runs
+# nginx -t and rolls every touched vhost/certificate/key back on failure.
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-domain-alias
+
+# Per-domain TLS helper: one anchored line per verb; the domain, SAN list,
+# HSTS parameters and ACME e-mail travel on stdin, never argv. The helper
+# revalidates the hostname, keeps the only CloudPanel-managed TLS pair, backs
+# up every touched file, runs nginx -t and restores the snapshot on failure.
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-domain-ssl ^status$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-domain-ssl ^reissue$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-domain-ssl ^hsts$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-domain-ssl ^force-https$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-domain-ssl ^letsencrypt$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-domain-ssl ^upload$
+
+# Per-domain DNS helper: the installed copy of dns_api.py. Every verb takes
+# JSON on stdin; the helper revalidates the zone, the domain subtree and the
+# record content, and is the only process that reads the PowerDNS API key.
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-dns ^list$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-dns ^read$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-dns ^apply$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-dns ^create$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-dns ^delete$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-cfdns ^list$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-cfdns ^read$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-cfdns ^apply$
+
+# File-manager helper: one exact-argv verb per operation; the site id, root,
+# relative path and content travel on stdin. The helper re-derives the jail
+# root from the site id and revalidates every path component.
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-quota ^(status|assign|limit|clear|report)$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-web-rules ^(apply|status|folders)$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-sftp ^(apply|log)$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-hostctl ^(services|act|log)$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-firewall ^(status|log|outbound-apply|lookup|countries|rule-add|rule-edit|rule-delete|confirm|undo|unban|block-sync)$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-tasks ^(apply|status|start|stop|restart|install)$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-site-type ^(switch|docker) [0-9a-f-]{36}$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-node ^(apply|status|overview|versions|version|port|run|cancel|restart|modules|env|env-save|logs|logs-clear|deploy)$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-files-helper ^list$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-files-helper ^stat$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-files-helper ^read$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-files-helper ^write$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-files-helper ^upload$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-files-helper ^mkdir$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-files-helper ^rename$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-files-helper ^delete$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-files-helper ^chmod$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-files-helper ^archive$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-files-helper ^download$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-files-helper ^usage$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-files-helper ^search$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-files-helper ^extract$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-files-helper ^trash_list$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-files-helper ^trash_restore$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-files-helper ^trash_purge$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-files-helper ^copy$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-files-helper ^move$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-files-helper ^transfer$
+
+# OS/component update status (read-only simulation), `apt-get update`, and the
+# panel-triggered update jobs. `apply` only starts the detached runner unit
+# (katman-update-<id>) for one of three fixed action names read from stdin JSON;
+# `job`/`jobs` read its state files; `reboot` schedules/cancels `shutdown -r +1`.
+# No wildcard argv, no package name or path from the request reaches root.
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-updates-helper ^status$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-updates-helper ^refresh$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-updates-helper ^apply$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-updates-helper ^job$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-updates-helper ^jobs$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-updates-helper ^reboot$
+
+# Log reader: every verb reads JSON on stdin, so no hostname, site id, source
+# name or path ever appears on argv. The root helper locates the vhost by exact
+# server_name and refuses every path outside /home/<user>/logs/{nginx,php}.
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-logreader ^sources$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-logreader ^read$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-logreader ^tail$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-logreader ^download$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-logreader ^paths$
+
+# Statistics rebuild: one domain UUID and the bounded flags the API passes.
+# The periodic timer does not use sudo; it runs the same job as root directly.
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-logstats-job ^--domain [0-9a-f-]{36} --rebuild --max-lines [0-9]{1,6} --max-seconds [0-9.]{1,6}$
+
+# WordPress helper: one anchored verb per line, all payloads on stdin. The
+# helper revalidates the site id, domain, slug and DB names and runs WP-CLI as
+# the site user with a per-site flock.
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-wp ^(detect|status|password|update|scan|backup|restore|clone-staging|health)$
+
+# Suspension map for nginx (subscription/domain suspend); fixed argv.
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-suspend-nginx apply
+# Scheduled tasks: rebuild /etc/cron.d/katman-cron; run one job by id.
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-cron sync
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-cron ^run [0-9a-f-]{36}$
+# Outgoing mail limit: re-render rspamd (per-subscription overrides), release/purge one site's quarantine.
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-mail-limit apply
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-mail-limit ^(release|purge) --user ks[0-9a-f]{18}$
+# Site preview screenshot (sandboxed Chromium as katman-shot); one domain id.
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-shot ^shot [0-9a-f-]{36}$
+
+# Docker applications of a subscription (docs/docker-apps.md). The helper reads
+# the application from PostgreSQL itself; stdin carries only environment values
+# and one-off commands that run inside that application's own container.
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-apps ^(deploy|start|stop|restart|remove|logs|inspect|exec|list|volumes|volume-remove|registry|destroy-sub|paths|stack) [0-9a-f-]{36}$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-apps reconcile
+# Server-wide Docker page (superadmin only, docs/docker-manager.md): one verb,
+# everything else is JSON on stdin and checked by the helper.
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-docker-admin ^[a-z-]{3,24}$

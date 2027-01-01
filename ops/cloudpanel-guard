@@ -1,0 +1,343 @@
+#!/usr/bin/env python3
+"""Automatic protection: find attackers in the sites' access logs.
+
+Runs every minute as root (cloudpanel-guard.timer, docs/firewall.md). Reads the
+new lines of every site, feeds them to the detectors in ``firewall_rules`` and
+stores what they caught in ``firewall_findings``. On a site in block mode the
+address also goes into ``ip_blocks``, which ``cloudpanel-firewall`` loads.
+
+Never punished: the server itself and inner networks, Cloudflare, addresses that
+logged in to the panel or SSH in the last 14 days, the operator's safe list, and
+search engines whose name was proven through DNS.
+
+The requests of the last five minutes are kept between runs, because an attack
+does not stop at the minute. A crawler that DNS could not decide on is left alone.
+"""
+from __future__ import annotations
+
+import fcntl
+import importlib.machinery
+import importlib.util
+import ipaddress
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+sys.dont_write_bytecode = True
+sys.path[:0] = ['/usr/local/lib/cloudpanel']
+import firewall_rules as rules_of  # noqa: E402
+
+STATE = '/var/lib/cloudpanel-guard/state.json'
+LOCK = '/run/lock/cloudpanel-guard.lock'
+LOGSTATS = '/usr/local/sbin/cloudpanel-logstats-job'
+CLOUDFLARE = '/usr/local/share/cloudpanel/cloudflare-ips.txt'
+ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C.UTF-8'}
+NEVER = [ipaddress.ip_network(net) for net in (
+    '0.0.0.0/8', '10.0.0.0/8', '100.64.0.0/10', '127.0.0.0/8', '169.254.0.0/16', '172.16.0.0/12', '192.168.0.0/16', '224.0.0.0/3',
+    '::/8', 'fc00::/7', 'fe80::/10', 'ff00::/8')]
+READ_LIMIT = 4 << 20            # per site and run; older lines of a flood are skipped
+MAX_EVENTS = 60000              # all sites together, so a flood cannot use up the memory
+MAX_CARRY = 30000
+MAX_BLOCKS = 2000
+MAX_FINDINGS = 300              # new ones per run
+DNS_SECONDS = 15                # for all lookups of one run
+NAME_RE = re.compile(r'\A[A-Za-z0-9][A-Za-z0-9.-]{1,250}\Z')
+
+CONTEXT = """
+SELECT json_build_object(
+ 'mode', s.mode, 'rules', s.rules,
+ 'sites', (SELECT coalesce(json_agg(json_build_object('id',l.id,'hostname',l.hostname,'site_id',l.site_id,
+     'mode',coalesce(f.mode,s.mode),'off',coalesce(f.rules_off,'{}')) ORDER BY l.hostname),'[]')
+     FROM logstats_domains l LEFT JOIN firewall_sites f ON f.domain_id=l.id),
+ 'safe', (SELECT coalesce(json_agg(a),'[]') FROM (SELECT address::text a FROM firewall_allow UNION
+     SELECT DISTINCT ip FROM auth_events WHERE type IN ('ssh_login','login_success','2fa_verify_success')
+       AND created_at > now()-interval '14 days' AND ip IS NOT NULL) x),
+ 'past', (SELECT coalesce(json_agg(json_build_object('address',address::text,'action',action,'level',level,'id',id,
+     'left',extract(epoch FROM until-now()),'age',extract(epoch FROM now()-last_at)) ORDER BY id),'[]')
+     FROM firewall_findings WHERE greatest(last_at, until) > now()-make_interval(days => %d) AND released_at IS NULL),
+ 'blocks', (SELECT count(*) FROM ip_blocks WHERE rule IS NOT NULL))
+FROM firewall_settings s;
+""" % rules_of.MEMORY_DAYS
+
+STORE = """
+BEGIN;
+WITH given AS (SELECT * FROM jsonb_to_recordset('%(found)s'::jsonb) AS x(address cidr, country text, rule text, domain uuid,
+    hostname text, detail jsonb, action text, level int, seconds int, hits int)),
+kept AS (INSERT INTO firewall_findings(address,country,rule,domain_id,hostname,detail,action,level,until,hits)
+  SELECT address,country,rule,(SELECT id FROM domains WHERE id=domain),hostname,detail,action,level,
+    now()+make_interval(secs => seconds),hits FROM given)
+INSERT INTO ip_blocks(address,note,expires_at,created_by,rule)
+  SELECT address,left(hostname,120),now()+make_interval(secs => seconds),'katman',rule FROM given WHERE action='blocked'
+  ON CONFLICT (address) DO NOTHING;
+UPDATE firewall_findings f SET hits=f.hits+x.hits, last_at=now()
+  FROM jsonb_to_recordset('%(again)s'::jsonb) AS x(id bigint, hits int) WHERE f.id=x.id;
+DELETE FROM firewall_findings WHERE created_at < now()-interval '30 days' AND until < now()-interval '7 days';
+UPDATE firewall_settings SET last_run=now();
+COMMIT;
+"""
+
+
+def run(args, stdin=None, timeout=60, check=False):
+    return subprocess.run(args, input=stdin, capture_output=True, timeout=timeout, env=ENV, check=check, cwd='/')
+
+
+def psql(query):
+    return run(['/usr/sbin/runuser', '-u', 'postgres', '--', '/usr/bin/psql', '-X', '-A', '-t', '-q', '-v', 'ON_ERROR_STOP=1',
+                '-d', 'cloudpanel_control'], query.encode(), check=True).stdout.decode().strip()
+
+
+def literal(value):
+    # ASCII JSON inside a quoted SQL string: only the quote itself is special.
+    return json.dumps(value, ensure_ascii=True).replace("'", "''")
+
+
+def logstats():
+    loader = importlib.machinery.SourceFileLoader('logstats_job', LOGSTATS)
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+def group(address):
+    """Who is punished: one IPv4 address, or the /64 an IPv6 customer gets."""
+    ip = ipaddress.ip_address(address)
+    ip = getattr(ip, 'ipv4_mapped', None) or ip
+    return str(ip) if ip.version == 4 else str(ipaddress.ip_network((ip, 64), strict=False))
+
+
+def networks(items):
+    out = []
+    for item in items:
+        try:
+            out.append(ipaddress.ip_network(str(item).strip(), strict=False))
+        except ValueError:
+            continue
+    return out
+
+
+def protected():
+    own = [info['local'] for link in json.loads(run(['/usr/sbin/ip', '-j', 'address']).stdout or b'[]')
+           for info in link.get('addr_info', []) if info.get('local')]
+    try:
+        with open(CLOUDFLARE, encoding='ascii') as handle:
+            edges = [line.split('#', 1)[0].strip() for line in handle]
+    except OSError:
+        edges = []
+    return NEVER + networks(own) + networks(filter(None, edges))
+
+
+# -- reading ----------------------------------------------------------------
+
+def read_new(fd, offset, limit=READ_LIMIT):
+    """(complete lines after ``offset``, the next offset)."""
+    size = os.fstat(fd).st_size
+    offset = 0 if offset > size else offset
+    start = max(offset, size - limit)
+    data = os.pread(fd, limit, start)
+    end = data.rfind(b'\n') + 1
+    lines = data[:end].split(b'\n')[:-1]
+    # Skipped ahead: the first piece is most likely half a line.
+    return lines[1:] if start > offset else lines, start + end
+
+
+def new_lines(job, site, seen):
+    """(lines, state) of one site; a site seen for the first time starts now."""
+    opened = job.open_access_log(site['hostname'], site['site_id'])
+    if not opened:
+        return [], None
+    fd, info = opened
+    try:
+        if not seen:
+            return [], [info.st_ino, info.st_size]
+        lines, offset = [], seen[1]
+        if seen[0] != info.st_ino:
+            offset, rotated = 0, job.open_rotated_log(site['hostname'], site['site_id'], seen[0])
+            if rotated:
+                try:
+                    lines = read_new(rotated[0], seen[1])[0]
+                finally:
+                    os.close(rotated[0])
+        more, offset = read_new(fd, offset)
+        return lines + more, [info.st_ino, offset]
+    finally:
+        os.close(fd)
+
+
+def event_of(job, raw, site, groups):
+    entry = job.parse_line(raw.decode('utf-8', 'replace'))
+    if not entry or not entry['ip']:
+        return None
+    if entry['ip'] not in groups:
+        try:
+            groups[entry['ip']] = group(entry['ip'])
+        except ValueError:
+            groups[entry['ip']] = None
+    if not groups[entry['ip']]:
+        return None
+    family = rules_of.crawler(entry['ua'])
+    if not family and rules_of.is_static(rules_of.normal_path(entry['url'])):
+        return None                         # no detector asks about pictures
+    return {'at': entry['stamp'].timestamp(), 'ip': groups[entry['ip']], 'raw': entry['ip'], 'site': site['id'],
+            'method': entry['method'][:8], 'path': entry['url'][:512], 'status': entry['status'],
+            # Only what the detectors ask of the browser text.
+            'ua': entry['ua'][:200] if family or 'jetpack' in entry['ua'].lower() else ''}
+
+
+def worth_keeping(event, now):
+    return event['at'] > now - 60 or (event['at'] > now - rules_of.WINDOW and event['method'] == 'POST' and bool(
+        rules_of.LOGIN_RE.match(rules_of.normal_path(event['path']))))
+
+
+# -- crawlers ---------------------------------------------------------------
+
+def dig(*query):
+    """(answers, sure): not sure when DNS failed, so nobody is blamed for it."""
+    try:
+        out = run(['/usr/bin/dig', '+time=2', '+tries=1', '+noall', '+comments', '+answer', *query], timeout=5).stdout.decode('ascii', 'replace')
+    except subprocess.SubprocessError:
+        return [], False
+    answers = [line.split()[-1] for line in out.splitlines() if line and not line.startswith(';') and len(line.split()) >= 5]
+    return answers, bool(re.search(r'status: (?:NOERROR|NXDOMAIN)', out))
+
+
+def verify(ip, family, dig=dig):
+    """True: really that crawler. False: certainly not. None: cannot tell."""
+    names, sure = dig('-x', ip)
+    names = [name.rstrip('.') for name in names if rules_of.crawler_name(family, name) and NAME_RE.match(name)]
+    if not names:
+        return False if sure else None
+    for name in names[:3]:
+        addresses, answered = dig(name, 'AAAA' if ':' in ip else 'A')
+        sure = sure and answered
+        if any(ipaddress.ip_address(ip) == net.network_address for net in networks(addresses)):
+            return True
+    return False if sure else None
+
+
+def verdicts(events, cache, now, verify=verify):
+    cache = {key: item for key, item in cache.items() if item[1] > now}
+    deadline = time.monotonic() + DNS_SECONDS
+    for event in events:
+        family = rules_of.crawler(event['ua'])
+        key = (family or '') + ' ' + event['ip']
+        if family and key not in cache and time.monotonic() < deadline and len(cache) < 5000:
+            answer = verify(event['raw'], family)
+            cache[key] = [answer, now + {True: 86400, False: 3600, None: 300}[answer]]
+    return cache
+
+
+# -- decision ---------------------------------------------------------------
+
+def decide(catches, past, blocks, steps=rules_of.PENALTIES):
+    """(new findings, repeats of open ones); ``past`` is what the database remembers."""
+    found, again, opened, memory = {}, {}, {}, {}
+    for row in past:
+        key = row['address'].removesuffix('/32')
+        memory[(key, row['action'])] = row['level']
+        if row['left'] > 0:
+            opened[(key, row['action'])] = row['id']
+    for ip, rule, detail, site in catches:
+        action = 'blocked' if site['mode'] == 'block' else 'observed'
+        running = opened.get((ip, 'blocked')) or (opened.get((ip, 'observed')) if action == 'observed' else None)
+        if running:
+            again[running] = again.get(running, 0) + 1
+            continue
+        if action == 'blocked' and (ip, action) not in found:
+            if blocks >= MAX_BLOCKS:
+                action = 'observed'
+            else:
+                blocks += 1
+        same = found.get((ip, 'blocked')) or found.get((ip, action))
+        if same:
+            same['hits'] += 1
+            continue
+        if len(found) >= MAX_FINDINGS:
+            continue
+        level = memory.get((ip, action), 0) + 1
+        found[(ip, action)] = {'address': ip, 'rule': rule, 'domain': site['id'], 'hostname': site['hostname'], 'detail': detail,
+                               'action': action, 'level': level, 'seconds': rules_of.penalty(level, steps), 'hits': 1}
+    return list(found.values()), [{'id': key, 'hits': count} for key, count in again.items()]
+
+
+def load_state():
+    try:
+        with open(STATE, encoding='utf-8') as handle:
+            state = json.load(handle)
+        return state if isinstance(state, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(state):
+    with open(STATE + '.new', 'w', encoding='utf-8') as handle:
+        json.dump(state, handle)
+    os.replace(STATE + '.new', STATE)
+
+
+def main():
+    if os.geteuid() != 0:
+        print('must run as root', file=sys.stderr)
+        return 1
+    lock = open(LOCK, 'w')  # noqa: SIM115 - held until exit
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return 0
+    job, now, state = logstats(), time.time(), load_state()
+    context = json.loads(psql(CONTEXT))
+    sites = {site['id']: site for site in context['sites'] if site['mode'] != 'off'}
+    never, safe = protected(), networks(context['safe'])
+    logs, fresh, groups, failed = {}, [], {}, []
+    for key, site in sites.items():
+        try:
+            lines, seen = new_lines(job, site, state.get('logs', {}).get(key))
+        except OSError as error:            # one unreadable log never stops the rest
+            failed.append('%s: %s' % (site['hostname'], type(error).__name__))
+            continue
+        if seen:
+            logs[key] = seen
+        fresh += filter(None, (event_of(job, raw, site, groups) for raw in lines[max(0, len(lines) + len(fresh) - MAX_EVENTS):]))
+
+    known = {}
+
+    def punishable(event):
+        ip = event['ip']
+        if ip not in known:
+            net = ipaddress.ip_network(ip)
+            known[ip] = not any(net.version == other.version and net.overlaps(other) for other in never + safe)
+        return known[ip]
+
+    fresh = sorted(filter(punishable, fresh), key=lambda event: event['at'])
+    carried = [event for event in state.get('recent', []) if event['site'] in sites and punishable(event)]
+    crawlers = verdicts(fresh, state.get('crawlers', {}), now)
+    try:
+        rules = rules_of.clean_rules(context['rules'])
+    except ValueError:
+        rules = rules_of.defaults()
+    proven = {event['ip']: crawlers.get((rules_of.crawler(event['ua']) or '') + ' ' + event['ip'], [None])[0]
+              for event in carried + fresh if rules_of.crawler(event['ua'])}
+    engine, catches = rules_of.Engine(rules, proven), []
+    for event in carried:
+        engine.feed(event, new=False, off=sites[event['site']]['off'])
+    for event in fresh:
+        site = sites[event['site']]
+        catches += [(event['ip'], rule, detail, site) for rule, detail in engine.feed(event, off=site['off'])]
+    found, again = decide(catches, context['past'], context['blocks'], rules['penalty']['steps'])
+    for item in found:
+        item['country'] = job.countries()(item['address'].split('/')[0])
+        if item['detail'].get('sites'):
+            item['detail']['sites'] = [sites[key]['hostname'] for key in item['detail']['sites'] if key in sites]
+    psql(STORE % {'found': literal(found), 'again': literal(again)})
+    save_state({'logs': logs, 'crawlers': crawlers, 'recent': [event for event in carried + fresh if worth_keeping(event, now)][-MAX_CARRY:]})
+    if any(item['action'] == 'blocked' for item in found):
+        # Not here: loading writes nginx files, which this unit may not touch.
+        run(['/usr/bin/systemctl', 'start', 'cloudpanel-blocks.service'], timeout=100, check=True)
+    print(json.dumps({'sites': len(logs), 'requests': len(fresh), 'found': len(found), 'again': len(again), 'failed': failed}))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

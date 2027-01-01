@@ -1,0 +1,48 @@
+#!/bin/bash
+# Break-glass 2FA reset for one panel user. Runs as root on the VM.
+#
+#   sudo cloudpanel-2fa-reset <username>
+#
+# Removes the TOTP factor, every recovery code and all sessions of the user so
+# the account falls back to password-only login (subject to auth_policy). The
+# action is audited in auth_events as type 2fa_breakglass_reset with IP "local".
+# It never prints a secret and never edits users.password_hash.
+set -euo pipefail
+
+if [[ $(id -u) != 0 ]]; then
+    echo 'Run as root: sudo cloudpanel-2fa-reset <username>' >&2
+    exit 1
+fi
+if [[ $# -ne 1 ]]; then
+    echo 'Usage: cloudpanel-2fa-reset <username>' >&2
+    exit 2
+fi
+
+user=${1,,}
+if [[ ! $user =~ ^[a-z0-9._-]{1,64}$ ]]; then
+    echo 'Invalid username (expected [a-z0-9._-], max 64 characters)' >&2
+    exit 2
+fi
+
+run_psql() {
+    runuser -u postgres -- psql -X --no-psqlrc -v ON_ERROR_STOP=1 -d cloudpanel_control "$@"
+}
+
+# $user is already constrained to [a-z0-9._-], so it is safe to inline in SQL.
+exists=$(run_psql -At -c "SELECT count(*) FROM users WHERE username = '$user'")
+if [[ $exists != 1 ]]; then
+    echo "User not found: $user" >&2
+    exit 3
+fi
+
+run_psql -q <<SQL
+DELETE FROM user_totp WHERE user_id = (SELECT id FROM users WHERE username = '$user');
+DELETE FROM user_recovery_codes WHERE user_id = (SELECT id FROM users WHERE username = '$user');
+DELETE FROM sessions WHERE user_id = (SELECT id FROM users WHERE username = '$user');
+INSERT INTO auth_events(user_id, username, type, ip, ua, meta)
+SELECT id, username, '2fa_breakglass_reset', 'local', 'cloudpanel-2fa-reset',
+       jsonb_build_object('by', 'root', 'target', username)
+FROM users WHERE username = '$user';
+SQL
+
+echo "2FA reset complete for $user; sessions revoked and event audited."

@@ -1,0 +1,12 @@
+[Unit]
+Description=Pick up mail names whose DNS became ready
+
+[Timer]
+OnBootSec=6min
+OnCalendar=*:35
+RandomizedDelaySec=5min
+Persistent=true
+Unit=cloudpanel-mail-names.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,1594 @@
+#!/usr/bin/env python3
+"""Node.js, Python and .NET sites (root helper; docs/node-apps.md, docs/python-apps.md,
+docs/dotnet-apps.md).
+
+Every application runs as its site's own Linux user under PM2, in a systemd
+sandbox and the site's slice; files live in the normal site folder.
+
+* one NVM for the server in /opt/katman-node, filled by its own locked user;
+  sites only read it. PM2, pnpm and yarn are next to it;
+* the Python versions in /opt/katman-python work the same way; PM2 watches those
+  applications too, what differs is in python_rules.py;
+* the .NET versions share one folder, /opt/katman-dotnet; the project decides
+  which of them it runs on (dotnet_rules.py);
+* ``site_<runtime>_apps`` (APPS) is the desired state; ``sync`` makes units, ports, the nginx upstream and the site folder match it;
+* nginx never serves files of the project itself: everything goes to the
+  application, so .env or server.js cannot be downloaded;
+* package manager jobs run one at a time per site, output kept for the panel.
+
+Usage (root):
+  cloudpanel-node sync                    match the database (timer)
+  cloudpanel-node setup <site>            new site: folder, port, starter app
+  cloudpanel-node ensure                  NVM, tools and at least one version of each
+  cloudpanel-node cron <site>             run the command on stdin
+  cloudpanel-node <verb>                  JSON on stdin, from the API
+  cloudpanel-node exec <site> | version-exec <runtime> <install|remove> <version>   internal
+"""
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+import pwd
+import re
+import shutil
+import signal
+import sqlite3
+import stat
+import subprocess
+import sys
+import tarfile
+import time
+import urllib.request
+from pathlib import Path
+from uuid import UUID
+
+HERE = Path(__file__).resolve().parent
+for _candidate in (Path('/usr/local/lib/cloudpanel'), HERE.parent / 'services' / 'control-api'):
+    if (_candidate / 'node_rules.py').is_file():
+        sys.path.insert(0, str(_candidate))
+        break
+import node_rules as rules  # noqa: E402
+import python_rules as py  # noqa: E402
+import dotnet_rules as net  # noqa: E402
+import site_pages  # noqa: E402
+
+
+def sibling(name):
+    """Another helper as a module: same sandbox and folder rules."""
+    loader = importlib.machinery.SourceFileLoader(name.replace('-', '_'), str(HERE / name))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    sys.dont_write_bytecode = True
+    loader.exec_module(module)
+    return module
+
+
+tasks = sibling('cloudpanel-tasks')
+run, psql, write, clean, unit_active = tasks.run, tasks.psql, tasks.write, tasks.clean, tasks.unit_active
+TaskError = tasks.TaskError
+SYSTEMCTL = tasks.SYSTEMCTL
+
+SELF = '/usr/local/sbin/cloudpanel-node'
+SITE_TYPE = '/usr/local/sbin/cloudpanel-site-type'
+RUNNER = '/usr/local/lib/cloudpanel/katman-pm2.js'
+ROOT = Path('/opt/katman-node')
+NVM = ROOT / 'nvm'
+TOOLS = ROOT / 'tools'
+OWNER = 'katman-node'
+NVM_URL = 'https://raw.githubusercontent.com/nvm-sh/nvm/v0.42.0/nvm.sh'
+NVM_SHA256 = '8c0bc6548cde57706635d080161aeb5c7bf90052a62f25f70e5a126a984d4280'
+PACKAGES = 'pm2@7.1.4 pnpm@12.30.1 yarn@1.22.22'
+PYTHON = Path(py.ROOT)
+DOTNET = Path(net.ROOT)
+INDEX_URL = 'https://nodejs.org/dist/index.json'
+ETC = Path('/etc/katman-node')
+PORTS = ETC / 'ports.json'                      # {site user: port}, read by cloudpanel-egress
+STATE = Path('/var/lib/katman-node')
+LIVE = Path('/run/katman-node')
+UNITS = Path('/etc/systemd/system')
+HOME = Path('/home')
+CPDB = '/home/clp/htdocs/app/data/db.sq3'
+VHOSTS = Path('/etc/nginx/sites-enabled')
+LOCK = '/run/lock/katman-node.lock'
+EGRESS = '/usr/local/sbin/cloudpanel-egress'
+COMMAND_SECONDS = 1800
+CRON_SECONDS = 3600                             # as for the commands of container sites
+COMMAND_MB = 2048
+OVERHEAD_MB = 256                               # PM2 itself, npm around the start script
+USER_RE = re.compile(r'\Aks[0-9a-f]{18}\Z')
+VERSION_RE = re.compile(r'\Av(\d+)\.(\d+)\.(\d+)\Z')
+UPSTREAM_RE = re.compile(r'(location @reverse_proxy \{\s*proxy_pass )(?:http://127\.0\.0\.1:\d+|\{\{reverse_proxy_url\}\})(;)')
+STATIC_RE = re.compile(r'(location / \{\s*)try_files \$uri @reverse_proxy;')
+SLEEP_RE = re.compile(r'(?ms)^[ \t]*# BEGIN KATMAN SLEEP GATE[^\n]*\n.*?^[ \t]*# END KATMAN SLEEP GATE[ \t]*\n?')
+DOWN_RE = re.compile(r'(?ms)^[ \t]*# BEGIN KATMAN APP DOWN[^\n]*\n.*?^[ \t]*# END KATMAN APP DOWN[ \t]*\n')
+# What a visitor sees while the application is stopped or not answering. The
+# site's own 502 page (web rules) comes earlier in the file and wins.
+DOWN = '''  # BEGIN KATMAN APP DOWN (managed; do not edit)
+  error_page 502 504 =503 @katman_app_down;
+  location @katman_app_down {
+    add_header Cache-Control "no-store" always;
+    add_header Retry-After 60 always;
+    include /etc/nginx/katman-pages/503.conf;
+  }
+  # END KATMAN APP DOWN
+'''
+SKIP = {'node_modules', 'dist', 'build', 'coverage', 'public', 'src', 'bower_components'}
+
+# Settings table and the column with the version, per type of site.
+APPS = {'node': ('site_node_apps', 'node_major'), 'python': ('site_python_apps', 'version'), 'dotnet': ('site_dotnet_apps', 'version')}
+TITLES = {'node': 'Node.js', 'python': 'Python', 'dotnet': '.NET'}
+
+ACTIVE = tasks.ACTIVE.replace("s.kind='php' AND s.state='ready' AND ", '')
+ROW = ("json_build_object('site',s.id,'domain',s.domain,'state',s.state,'cpu',s.container_cpu_millis,"
+       "'active',(%s),'runtime',s.kind,"
+       "'major',CASE s.kind WHEN 'python' THEN to_json(p.version) WHEN 'dotnet' THEN to_json(n.version) ELSE to_json(a.node_major) END,"
+       "'folder',coalesce(n.folder,p.folder,a.folder),'kind',coalesce(n.start_kind,p.start_kind,a.start_kind),"
+       "'value',coalesce(n.start_value,p.start_value,a.start_value),'port',coalesce(n.port,p.port,a.port),"
+       "'memory',coalesce(n.memory_mb,p.memory_mb,a.memory_mb),'enabled',coalesce(n.enabled,p.enabled,a.enabled),"
+       "'manager',a.package_manager,'instances',coalesce(a.instances,1),"
+       "'auto',coalesce(n.start_auto,p.start_auto),'workers',p.workers,'static',p.static_dir,'media',p.media_dir)" % ACTIVE)
+FROM = (" FROM sites s LEFT JOIN subscriptions sub ON sub.id=s.subscription_id"
+        " LEFT JOIN site_node_apps a ON a.site_id=s.id AND s.kind='node'"
+        " LEFT JOIN site_python_apps p ON p.site_id=s.id AND s.kind='python'"
+        " LEFT JOIN site_dotnet_apps n ON n.site_id=s.id AND s.kind='dotnet'"
+        " WHERE s.kind IN ('node','python','dotnet') AND s.id ~ '^[0-9a-f]{8}-'")
+# A port belongs to one application, also while the site has another type.
+PORT_ROWS = '(%s)' % ' UNION ALL '.join('SELECT site_id,port FROM ' + table for table, _ in APPS.values())
+
+STARTER = """// Projenizi bu klasöre yükleyin, sonra panelde Node.js sayfasından paketleri
+// kurup uygulamayı yeniden başlatın. Bu dosya ve welcome.html silinebilir.
+const fs = require('node:fs');
+const http = require('node:http');
+
+http.createServer((request, response) => {
+  response.setHeader('content-type', 'text/html; charset=utf-8');
+  response.end(fs.readFileSync(__dirname + '/welcome.html'));
+}).listen(process.env.PORT, () => console.log('Hazır, port ' + process.env.PORT));
+"""
+
+
+# -- NVM and versions -------------------------------------------------------
+
+def installed():
+    """{major: [(major, minor, patch), newest first]}"""
+    out = {}
+    try:
+        names = os.listdir(NVM / 'versions' / 'node')
+    except OSError:
+        names = []
+    for name in names:
+        found = VERSION_RE.match(name)
+        if found and (NVM / 'versions' / 'node' / name / 'bin' / 'node').is_file():
+            out.setdefault(int(found[1]), []).append(tuple(int(part) for part in found.groups()))
+    return {major: sorted(items, reverse=True) for major, items in out.items()}
+
+
+def version_name(parts):
+    return 'v%d.%d.%d' % parts
+
+
+def node_bin(major):
+    items = installed().get(int(major))
+    if not items:
+        raise TaskError('no_version', 'Node.js %s sunucuda kurulu değil' % major)
+    return NVM / 'versions' / 'node' / version_name(items[0]) / 'bin'
+
+
+def python_bin(version):
+    if version not in py.installed(str(PYTHON)):
+        raise TaskError('no_version', 'Python %s sunucuda kurulu değil' % version)
+    return PYTHON / version / 'bin'
+
+
+def available(runtime):
+    """{version: [full versions, newest first]} on this server."""
+    if runtime == 'node':
+        return installed()
+    return py.installed(str(PYTHON)) if runtime == 'python' else net.installed(str(DOTNET))
+
+
+def full_version(site):
+    """3.14.11 or 26.15.1: what the application runs with, None if it is gone."""
+    have = available(site['runtime'])
+    items = have.get(net.serving(site['major'], have) if site['runtime'] == 'dotnet' else site['major'])
+    return version_name(items[0])[1:] if items else None
+
+
+def fetch(url, limit):
+    with urllib.request.urlopen(url, timeout=15) as answer:
+        return answer.read(limit)
+
+
+def node_releases():
+    items = {}
+    for entry in json.loads(fetch(INDEX_URL, 20_000_000)):
+        found = VERSION_RE.match(entry['version'])
+        if found and int(found[1]) >= rules.OLDEST and int(found[1]) not in items:
+            items[int(found[1])] = {'major': int(found[1]), 'version': entry['version'][1:], 'date': entry['date'],
+                                    'lts': entry['lts'] if isinstance(entry['lts'], str) else None}
+    return sorted(items.values(), key=lambda item: -item['major'])
+
+
+def python_releases():
+    base = json.loads(fetch(py.RELEASE_URL, 100_000))['asset_url_prefix']
+    if not base.startswith('https://github.com/astral-sh/python-build-standalone/releases/download/'):
+        raise ValueError('unexpected download address')
+    items = py.parse_assets(fetch(base + '/SHA256SUMS', 5_000_000).decode(), os.uname().machine)
+    return [dict(item, url=base + '/' + item['file'].replace('+', '%2B')) for item in items]
+
+
+def dotnet_releases():
+    return net.parse_index(json.loads(fetch(net.INDEX_URL, 1_000_000)))
+
+
+def releases(runtime='node'):
+    """Newest release of every major version; asked for twice a day."""
+    path = STATE / ('index.json' if runtime == 'node' else runtime + '-index.json')
+    try:
+        saved = json.loads(path.read_bytes())
+    except (OSError, ValueError):
+        saved = None
+    if saved and time.time() - saved['at'] < 43200:
+        return saved['items']
+    try:
+        items = {'node': node_releases, 'python': python_releases, 'dotnet': dotnet_releases}[runtime]()
+        state_dir()
+        write(path, json.dumps({'at': int(time.time()), 'items': items}).encode())
+        return items
+    except (OSError, ValueError, KeyError, TypeError):
+        return saved['items'] if saved else []
+
+
+def as_owner(line, cwd=ROOT, path='', timeout=600, root=ROOT):
+    """A shell line as the locked user that owns the versions."""
+    process = subprocess.run(
+        ['/usr/bin/systemd-run', '--quiet', '--wait', '--pipe', '--collect', '--expand-environment=no',
+         '-p', 'User=' + OWNER, '-p', 'Group=' + OWNER, '-p', 'WorkingDirectory=' + str(cwd), '-p', 'NoNewPrivileges=yes',
+         '-p', 'ProtectSystem=strict', '-p', 'ReadWritePaths=' + str(root), '-p', 'ProtectHome=yes', '-p', 'PrivateTmp=yes',
+         '-p', 'InaccessiblePaths=-/etc/katman-node -/etc/cloudpanel-control', '-p', 'CPUWeight=50', '-p', 'MemoryMax=1G',
+         '-p', 'RuntimeMaxSec=%d' % timeout, '--setenv=HOME=' + str(ROOT), '--setenv=NVM_DIR=' + str(NVM),
+         '--setenv=PATH=%s/usr/local/bin:/usr/bin:/bin' % (path + ':' if path else ''), '--setenv=LANG=C.UTF-8',
+         '--setenv=npm_config_cache=/tmp/npm', '--', '/bin/bash', '-c', line],
+        stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout + 30, env=tasks.ENV, cwd='/', check=False)
+    text = clean(process.stdout + process.stderr).decode()
+    if process.returncode:
+        raise TaskError('version_failed', text.strip()[-600:] or 'Kurulum tamamlanamadı')
+    return text
+
+
+def ensure_nvm():
+    try:
+        pwd.getpwnam(OWNER)
+    except KeyError:
+        run(['/usr/sbin/useradd', '--system', '--user-group', '--no-create-home', '--home-dir', str(ROOT),
+             '--shell', '/usr/sbin/nologin', OWNER])
+    entry = pwd.getpwnam(OWNER)
+    for path in (ROOT, NVM):
+        path.mkdir(mode=0o755, exist_ok=True)
+        os.chmod(path, 0o755)
+    for path in (NVM / 'versions', NVM / 'alias', NVM / '.cache', TOOLS, PYTHON, DOTNET):
+        path.mkdir(mode=0o755, exist_ok=True)
+        os.chown(path, entry.pw_uid, entry.pw_gid)
+    script = NVM / 'nvm.sh'
+    if not script.is_file() or hashlib.sha256(script.read_bytes()).hexdigest() != NVM_SHA256:
+        with urllib.request.urlopen(NVM_URL, timeout=20) as answer:
+            data = answer.read(2_000_000)
+        if hashlib.sha256(data).hexdigest() != NVM_SHA256:
+            raise TaskError('version_failed', 'NVM indirildi ama imzası tutmuyor')
+        write(script, data)
+        os.chmod(script, 0o644)
+
+
+def ensure_tools(folder):
+    """PM2, pnpm and yarn in the versions this panel was tested with."""
+    mark = TOOLS / '.packages'
+    if (mark.read_text() if mark.is_file() else '') != PACKAGES:
+        as_owner('npm install --prefix . --ignore-scripts --omit=dev --no-audit --no-fund --no-update-notifier %s'
+                 ' && printf %%s "%s" > .packages' % (PACKAGES, PACKAGES), TOOLS, str(folder))
+
+
+def install_version(major):
+    ensure_nvm()
+    # nvm compares the download with the checksums nodejs.org publishes.
+    # Not `nvm cache clear`: it removes .cache itself, which lies in root's folder.
+    as_owner('. "$NVM_DIR/nvm.sh" --no-use && nvm install --no-progress %d && rm -rf -- "$NVM_DIR"/.cache/*' % major)
+    ensure_tools(node_bin(major))
+
+
+def install_python(version):
+    ensure_nvm()                                            # the user that owns the versions
+    item = next((entry for entry in releases('python') if entry['major'] == version), None)
+    if not item:
+        raise TaskError('invalid', 'Bu sürüm bulunamadı')
+    if tuple(int(part) for part in item['version'].split('.')) not in py.installed(str(PYTHON)).get(version, []):
+        as_owner(py.install_line(item['url'], item), PYTHON, root=PYTHON)
+
+
+def install_dotnet(version):
+    """One version, or the newest build tools: those build for every version."""
+    ensure_nvm()
+    tools, offered = version == net.SDK, releases('dotnet')
+    channel = offered[0]['major'] if tools and offered else version
+    if channel not in {item['major'] for item in offered}:
+        raise TaskError('invalid', 'Bu sürüm bulunamadı')
+    data = json.loads(fetch('%srelease-metadata/%s/releases.json' % (net.FILES, channel), 20_000_000))
+    asset = net.pick_asset(data, os.uname().machine, tools)
+    have = [version_name(parts)[1:] for parts in available('dotnet').get(channel, [])]
+    if asset['version'] not in ([net.sdk(str(DOTNET))] if tools else have):
+        as_owner(net.install_line(asset, tools), DOTNET, root=DOTNET)
+
+
+def default_python():
+    version = py.default_version(py.installed(str(PYTHON)), [item['major'] for item in releases('python')])
+    if version not in py.installed(str(PYTHON)):
+        raise TaskError('no_version', 'Sunucuda Python kurulu değil; önce Python sayfasından bir sürüm kurun')
+    return version
+
+
+def wanted_versions(runtime):
+    """Versions the sites of this type were set to, installed or not."""
+    table, column = APPS[runtime]
+    rows = json.loads(psql("SELECT coalesce(json_agg(DISTINCT a.%s),'[]') FROM %s a JOIN sites s ON s.id=a.site_id AND s.kind='%s';"
+                           % (column, table, runtime)) or '[]')
+    if runtime != 'dotnet':
+        return set(rows)
+    return {row if net.order(row) >= net.OLDEST else '%d.0' % net.OLDEST for row in rows if row}
+
+
+def ensure():
+    """At least one version (the newest long-term one) and the tools."""
+    ensure_nvm()
+    have = installed()
+    if not have:
+        offered = [item['major'] for item in releases() if item['lts']]
+        install_version(offered[0] if offered else 24)
+        have = installed()
+    ensure_tools(node_bin(max(have)))
+    if not py.installed(str(PYTHON)):
+        wanted = py.default_version({}, [item['major'] for item in releases('python')])
+        if wanted:
+            install_python(wanted)
+    missing = []
+    for runtime, install in (('node', install_version), ('python', install_python), ('dotnet', install_dotnet)):
+        for version in wanted_versions(runtime) - set(available(runtime)):      # a server that was built again
+            try:
+                install(version)
+            except (TaskError, OSError, ValueError, KeyError, StopIteration, subprocess.SubprocessError):
+                missing.append('%s %s' % (TITLES[runtime], version))
+    return {'status': 'ok', 'missing': missing, 'versions': [version_name(items[0]) for items in have.values()],
+            'python': [version_name(items[0])[1:] for items in py.installed(str(PYTHON)).values()]}
+
+
+def default_major():
+    have = installed()
+    lts = [item['major'] for item in releases() if item['lts'] and item['major'] in have]
+    if not have:
+        raise TaskError('no_version', 'Sunucuda Node.js kurulu değil; önce Node.js sayfasından bir sürüm kurun')
+    return max(lts) if lts else max(have)
+
+
+def used_by(runtime):
+    """{version: [domains]} of the sites that have this type now, without the
+    kept settings of a site that is something else today."""
+    table, column = APPS[runtime]
+    rows = json.loads(psql("SELECT coalesce(json_agg(json_build_array(a.%s,s.domain) ORDER BY s.domain),'[]') FROM %s a"
+                           " JOIN sites s ON s.id=a.site_id AND s.kind='%s';" % (column, table, runtime)) or '[]')
+    have, out = available(runtime), {}
+    for version, domain in rows:
+        out.setdefault(net.serving(version, have) if runtime == 'dotnet' else version, []).append(domain)
+    return out
+
+
+def check_version(runtime, major):
+    if runtime not in APPS or (runtime == 'node' and (type(major) is not int or not rules.OLDEST <= major <= 99)):
+        raise TaskError('invalid', 'Sürüm geçersiz')
+    return major if runtime == 'node' else (py if runtime == 'python' else net).check_version(major)
+
+
+def version_job(payload):
+    verb, runtime = payload.get('verb'), payload.get('runtime')
+    major = check_version(runtime, payload.get('major'))
+    if verb not in ('install', 'remove'):
+        raise TaskError('invalid', 'Sürüm geçersiz')
+    if unit_active('katman-node-version.service'):
+        raise TaskError('busy', 'Başka bir sürüm kuruluyor; bitmesini bekleyin')
+    if verb == 'install' and major != net.SDK and major not in {item['major'] for item in releases(runtime)}:
+        raise TaskError('invalid', 'Bu sürüm bulunamadı')
+    if verb == 'remove':
+        used = used_by(runtime).get(major)
+        if used:
+            raise TaskError('in_use', 'Bu sürümü kullanan siteler var: ' + ', '.join(used[:5]))
+        if runtime == 'dotnet':
+            if (net.sdk(str(DOTNET)) or '').split('.')[0] + '.0' == major:
+                raise TaskError('in_use', 'Derleme aracı bu sürümle çalışıyor; önce onu kaldırın')
+        elif set(available(runtime)) <= {major}:
+            raise TaskError('in_use', 'Sunucuda en az bir sürüm kalmalı')
+    note_job(runtime, verb, major, 'running')
+    run([SYSTEMCTL, 'reset-failed', 'katman-node-version.service'], check=False)
+    run(['/usr/bin/systemd-run', '--quiet', '--collect', '--unit=katman-node-version', SELF, 'version-exec', runtime, verb, str(major)])
+    return {'status': 'ok'}
+
+
+def note_job(runtime, verb, major, status, message=''):
+    state_dir()
+    write(STATE / 'version-job.json', json.dumps({'runtime': runtime, 'verb': verb, 'major': major, 'status': status,
+                                                  'message': message, 'at': int(time.time())}).encode())
+
+
+def node_version_exec(verb, major):
+    if verb == 'install':
+        install_version(major)
+        if len(installed().get(major) or []) > 1:
+            locked(sync)                                    # applications move to the newer patch release
+    for parts in (installed().get(major) or [])[1 if verb == 'install' else 0:]:
+        as_owner('. "$NVM_DIR/nvm.sh" --no-use && nvm uninstall %s' % version_name(parts))
+
+
+def python_version_exec(verb, version):
+    if verb == 'install':
+        install_python(version)
+        if len(py.installed(str(PYTHON)).get(version) or []) > 1:
+            locked(sync)
+    gone = [version_name(parts)[1:] for parts in py.installed(str(PYTHON)).get(version, [])[1 if verb == 'install' else 0:]]
+    if verb == 'remove':
+        gone.append(version)                                # the link
+    if gone:
+        as_owner('rm -rf -- ' + ' '.join(gone), PYTHON, root=PYTHON)
+
+
+def dotnet_version_exec(verb, version):
+    if verb == 'install':
+        install_dotnet(version)
+        locked(sync)                                        # the build tools bring a version too
+        gone = [parts for items in available('dotnet').values() for parts in items[1:]]
+    else:
+        gone = available('dotnet').get(version, [])
+    tools = verb == 'remove' and version == net.SDK
+    if gone or tools:
+        as_owner(net.remove_line([version_name(parts)[1:] for parts in gone], tools), DOTNET, root=DOTNET)
+
+
+def version_exec(runtime, verb, major):
+    major = check_version(runtime, int(major) if runtime == 'node' else major)
+    try:
+        {'node': node_version_exec, 'python': python_version_exec, 'dotnet': dotnet_version_exec}[runtime](verb, major)
+        note_job(runtime, verb, major, 'ok')
+    except (TaskError, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+        note_job(runtime, verb, major, 'failed', getattr(error, 'message', None) or type(error).__name__)
+        raise
+    return {'status': 'ok'}
+
+
+def versions(payload=None):
+    runtime = (payload or {}).get('runtime')
+    runtime = runtime if runtime in APPS else 'node'
+    have, usage = available(runtime), used_by(runtime)
+    offered = {item['major']: item for item in releases(runtime)}
+    rank = {'node': int, 'python': py.order, 'dotnet': net.order}[runtime]
+    newest = max(offered, key=rank, default=0)
+    items = []
+    for major in sorted(set(offered) | set(have), key=rank, reverse=True):
+        item = {key: offered.get(major, {'major': major}).get(key) for key in ('major', 'version', 'date', 'lts', 'ends')}
+        if runtime == 'node' and major not in have and not item['lts'] and major != newest:
+            continue                                        # an odd version nobody should start with
+        if runtime != 'dotnet':
+            item['ends'] = (py if runtime == 'python' else rules).support_ends(major)
+        items.append(dict(item, installed=version_name(have[major][0])[1:] if major in have else None, sites=len(usage.get(major, []))))
+    try:
+        job = json.loads((STATE / 'version-job.json').read_bytes())
+        if job.get('runtime') != runtime:
+            job = None
+        elif job['status'] == 'running' and not unit_active('katman-node-version.service'):
+            job.update(status='failed', message='Kurulum yarım kaldı')
+    except (OSError, ValueError, KeyError):
+        job = None
+    out = {'status': 'ok', 'versions': items, 'job': job}
+    if runtime == 'dotnet':
+        out['sdk'] = {'version': offered[newest]['sdk'] if offered else None, 'installed': net.sdk(str(DOTNET))}
+    return out
+
+
+# -- the site ---------------------------------------------------------------
+
+def load_row(site_id):
+    site_id = str(UUID(str(site_id)))
+    raw = psql('SELECT %s%s AND s.id=\'%s\';' % (ROW, FROM, site_id))
+    if not raw:
+        raise TaskError('not_available', 'Uygulama sitesi bulunamadı')
+    return json.loads(raw)
+
+
+def complete(row):
+    """Row plus account and paths, checked against the host."""
+    site = str(UUID(row['site']))
+    user = 'ks' + UUID(site).hex[:18]
+    try:
+        entry = pwd.getpwnam(user)
+    except KeyError:
+        raise TaskError('not_available', 'Site kullanıcısı yok') from None
+    domain = sibling('cloudpanel-web-rules').valid_host(row['domain'])
+    return dict(row, site=site, user=user, uid=entry.pw_uid, gid=entry.pw_gid, domain=domain,
+                project='/home/%s/htdocs/%s' % (user, domain))
+
+
+def load_site(site_id, active=True):
+    row = load_row(site_id)
+    if row['major'] is None or (active and (not row['active'] or row['state'] != 'ready')):
+        raise TaskError('not_available', 'Site hazır değil ya da askıda')
+    return complete(row)
+
+
+def as_site(site, work, seconds=15):
+    """work() in a child with the site's own rights, so a link in the project
+    leads nowhere its owner could not go. Returns its JSON answer."""
+    source, target = os.pipe()
+    child = os.fork()
+    if child == 0:
+        code = 1
+        try:
+            os.close(source)
+            signal.alarm(seconds)
+            os.setgroups([])
+            os.setgid(site['gid'])
+            os.setuid(site['uid'])
+            data = json.dumps(work()).encode()
+            with os.fdopen(target, 'wb') as out:
+                out.write(data)
+            code = 0
+        finally:
+            os._exit(code)
+    os.close(target)
+    with os.fdopen(source, 'rb') as answer:
+        data = answer.read(8_000_000)
+    os.waitpid(child, 0)
+    try:
+        return json.loads(data)
+    except ValueError:
+        raise TaskError('unreadable', 'Proje klasörü okunamadı') from None
+
+
+def read_json(path, limit=1_000_000):
+    """A regular JSON object file, or None (called with the site's rights)."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb') as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                return None
+            data = json.loads(handle.read(limit))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError, RecursionError):
+        return None
+
+
+def describe(base, relative):
+    """What the panel needs to know about one folder with a package.json."""
+    folder = base + relative
+    package = read_json(folder + '/package.json')
+    if package is None:
+        return None
+    scripts = package.get('scripts') if isinstance(package.get('scripts'), dict) else {}
+    files = []
+    for name in (package.get('main'), 'server.js', 'app.js', 'index.js', 'main.js', 'server.mjs', 'index.mjs',
+                 'dist/main.js', 'dist/index.js', 'dist/server.js', 'build/index.js', '.next/standalone/server.js'):
+        name = name[2:] if isinstance(name, str) and name.startswith('./') else name
+        if isinstance(name, str) and rules.FILE_RE.match(name) and name not in files and os.path.isfile(folder + '/' + name):
+            files.append(name)
+    needs = {}
+    for key in ('dependencies', 'devDependencies'):
+        if isinstance(package.get(key), dict):
+            needs.update(package[key])
+    locks = [name for name in rules.LOCK_FILES if os.path.isfile(folder + '/' + name)]
+    return {'path': relative, 'name': str(package.get('name') or '')[:100], 'files': files, 'locks': locks,
+            'scripts': [[str(k), str(v)[:300]] for k, v in list(scripts.items())[:60] if rules.SCRIPT_RE.match(str(k))],
+            'installed': os.path.isdir(folder + '/node_modules'), 'needs': len(needs),
+            'uses': [name for name in ('next', 'prisma', 'nuxt', 'express', '@nestjs/core', 'vite') if name in needs]}
+
+
+def folders(site):
+    """The project folder and folders with a package.json (Python code, a .NET
+    program), two levels deep."""
+    read, skip = look(site), {'python': py.SKIP, 'dotnet': net.SKIP}.get(site['runtime'], SKIP)
+
+    def visit_all():
+        found = []
+
+        def visit(relative, depth):
+            item = read(site['project'], relative)
+            if item or not relative:
+                found.append(item or {'path': '', 'missing': True, 'files': [], 'scripts': [], 'locks': [], 'uses': [],
+                                      'installed': False, 'needs': 0, 'name': ''})
+            if not depth or len(found) >= 40:
+                return
+            try:
+                with os.scandir(site['project'] + relative) as items:
+                    names = sorted(e.name for e in items if e.is_dir(follow_symlinks=False))
+            except OSError:
+                return
+            for name in names[:300]:
+                if name not in skip and not name.startswith('.') and rules.FOLDER_RE.match('/' + name):
+                    visit(relative + '/' + name, depth - 1)
+        visit('', 2)
+        return found
+    return as_site(site, visit_all)
+
+
+def look(site):
+    return {'python': py.describe, 'dotnet': net.describe}.get(site['runtime'], describe)
+
+
+def package(site):
+    return as_site(site, lambda: look(site)(site['project'], site['folder']))
+
+
+def lit(value):
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def settle_start(site):
+    """A project that starts "by itself": look at the code again."""
+    if site['runtime'] == 'dotnet':
+        return settle_dotnet(site)
+    if site['runtime'] != 'python' or not site['auto']:
+        return site
+    info = package(site) or {}
+    kind, value = info.get('start') or (site['kind'], site['value'])
+    new = {'kind': kind, 'value': py.check_start(kind, value),
+           'static': site['static'] or py.check_public(info.get('static')), 'media': site['media'] or py.check_public(info.get('media'))}
+    if all(site[key] == value for key, value in new.items()):
+        return site
+    psql("UPDATE site_python_apps SET start_kind=%s,start_value=%s,static_dir=%s,media_dir=%s,updated_at=now()"
+         " WHERE site_id='%s' AND start_auto;" % (*(lit(new[key]) for key in ('kind', 'value', 'static', 'media')), UUID(site['site'])))
+    return dict(site, **new)
+
+
+def settle_dotnet(site):
+    """The program that starts and the .NET version it was written for."""
+    info = package(site) or {}
+    kind, value = (info.get('start') if site['auto'] else None) or (site['kind'], site['value'])
+    new = {'kind': kind, 'value': net.check_start(kind, value),
+           'major': (info.get('versions') or {}).get(value, info.get('wanted') if kind == 'command' else None) or ''}
+    if any(site[key] != value for key, value in new.items()):
+        psql("UPDATE site_dotnet_apps SET start_kind=%s,start_value=%s,version=%s,updated_at=now() WHERE site_id='%s';"
+             % (lit(new['kind']), lit(new['value']), lit(new['major']), UUID(site['site'])))
+    return dict(site, **new)
+
+
+def need_dotnet(version):
+    if version and not net.serving(version, available('dotnet')):
+        raise TaskError('no_version', 'Bu proje .NET %s istiyor ama sunucuda kurulu değil. Süper yönetici Sunucu Yönetimi › .NET '
+                                      'sayfasından %s sürümünü kurabilir' % (version, version if net.order(version) >= net.OLDEST else '%d.0' % net.OLDEST))
+
+
+def runnable(site):
+    """Refuses to start a .NET site that has nothing to run, with the reason."""
+    if site['runtime'] != 'dotnet':
+        return
+    info = package(site)
+    if site['kind'] != 'command':
+        if info is None:
+            raise TaskError('no_project', 'Bu klasörde .NET projesi yok. Önce dosyalarınızı yükleyin')
+        if info['problem']:
+            raise TaskError('no_project', net.PROBLEMS[info['problem']])
+        if not info['start']:
+            raise TaskError('no_project', 'Proje henüz derlenmemiş. Uygulamayı durdurun, ayarı kaydedin, sonra “Derle ve başlat” düğmesine basın')
+        if site['value'] not in info['files']:
+            raise TaskError('no_project', 'Başlangıç dosyası (%s) klasörde yok' % site['value'])
+    need_dotnet(site['major'])
+
+
+# -- ports ------------------------------------------------------------------
+
+def listeners():
+    """[(port, address text, uid)] of every listening TCP socket."""
+    out = []
+    for name in ('tcp', 'tcp6'):
+        try:
+            lines = Path('/proc/net', name).read_text().splitlines()[1:]
+        except OSError:
+            continue
+        for line in lines:
+            parts = line.split()
+            if parts[3] == '0A':
+                address, port = parts[1].rsplit(':', 1)
+                out.append((int(port, 16), address, int(parts[7])))
+    return out
+
+
+def reachable(address):
+    """Does a listener at this /proc/net address answer on 127.0.0.1?"""
+    return address in ('0100007F', '00000000', '0' * 32, '0000000000000000FFFF00000100007F')
+
+
+def port_problem(port, site_id=None, uid=None, taken=None):
+    """Why this port cannot be used, or None."""
+    try:
+        rules.check_port(port)
+    except rules.NodeError as error:
+        return str(error)
+    where = " AND a.site_id<>'%s'" % UUID(site_id) if site_id else ''
+    owner = psql("SELECT s.domain FROM %s a JOIN sites s ON s.id=a.site_id WHERE a.port=%d%s LIMIT 1;" % (PORT_ROWS, port, where))
+    if owner:
+        return '%d portunu %s kullanıyor; başka bir port yazın' % (port, owner)
+    if psql("SELECT 1 FROM docker_apps a, jsonb_array_elements(a.ports) p WHERE (p->>'host')::int=%d"
+            ' UNION SELECT 1 FROM docker_proxies WHERE host_port=%d LIMIT 1;' % (port, port)):
+        return '%d portunu bir Docker uygulaması kullanıyor; başka bir port yazın' % port
+    if any(number == port and holder != uid for number, _, holder in (taken if taken is not None else listeners())):
+        return '%d portu sunucuda kullanılıyor; başka bir port yazın' % port
+    return None
+
+
+def free_port(site_id=None):
+    taken = listeners()
+    for port in range(rules.FIRST_PORT, 11000):
+        if rules.valid_port(port) and not port_problem(port, site_id, None, taken):
+            return port
+    raise TaskError('no_port', 'Boş port bulunamadı')
+
+
+def check_port(payload):
+    site_id = str(UUID(str(payload.get('site'))))
+    uid = complete(load_row(site_id))['uid']
+    return {'status': 'ok', 'problem': port_problem(payload.get('port'), site_id, uid), 'free': free_port(site_id)}
+
+
+def publish_ports(ports):
+    text = json.dumps(ports, sort_keys=True)
+    if text != (PORTS.read_text() if PORTS.is_file() else ''):
+        write(PORTS, text.encode())
+        os.chmod(PORTS, 0o644)
+        if run([EGRESS, 'sync'], check=False).returncode not in (0, 3):
+            PORTS.unlink(missing_ok=True)                   # differs again: the next run retries
+            raise TaskError('egress', 'Ağ kuralları yüklenemedi')
+
+
+# -- nginx ------------------------------------------------------------------
+
+def render_web(text, upstream, files=''):
+    """The vhost (or CloudPanel's template of it) of an application site."""
+    if len(UPSTREAM_RE.findall(text)) != 1:
+        raise TaskError('vhost', 'Sitenin nginx dosyası beklenen biçimde değil')
+    text = UPSTREAM_RE.sub(lambda m: m[1] + upstream + m[2], text)
+    # An empty name never matches a file: no part of the project is served as is.
+    text = STATIC_RE.sub(lambda m: m[1] + 'try_files "" @reverse_proxy;', text)
+    text = DOWN_RE.sub('', SLEEP_RE.sub('', text))
+    text = py.STATIC_RE.sub('', text)
+    text = re.sub(r'(?m)^[ \t]*location @reverse_proxy \{', lambda m: files + DOWN + m[0], text, count=1)
+    if re.search(r'location / \{[^}]*\$uri', text):
+        raise TaskError('vhost', 'Sitenin nginx dosyası proje dosyalarını açıyor')
+    return text
+
+
+def web(site):
+    """nginx sends everything to the application's port. CloudPanel's own record
+    is changed too: it writes the vhost again when a certificate is renewed."""
+    url = 'http://127.0.0.1:%d' % site['port']
+    files = py.static_block(site['project'] + site['folder'], site['static'], site['media']) if site['runtime'] == 'python' else ''
+    with sqlite3.connect(CPDB, timeout=15) as db:
+        found = db.execute("SELECT reverse_proxy_url,vhost_template FROM site WHERE domain_name=? AND user=? AND type='reverse-proxy'",
+                           (site['domain'], site['user'])).fetchone()
+        if not found:
+            raise TaskError('vhost', 'Site CloudPanel kayıtlarında yok')
+        template = render_web(found[1], '{{reverse_proxy_url}}', files)
+        if (url, template) != tuple(found):
+            db.execute('UPDATE site SET reverse_proxy_url=?,vhost_template=? WHERE domain_name=? AND user=?',
+                       (url, template, site['domain'], site['user']))
+    path = VHOSTS / (site['domain'] + '.conf')
+    old = path.read_text()
+    new = render_web(old, url, files)
+    if new == old:
+        return False
+    mode = path.stat().st_mode & 0o777
+    write(path, new.encode())
+    os.chmod(path, mode)
+    if run(['/usr/sbin/nginx', '-t'], check=False).returncode:
+        write(path, old.encode())
+        os.chmod(path, mode)
+        raise TaskError('vhost', 'nginx yeni ayarı kabul etmedi; eski ayar duruyor')
+    run([SYSTEMCTL, 'reload', 'nginx'])
+    return True
+
+
+# -- folder, unit -----------------------------------------------------------
+
+def state_dir(site_id=None):
+    STATE.mkdir(mode=0o700, exist_ok=True)
+    if site_id:
+        path = STATE / str(UUID(site_id))
+        path.mkdir(mode=0o700, exist_ok=True)
+        return path
+    return STATE
+
+
+def open_folder(site):
+    """The site may write into its folder, but not swap the folder itself or
+    root's .well-known in it (cloudpanel-sftp explains the sticky bit)."""
+    sftp = sibling('cloudpanel-sftp')
+    for parts, mode in (((site['user'], 'htdocs'), 0o755), ((site['user'], 'htdocs', site['domain']), 0o1775)):
+        fd = sftp.open_dir(*parts)
+        try:
+            info = os.fstat(fd)
+            if (info.st_uid, info.st_gid) != (0, site['gid']):
+                os.fchown(fd, 0, site['gid'])
+            if stat.S_IMODE(info.st_mode) != mode:
+                os.fchmod(fd, mode)
+        finally:
+            os.close(fd)
+    sftp.set_docroot(site['user'], site['domain'], site['uid'], site['gid'], True)
+
+    def own_folders():
+        os.umask(0o027)
+        os.makedirs('/home/%s/storage' % site['user'], exist_ok=True)
+        os.makedirs('/home/%s/.pm2/logs' % site['user'], exist_ok=True)
+        return True
+    as_site(site, own_folders)
+
+
+def variables(user):
+    try:
+        return (ETC / (user + '.env')).read_text()
+    except OSError:
+        return ''
+
+
+def environment(site, folder):
+    """Same for the application and for package manager jobs."""
+    home = '/home/' + site['user']
+    if site['runtime'] == 'dotnet':
+        return net.environment(home)
+    if site['runtime'] == 'python':
+        venv = '%s%s/%s' % (site['project'], site['folder'], py.VENV)
+        return {'HOME': home, 'PATH': '%s/bin:%s:/usr/local/bin:/usr/bin:/bin' % (venv, folder), 'VIRTUAL_ENV': venv,
+                'LANG': 'C.UTF-8', 'TERM': 'dumb', 'PYTHONUNBUFFERED': '1', 'PIP_DISABLE_PIP_VERSION_CHECK': '1',
+                'PIP_NO_INPUT': '1', 'PIP_CACHE_DIR': '/tmp/pip'}
+    return {'HOME': home, 'PATH': '%s:%s/node_modules/.bin:/usr/local/bin:/usr/bin:/bin' % (folder, TOOLS),
+            'LANG': 'C.UTF-8', 'TERM': 'dumb', 'npm_config_update_notifier': 'false', 'npm_config_fund': 'false',
+            'npm_config_audit': 'false', 'npm_config_cache': '/tmp/npm', 'YARN_CACHE_FOLDER': '/tmp/yarn',
+            'pnpm_config_store_dir': '/tmp/pnpm', 'pnpm_config_cache_dir': '/tmp/pnpm-cache',
+            'pnpm_config_dangerously_allow_all_builds': 'true', 'NEXT_TELEMETRY_DISABLED': '1'}
+
+
+def runtime_bin(site):
+    if site['runtime'] == 'dotnet':
+        return DOTNET
+    return python_bin(site['major']) if site['runtime'] == 'python' else node_bin(site['major'])
+
+
+def runner_bin(site):
+    """The node that runs PM2. For the others the oldest one: installing another
+    version then never restarts these applications."""
+    return node_bin(site['major'] if site['runtime'] == 'node' else min(installed(), default=0))
+
+
+def sandbox(site):
+    out = dict(tasks.sandbox(site, site['folder']))
+    live = LIVE / site['user']
+    out['BindPaths'] = '/home/%s -%s' % (site['user'], live)
+    out['BindReadOnlyPaths'] = '%s -%s -%s -/run/mysqld -/run/systemd/resolve' % (ROOT, PYTHON, DOTNET)
+    out['InaccessiblePaths'] += ' -/var/lib/katman-node'
+    # os.networkInterfaces() asks over netlink; Next.js calls it when it starts
+    # and never answers a request if that fails.
+    out['RestrictAddressFamilies'] += ' AF_NETLINK'
+    return list(out.items())
+
+
+def port_variables(site):
+    """What the panel decides, after the owner's own variables."""
+    return {'PORT': str(site['port']), **(net.app_environment(site['port'], site['major']) if site['runtime'] == 'dotnet' else {})}
+
+
+def render_config(site):
+    home, runtime = '/home/' + site['user'], site['runtime']
+    folder = site['project'] + site['folder'] + (net.work_folder(site['kind'], site['value']) if runtime == 'dotnet' else '')
+    first = {'node': {'NODE_ENV': 'production', 'HOSTNAME': '127.0.0.1', 'HOST': '127.0.0.1'}, 'python': {'HOST': '127.0.0.1'}}
+    app = {'name': 'app', 'cwd': folder, 'instances': site['instances'],
+           'out_file': home + '/.pm2/logs/out.log', 'error_file': home + '/.pm2/logs/error.log', 'merge_logs': True,
+           'log_date_format': 'YYYY-MM-DD HH:mm:ss', 'kill_timeout': 8000, 'vizion': False, 'pmx': False,
+           'exp_backoff_restart_delay': 500, 'max_restarts': 1000000,
+           'env': {**first.get(runtime, {}), **rules.parse_env(variables(site['user'])), **port_variables(site)}}
+    if runtime != 'node':
+        line = (net.start_line(site['kind'], site['value']) if runtime == 'dotnet'
+                else py.start_line(site['kind'], site['value'], site['workers']))
+        app.update(script='/bin/bash', args=['-c', line], interpreter='none', exec_mode='fork', instances=1)
+    elif site['kind'] == 'file':
+        app.update(script='./' + site['value'], interpreter=str(runtime_bin(site) / 'node'),
+                   exec_mode='cluster' if site['instances'] > 1 else 'fork', max_memory_restart='%dM' % site['memory'])
+    else:
+        app.update(script='/bin/bash', args=['-c', rules.shell_start(site['manager'], site['kind'], site['value'])],
+                   interpreter='none', exec_mode='fork', instances=1)
+    # The full version: a newer patch release restarts the application.
+    extra = {runtime: full_version(site)} if runtime != 'node' else {}
+    return json.dumps({'tools': str(TOOLS / 'node_modules'), 'home': home + '/.pm2', 'app': app, **extra},
+                      sort_keys=True, ensure_ascii=False, indent=1) + '\n'
+
+
+def cpu_percent(site):
+    return max(100, int(site['cpu'] or 0) // 10)
+
+
+def render_unit(site):
+    folder = runner_bin(site)
+    title = TITLES[site['runtime']]
+    memory = site['memory'] * site['instances'] + OVERHEAD_MB
+    lines = ['# Managed by cloudpanel-node; do not edit.', '[Unit]', 'Description=%s application of %s' % (title, site['domain']),
+             'After=network.target mariadb.service', 'StartLimitIntervalSec=0', '', '[Service]', 'Type=exec',
+             'ExecStart=%s/node %s %s/%s.json %s/%s/status.json' % (folder, RUNNER, ETC, site['user'], LIVE, site['user']),
+             'ExecReload=/bin/kill -HUP $MAINPID', 'KillMode=mixed', 'TimeoutStopSec=20', 'Restart=always', 'RestartSec=5',
+             'RuntimeDirectory=katman-node/' + site['user'], 'RuntimeDirectoryMode=0700',
+             'MemoryMax=%dM' % memory, 'MemorySwapMax=%dM' % memory, 'TasksMax=600', 'OOMPolicy=continue',
+             'CPUQuota=%d%%' % cpu_percent(site), 'SyslogIdentifier=katman-node',
+             'LogRateLimitIntervalSec=30', 'LogRateLimitBurst=200']
+    lines += ['%s=%s' % pair for pair in sandbox(site)]
+    lines += ['Environment=%s=%s' % pair for pair in environment(site, runtime_bin(site)).items()]
+    return '\n'.join(lines + ['', '[Install]', 'WantedBy=multi-user.target']) + '\n'
+
+
+MANAGED = '# Managed by cloudpanel-node; do not edit.\n'
+
+
+def render_slice(site):
+    # A build may use twice the CPU of the running application.
+    return (MANAGED + '[Unit]\nDescription=Application site %s\n\n[Slice]\n'
+            'CPUQuota=%d%%\nTasksMax=1300\n' % (site['domain'], cpu_percent(site) * 2))
+
+
+def unit_of(user):
+    return 'katman-node-%s.service' % user
+
+
+def put(path, text, mode, gid=0):
+    if path.is_file() and path.read_text() == text:
+        return False
+    temp = path.with_name('.' + path.name + '.new')
+    temp.unlink(missing_ok=True)
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, 'w') as handle:
+        handle.write(text)
+        os.fchown(handle.fileno(), 0, gid)
+        os.fchmod(handle.fileno(), mode)
+    os.replace(temp, path)
+    return True
+
+
+def apply_site(site):
+    """True when the application was started again."""
+    if not (TOOLS / 'node_modules' / 'pm2').is_dir():          # before nginx is touched
+        raise TaskError('no_version', 'PM2 sunucuda kurulu değil; Node.js sayfasından bir sürümü yeniden kurun')
+    ETC.mkdir(mode=0o711, exist_ok=True)
+    open_folder(site)
+    web(site)
+    unit = unit_of(site['user'])
+    units = [put(UNITS / ('cloudpanel-%s.slice' % site['user']), render_slice(site), 0o644),
+             put(UNITS / unit, render_unit(site), 0o644)]
+    changed = put(ETC / (site['user'] + '.json'), render_config(site), 0o640, site['gid']) or units[1]
+    if any(units):
+        run([SYSTEMCTL, 'daemon-reload'])
+    enabled = (UNITS / 'multi-user.target.wants' / unit).is_symlink()
+    if site['active'] and site['enabled']:
+        if not enabled:
+            run([SYSTEMCTL, 'enable', '--quiet', unit])
+        if changed or not unit_active(unit):
+            run([SYSTEMCTL, 'reset-failed', unit], check=False)
+            run([SYSTEMCTL, 'restart', unit])
+            return True
+    elif enabled or unit_active(unit):
+        run([SYSTEMCTL, 'disable', '--now', '--quiet', unit], check=False)
+    return False
+
+
+def forget(user):
+    """Everything outside the home of a site that is gone."""
+    for unit in (unit_of(user), 'katman-nodecmd-%s.service' % user):
+        run([SYSTEMCTL, 'kill', '--signal=SIGKILL', unit], check=False)
+        run([SYSTEMCTL, 'disable', '--now', '--quiet', unit], check=False)
+        run([SYSTEMCTL, 'reset-failed', unit], check=False)
+    for path in (UNITS / unit_of(user), ETC / (user + '.json'), ETC / (user + '.env')):
+        path.unlink(missing_ok=True)
+    group = UNITS / ('cloudpanel-%s.slice' % user)          # PHP uses the same name for its own
+    if group.is_file() and group.read_text().startswith(MANAGED):
+        group.unlink()
+        run([SYSTEMCTL, 'stop', group.name], check=False)
+    run([SYSTEMCTL, 'daemon-reload'])
+
+
+def first_settings(site_id, runtime):
+    if runtime == 'dotnet':                                 # the project decides about the rest
+        psql("INSERT INTO site_dotnet_apps(site_id,port) VALUES('%s',%d) ON CONFLICT DO NOTHING;" % (UUID(site_id), free_port(site_id)))
+        return
+    wanted = psql("SELECT runtime_version FROM sites WHERE id='%s';" % UUID(site_id)).strip()
+    if runtime == 'python':
+        version = wanted if wanted in py.installed(str(PYTHON)) else default_python()
+        psql("INSERT INTO site_python_apps(site_id,version,port) VALUES('%s','%s',%d) ON CONFLICT DO NOTHING;"
+             % (UUID(site_id), version, free_port(site_id)))
+        return
+    major = int(wanted) if wanted.isdigit() and int(wanted) in installed() else default_major()
+    psql("INSERT INTO site_node_apps(site_id,node_major,port) VALUES('%s',%d,%d) ON CONFLICT DO NOTHING;"
+         % (UUID(site_id), major, free_port(site_id)))
+
+
+def starter_files(site):
+    if site['runtime'] == 'dotnet':                         # would have to be compiled first
+        return {}
+    page = site_pages.new_site(site['domain'])
+    if site['runtime'] == 'python':
+        return {'app.py': py.STARTER, 'welcome.html': page}
+    return {'server.js': STARTER, 'welcome.html': page, 'package.json': json.dumps(
+        {'name': 'app', 'private': True, 'scripts': {'start': 'node server.js'}}, indent=2) + '\n'}
+
+
+def starter(site):
+    """A page that says what to do next, only into an empty folder."""
+    def put_files():
+        have = [name for name in os.listdir(site['project']) if not name.startswith('.')]
+        if have:
+            return False
+        for name, text in starter_files(site).items():
+            with open(site['project'] + '/' + name, 'x') as handle:
+                handle.write(text)
+        return True
+    return as_site(site, put_files)
+
+
+def setup(site_id):
+    """A site that has no application yet (new, or from the container days)."""
+    row = load_row(site_id)
+    if row['state'] not in ('provisioning', 'ready'):
+        raise TaskError('not_available', 'Site hazır değil')
+    if row['major'] is None:
+        first_settings(row['site'], row['runtime'])
+        row = load_row(site_id)
+    site = complete(row)
+    open_folder(site)
+    starter(site)
+    container = 'katman-' + UUID(site['site']).hex
+    if run(['/usr/bin/docker', 'container', 'inspect', container], check=False).returncode == 0:
+        run(['/usr/bin/docker', 'rm', '-f', container])
+    ports = json.loads(PORTS.read_text()) if PORTS.is_file() else {}
+    apply_site(dict(site, active=True))
+    publish_ports({**ports, site['user']: site['port']})
+    return {'status': 'ok', 'port': site['port'], 'version': full_version(site)}
+
+
+def sync():
+    rows = json.loads(psql("SELECT coalesce(json_agg(%s ORDER BY s.domain),'[]')%s AND s.state<>'deleting';" % (ROW, FROM)) or '[]')
+    known, ports, failed = set(), {}, []
+    for row in rows:
+        user = 'ks' + UUID(row['site']).hex[:18]
+        known.add(user)
+        if row['port']:
+            ports[user] = row['port']
+        if row['state'] != 'ready':
+            continue                                        # being created: setup does it
+        try:
+            if row['major'] is None:
+                ports[user] = setup(row['site'])['port']
+            else:
+                apply_site(complete(row))
+        except (TaskError, rules.NodeError, OSError, subprocess.SubprocessError, sqlite3.Error) as error:
+            failed.append({'site': row['site'], 'message': getattr(error, 'message', None) or str(error)[:300]})
+    for path in list(UNITS.glob('katman-node-ks*.service')) + list(ETC.glob('ks*.json')):
+        user = path.stem.removeprefix('katman-node-')
+        if USER_RE.match(user) and user not in known:
+            forget(user)
+    if known or PORTS.is_file():
+        ETC.mkdir(mode=0o711, exist_ok=True)
+        publish_ports(ports)
+    if STATE.is_dir():
+        ids = {row['site'] for row in rows}
+        for path in STATE.iterdir():
+            if path.is_dir() and path.name not in ids:
+                shutil.rmtree(path)
+    return {'status': 'ok', 'apps': len(rows), 'failed': failed}
+
+
+# -- what runs now ----------------------------------------------------------
+
+def measure(users):
+    """{user: {active, memory, cpu}} from the control groups."""
+    if not users:
+        return {}
+    raw = run([SYSTEMCTL, 'show', '-p', 'Id,ActiveState,ControlGroup'] + [unit_of(u) for u in users], check=False).stdout.decode()
+    out, groups = {}, {}
+    for block in raw.strip().split('\n\n'):
+        info = dict(line.split('=', 1) for line in block.splitlines() if '=' in line)
+        user = info.get('Id', '')[len('katman-node-'):-len('.service')]
+        out[user] = {'active': info.get('ActiveState') in ('active', 'activating', 'reloading'), 'memory': None, 'cpu': None}
+        if info.get('ControlGroup'):
+            groups[user] = Path('/sys/fs/cgroup') / info['ControlGroup'].lstrip('/')
+
+    def used(group):
+        found = re.search(r'^usage_usec (\d+)', (group / 'cpu.stat').read_text(), re.M)
+        return int(found[1]), time.monotonic()
+    first = {}
+    for user, group in groups.items():
+        try:
+            cache = re.search(r'^inactive_file (\d+)', (group / 'memory.stat').read_text(), re.M)
+            out[user]['memory'] = max(0, int((group / 'memory.current').read_text()) - int(cache[1] if cache else 0))
+            first[user] = used(group)
+        except (OSError, ValueError, TypeError):
+            continue
+    if first:
+        time.sleep(0.4)
+    for user, (usage, moment) in first.items():
+        try:
+            now, later = used(groups[user])
+            out[user]['cpu'] = round((now - usage) / (later - moment) / 10000, 1)
+        except (OSError, TypeError, ZeroDivisionError):
+            continue
+    return out
+
+
+def pm2_state(user):
+    """The file the site's PM2 writes; nothing in it is trusted."""
+    try:
+        fd = os.open(LIVE / user / 'status.json', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb') as handle:
+            data = json.loads(handle.read(65536)) if stat.S_ISREG(os.fstat(handle.fileno()).st_mode) else {}
+        items = data.get('processes')
+        return [{key: item.get(key) if type(item.get(key)) in (int, float) else None
+                 for key in ('id', 'pid', 'restarts', 'since', 'exit')}
+                | {'online': item.get('state') == 'online'} for item in items[:16]]
+    except (OSError, ValueError, AttributeError, TypeError, RecursionError):
+        return []
+
+
+def verdict(site, active, processes, ports):
+    """stopped | starting | running | crashing | no_port"""
+    if not site['enabled'] or not site['active']:
+        return 'stopped'
+    if not active or not processes:
+        return 'starting'
+    now = time.time()
+    online = [item for item in processes if item['online']]
+    age = max((now - (item['since'] or now) for item in online), default=0)
+    if not online or (age < 20 and any((item['restarts'] or 0) > 2 for item in processes)):
+        return 'crashing'
+    if any(port == site['port'] and reachable(address) for port, address in ports):
+        return 'running'
+    return 'starting' if age < 20 else 'no_port'
+
+
+def live(site, measured, sockets):
+    info = measured.get(site['user']) or {}
+    processes = pm2_state(site['user']) if info.get('active') else []
+    ports = [(port, address) for port, address, uid in sockets if uid == site['uid']]
+    return {'state': verdict(site, info.get('active'), processes, ports), 'processes': processes,
+            'memory': info.get('memory'), 'cpu': info.get('cpu'),
+            'listening': sorted({port for port, address in ports if reachable(address)} - {site['port']})[:5]}
+
+
+def read_log(site, which, limit=200_000):
+    path = '/home/%s/.pm2/logs/%s.log' % (site['user'], 'error' if which == 'error' else 'out')
+
+    def tail():
+        try:
+            with open(path, 'rb') as handle:
+                size = handle.seek(0, 2)
+                handle.seek(max(0, size - limit))
+                return {'text': handle.read(limit).decode('utf-8', 'replace'), 'size': size}
+        except OSError:
+            return {'text': '', 'size': 0}
+    out = as_site(site, tail)
+    return {'text': clean(out['text'].encode()).decode(), 'size': out['size']}
+
+
+def status(payload):
+    site_id = str(UUID(str(payload.get('site'))))
+    site = load_site(site_id, active=False)
+    out = {'status': 'ok', 'run': read_run(site_id), 'site_active': site['active'],
+           **live(site, measure([site['user']]), listeners())}
+    out['version'] = full_version(site)
+    if site['runtime'] == 'dotnet':
+        out.update(wanted=site['major'], sdk=net.sdk(str(DOTNET)))
+    if out['state'] in ('crashing', 'no_port'):
+        for which in ('error', 'out'):
+            text = read_log(site, which, 8000)['text'].strip()
+            if text:
+                out['tail'] = '\n'.join(text.splitlines()[-25:])
+                break
+    if payload.get('full'):
+        rank = {'node': int, 'python': py.order, 'dotnet': net.order}[site['runtime']]
+        out.update(folders=folders(site), majors=sorted(available(site['runtime']), key=rank, reverse=True), project=site['project'])
+    return out
+
+
+def overview(payload=None):
+    runtime = (payload or {}).get('runtime')
+    runtime = runtime if runtime in APPS else 'node'
+    rows = json.loads(psql("SELECT coalesce(json_agg(%s ORDER BY s.domain),'[]')%s AND coalesce(a.site_id,p.site_id,n.site_id) IS NOT NULL"
+                           " AND s.kind='%s' AND s.state='ready';" % (ROW, FROM, runtime)) or '[]')
+    sites = []
+    for row in rows:
+        try:
+            sites.append(complete(row))
+        except TaskError:
+            continue
+    measured, sockets = measure([site['user'] for site in sites]), listeners()
+    return {'status': 'ok', 'apps': [
+        {'site': site['site'], 'version': full_version(site),
+         **live(site, measured, sockets)} for site in sites]}
+
+
+# -- code from Git ----------------------------------------------------------
+
+def unpack(site):
+    """source.tar of cloudpanel-git into the project folder. Files of the last
+    deployment that the repository no longer has are removed; uploads, .env and
+    node_modules stay."""
+    path = state_dir(site['site'])
+    try:
+        old = json.loads((path / 'git-files.json').read_bytes())
+    except (OSError, ValueError):
+        old = []
+    source = open(path / 'source.tar', 'rb')                # opened as root, read as the site
+    first = {name: text for name, text in starter_files(site).items() if name != 'package.json'}
+
+    def work():
+        os.umask(0o022)
+        base, names = site['project'], []
+        with tarfile.open(fileobj=source, mode='r:') as archive:
+            for member in archive:
+                parts = member.name.split('/')
+                if not member.isfile() or any(part in ('', '.', '..') for part in parts) or parts[0] == '.well-known':
+                    continue
+                target = base + '/' + member.name
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                with open(target + '.katman-new', 'wb') as handle:
+                    shutil.copyfileobj(archive.extractfile(member), handle)
+                os.replace(target + '.katman-new', target)
+                names.append(member.name)
+        gone = set(old) - set(names)
+        for name, text in first.items():
+            if name not in names and os.path.isfile(base + '/' + name) and open(base + '/' + name, 'rb').read(65536) == text.encode():
+                gone.add(name)
+        for name in gone:
+            try:
+                os.unlink(base + '/' + name)
+                parent = os.path.dirname(name)
+                while parent:
+                    os.rmdir(base + '/' + parent)
+                    parent = os.path.dirname(parent)
+            except OSError:
+                continue                                    # already gone, or the folder is in use
+        return names
+    try:
+        names = as_site(site, work, 300)
+    finally:
+        source.close()
+    write(path / 'git-files.json', json.dumps(names).encode())
+    (path / 'source.tar').unlink()
+    return len(names)
+
+
+# -- package manager jobs ---------------------------------------------------
+
+def read_run(site_id):
+    path = STATE / site_id
+    try:
+        out = json.loads((path / 'run.json').read_bytes())
+    except (OSError, ValueError):
+        return None
+    if out.get('status') == 'running' and not unit_active('katman-noderun-ks%s.service' % UUID(site_id).hex[:18]):
+        out.update(status='failed', reason='interrupted')
+    try:
+        out['output'] = (path / 'run.log').read_bytes().decode('utf-8', 'replace')
+    except OSError:
+        out['output'] = ''
+    return out
+
+
+def build_check(info, action):
+    if info is None:
+        raise TaskError('no_project', 'Bu klasörde .NET projesi yok. Önce dosyalarınızı yükleyin')
+    if info['source']:
+        if info['problem']:
+            raise TaskError('no_project', net.PROBLEMS[info['problem']])
+        tools = net.sdk(str(DOTNET))
+        if not tools:
+            raise TaskError('no_version', 'Kaynak koddan derlemek için sunucuda derleme aracı (SDK) kurulu olmalı. Süper yönetici Sunucu '
+                                          'Yönetimi › .NET sayfasından kurabilir; ya da projeyi derleyip hazır dosyaları yükleyin')
+        if info['target'] and net.order(info['target']) > net.order(tools):
+            raise TaskError('no_version', 'Proje .NET %s ile yazılmış, sunucudaki derleme aracı %s; önce onu güncelleyin' % (info['target'], tools))
+        if action == 'deploy':
+            need_dotnet(info['target'])
+
+
+def shell_line(site, action, value='', dev=False):
+    info = package(site)
+    if site['runtime'] == 'python':
+        if info is None and action != 'command':
+            raise TaskError('no_project', 'Bu klasörde Python dosyası yok. Önce projenizi yükleyin')
+        if action == 'script' and not info['django']:
+            raise TaskError('no_project', 'Bu klasörde manage.py yok')
+        return py.shell_action(site['major'], action, value or '', info, site['kind'])
+    if site['runtime'] == 'dotnet':
+        if action not in ('command', 'deploy', 'install', 'add', 'update', 'remove'):
+            raise TaskError('invalid', 'İşlem geçersiz')
+        if action != 'command':
+            build_check(info, action)
+        return net.shell_action(action, value or '', info)
+    if info is None and action != 'command':
+        raise TaskError('no_project', 'Bu klasörde package.json yok. Önce projenizi yükleyin')
+    has_build = bool(info) and any(name == 'build' for name, _ in info['scripts'])
+    return rules.shell_action(site['manager'], action, value or '', dev is True, has_build)
+
+
+def deploy(payload):
+    """Code that cloudpanel-git fetched: unpack, install, build, restart."""
+    return job({'site': payload.get('site'), 'action': 'git'})
+
+
+def job(payload):
+    site = load_site(payload.get('site'))
+    action = payload.get('action')
+    if action in ('deploy', 'install') and site['runtime'] == 'python':
+        site = settle_start(site)
+    line, text = (None, 'Git') if action == 'git' else shell_line(site, action, payload.get('value'), payload.get('dev'))
+    if unit_active('katman-noderun-%s.service' % site['user']):
+        raise TaskError('busy', 'Bu sitede bir işlem zaten çalışıyor')
+    path = state_dir(site['site'])
+    write(path / 'run.log', b'')
+    (path / 'stopped').unlink(missing_ok=True)
+    write(path / 'run.json', json.dumps({'status': 'running', 'action': action, 'text': text, 'line': line,
+                                         'started_at': int(time.time())}).encode())
+    run([SYSTEMCTL, 'reset-failed', 'katman-noderun-%s.service' % site['user']], check=False)
+    run(['/usr/bin/systemd-run', '--quiet', '--collect', '--unit=katman-noderun-' + site['user'],
+         '--property=CPUWeight=50', SELF, 'exec', site['site']])
+    return {'status': 'ok'}
+
+
+def quoted_env(values):
+    """EnvironmentFile text. Values never go on a command line: any local user
+    can read those."""
+    def quote(value):
+        for char in '\\"$`':
+            value = value.replace(char, '\\' + char)
+        return '"%s"' % value
+    return ''.join('%s=%s\n' % (key, quote(value)) for key, value in values.items())
+
+
+def command(site, unit, line):
+    """systemd-run argv for one shell line as the site, outside PM2."""
+    folder = runtime_bin(site)
+    LIVE.mkdir(mode=0o755, exist_ok=True)
+    secret = LIVE / (unit + '.env')
+    put(secret, quoted_env({**environment(site, folder), **rules.parse_env(variables(site['user'])),
+                            **port_variables(site)}), 0o600)
+    out = ['/usr/bin/systemd-run', '--quiet', '--wait', '--pipe', '--unit=' + unit, '--expand-environment=no',
+           '-p', 'EnvironmentFile=%s' % secret, '-p', 'RuntimeMaxSec=%d' % COMMAND_SECONDS,
+           '-p', 'MemoryMax=%dM' % COMMAND_MB, '-p', 'TasksMax=600', '-p', 'TimeoutStopSec=10', '-p', 'CPUWeight=50']
+    for key, value in sandbox(site):
+        out += ['-p', '%s=%s' % (key, value)]
+    return out + ['--', '/bin/bash', '-c', line], secret
+
+
+def supervise(site_id):
+    site = load_site(site_id)
+    path = state_dir(site['site'])
+    info = json.loads((path / 'run.json').read_bytes())
+    unit = 'katman-nodecmd-' + site['user']
+    log, result, code, secret = b'', 'failed', None, None
+    try:
+        run([SYSTEMCTL, 'reset-failed', unit + '.service'], check=False)
+        if info['action'] == 'git':
+            try:
+                count = unpack(site)
+                site = settle_start(site)
+                info['line'], info['text'] = shell_line(site, 'deploy')
+            except (TaskError, OSError, tarfile.TarError) as error:
+                log = (getattr(error, 'message', None) or 'Kod klasöre açılamadı: ' + type(error).__name__).encode() + b'\n'
+                return {'status': 'ok'}
+            log = ('Git: %d dosya alındı.\n' % count).encode()
+            write(path / 'run.log', log)
+            write(path / 'run.json', json.dumps(info).encode())
+        argv, secret = command(site, unit, info['line'])
+        process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                   env=tasks.ENV, cwd='/')
+        written = 0.0
+        while True:
+            chunk = os.read(process.stdout.fileno(), 65536)
+            if not chunk:
+                break
+            log = (log + chunk)[-tasks.LOG_BYTES:]
+            if time.monotonic() - written > 1:
+                write(path / 'run.log', clean(log))
+                written = time.monotonic()
+        code = process.wait()
+        result = run([SYSTEMCTL, 'show', '-p', 'Result', '--value', unit + '.service'], check=False).stdout.decode().strip()
+        run([SYSTEMCTL, 'reset-failed', unit + '.service'], check=False)
+        try:
+            if code == 0 and info['action'] == 'deploy' and not site['enabled']:
+                # The button says "install and start"; a Git push leaves a stopped application stopped.
+                runnable(settle_start(site))
+                psql("UPDATE %s SET enabled=true,updated_at=now() WHERE site_id='%s';" % (APPS[site['runtime']][0], UUID(site['site'])))
+                site = dict(site, enabled=True)
+            if code == 0 and info['action'] in ('deploy', 'git') and site['enabled']:
+                restart({'site': site['site']})
+        except TaskError as error:                          # built, but it does not start
+            log, code = log + ('\n' + error.message + '\n').encode(), 1
+    finally:
+        if secret:
+            secret.unlink(missing_ok=True)
+        if (path / 'stopped').exists():
+            result, code = 'signal', None
+        write(path / 'run.log', clean(log))
+        info.update(status='ok' if code == 0 else 'failed', exit=code, finished_at=int(time.time()),
+                    reason=result if result in ('timeout', 'oom-kill', 'signal') else None)
+        if code and site['runtime'] == 'python':
+            info['hint'] = py.hint(log.decode('utf-8', 'replace'))
+        write(path / 'run.json', json.dumps(info).encode())
+    return {'status': 'ok'}
+
+
+def cancel(payload):
+    site = load_site(payload.get('site'), active=False)
+    (state_dir(site['site']) / 'stopped').touch()
+    run([SYSTEMCTL, 'stop', 'katman-nodecmd-%s.service' % site['user']], check=False)
+    return {'status': 'ok'}
+
+
+def cron(site_id, line):
+    """One scheduled command, waited for (cloudpanel-cron)."""
+    site = load_site(site_id)
+    unit = 'katman-nodecron-%s-%d' % (site['user'], os.getpid())
+    argv, secret = command(site, unit, rules.clean_command(line))
+    argv[argv.index('RuntimeMaxSec=%d' % COMMAND_SECONDS)] = 'RuntimeMaxSec=%d' % CRON_SECONDS
+    try:
+        done = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              env=tasks.ENV, cwd='/', timeout=CRON_SECONDS + 60, check=False)
+    finally:
+        secret.unlink(missing_ok=True)
+        run([SYSTEMCTL, 'reset-failed', unit + '.service'], check=False)
+    return {'status': 'ok', 'exit': done.returncode, 'output': clean(done.stdout[-20000:]).decode()}
+
+
+# -- requests of the API ----------------------------------------------------
+
+def restart(payload):
+    site = load_site(payload.get('site'))
+    unit = unit_of(site['user'])
+    if not site['enabled']:
+        raise TaskError('stopped', 'Uygulama durdurulmuş; önce başlatın')
+    site = settle_start(site)
+    runnable(site)
+    if locked(lambda: apply_site(site)):                    # another start command
+        return {'status': 'ok'}
+    # Copies are replaced one after the other, visitors notice nothing.
+    verb = 'reload' if site['instances'] > 1 and unit_active(unit) else 'restart'
+    run([SYSTEMCTL, 'reset-failed', unit], check=False)
+    run([SYSTEMCTL, verb, unit])
+    return {'status': 'ok'}
+
+
+def modules(payload):
+    site = load_site(payload.get('site'), active=False)
+    folder = site['project'] + site['folder']
+    if site['runtime'] == 'python':
+        found = as_site(site, lambda: py.modules(folder))
+        return {'status': 'ok', 'project': found is not None, 'modules': found or []}
+    if site['runtime'] == 'dotnet':
+        found = as_site(site, lambda: net.modules(site['project'], site['folder']))
+        return {'status': 'ok', 'project': found is not None, 'modules': found or []}
+
+    def look():
+        data = read_json(folder + '/package.json')
+        if data is None:
+            return None
+        out = []
+        for key, dev in (('dependencies', False), ('devDependencies', True)):
+            wanted = data.get(key) if isinstance(data.get(key), dict) else {}
+            for name, spec in sorted(wanted.items())[:400]:
+                if not isinstance(name, str) or not rules.PACKAGE_RE.match(name) or '..' in name:
+                    continue
+                have = read_json(folder + '/node_modules/' + name + '/package.json') or {}
+                license_ = have.get('license')
+                out.append({'name': name, 'wanted': str(spec)[:80], 'dev': dev, 'version': str(have.get('version') or '')[:40] or None,
+                            'license': license_[:40] if isinstance(license_, str) else None,
+                            'about': str(have.get('description') or '')[:200]})
+        return out
+    found = as_site(site, look)
+    return {'status': 'ok', 'project': found is not None, 'modules': found or []}
+
+
+def read_env(payload):
+    site = complete(load_row(payload.get('site')))
+    text = variables(site['user'])
+
+    def own_files():
+        base = site['project'] + (site['folder'] or '')
+        return [name for name in ('.env', '.env.local', '.env.production') if os.path.isfile(base + '/' + name)]
+    return {'status': 'ok', 'text': text, 'files': as_site(site, own_files)}
+
+
+def save_env(payload):
+    site = complete(load_row(payload.get('site')))
+    text = str(payload.get('text') or '').replace('\r\n', '\n')
+    rules.parse_env(text, net.RESERVED if site['runtime'] == 'dotnet' else rules.RESERVED)
+    ETC.mkdir(mode=0o711, exist_ok=True)
+    put(ETC / (site['user'] + '.env'), text, 0o600)
+    return apply({'site': site['site']})
+
+
+def logs(payload):
+    return {'status': 'ok', **read_log(load_site(payload.get('site'), active=False), payload.get('which'))}
+
+
+def clear_logs(payload):
+    site = load_site(payload.get('site'), active=False)
+
+    def empty():
+        for name in ('out.log', 'error.log'):
+            path = '/home/%s/.pm2/logs/%s' % (site['user'], name)
+            if os.path.isfile(path):
+                os.truncate(path, 0)
+            if os.path.isfile(path + '.1'):
+                os.unlink(path + '.1')
+        return True
+    as_site(site, empty)
+    return {'status': 'ok'}
+
+
+def apply(payload):
+    """The settings of one site were changed."""
+    site_id = str(UUID(str(payload.get('site'))))
+    site = settle_start(complete(load_row(site_id)))
+    if site['enabled']:
+        runnable(site)
+    out = locked(sync)
+    mine = next((item['message'] for item in out['failed'] if item['site'] == site_id), None)
+    if mine:
+        raise TaskError('failed', mine)
+    return {'status': 'ok'}
+
+
+def locked(work):
+    fd = os.open(LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return work()
+    finally:
+        os.close(fd)
+
+
+VERBS = {'apply': apply, 'status': status, 'overview': overview, 'versions': versions, 'version': version_job,
+         'port': check_port, 'run': job, 'deploy': deploy, 'cancel': cancel, 'restart': restart, 'modules': modules, 'env': read_env,
+         'env-save': save_env, 'logs': logs, 'logs-clear': clear_logs}
+
+
+def main(argv):
+    try:
+        if os.geteuid() != 0:
+            raise TaskError('not_root', 'must run as root')
+        if argv == ['sync']:
+            run([SITE_TYPE, 'recover'], check=False, timeout=240)    # a type change that a crash cut in half
+            result = locked(sync)
+        elif argv == ['ensure']:
+            result = locked(ensure)
+        elif len(argv) == 2 and argv[0] == 'setup':
+            result = locked(lambda: setup(argv[1]))
+        elif len(argv) == 2 and argv[0] == 'exec':
+            result = supervise(argv[1])
+        elif len(argv) == 2 and argv[0] == 'cron':
+            result = cron(argv[1], sys.stdin.read(4096))
+        elif len(argv) == 4 and argv[0] == 'version-exec':
+            result = version_exec(*argv[1:])
+        elif len(argv) == 1 and argv[0] in VERBS:
+            payload = json.loads(sys.stdin.buffer.read(65536) or b'{}')
+            result = VERBS[argv[0]](payload if isinstance(payload, dict) else {})
+        else:
+            print(__doc__.strip())
+            return 2
+    except TaskError as error:
+        result = {'status': 'error', 'code': error.code, 'message': error.message}
+    except rules.NodeError as error:
+        result = {'status': 'error', 'code': 'invalid', 'message': str(error)}
+    except Exception as error:  # noqa: BLE001 - always one JSON line
+        result = {'status': 'error', 'code': 'internal', 'message': type(error).__name__ + ': ' + str(error)[:200]}
+    print(json.dumps(result, sort_keys=True))
+    return 0 if result.get('status') == 'ok' else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

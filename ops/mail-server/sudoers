@@ -1,0 +1,27 @@
+# Local mail stack helper. Every verb takes JSON on stdin -- never argv -- so
+# the sudoers surface is one anchored line per verb with no wildcard arguments.
+# The helper revalidates domains, local parts, quotas and modes itself.
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-mail-helper ^apply-config$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-mail-helper ^sync-maps$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-mail-helper ^service-state$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-mail-helper ^status$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-mail-helper ^dkim-generate$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-mail-helper ^dkim-rotate$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-mail-helper ^mailbox-set$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-mail-helper ^mailbox-delete$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-mail-helper ^domain-apply$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-mail-helper ^domain-delete$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-mail-helper ^forwarder-apply$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-mail-helper ^autoresponder-apply$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-mail-helper ^autoresponder-delete$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-mail-helper ^webmail-apply$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-mail-helper ^spam-apply$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-mail-helper ^quota-report$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-mail-helper ^dkim-expire$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-mail-helper ^reconcile$
+# Queue and delivery log (admin queue view, per-domain delivery log). The
+# helper revalidates the queue id (a single id only) and the domain list.
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-mail-helper ^queue-list$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-mail-helper ^queue-action$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-mail-helper ^log-query$
+controlapi ALL=(root) NOPASSWD: /usr/local/sbin/cloudpanel-mail-helper ^names-apply$

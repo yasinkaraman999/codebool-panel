@@ -1,0 +1,13 @@
+[Unit]
+Description=Renew site certificates that were issued over DNS-01
+After=network-online.target nginx.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/cloudpanel-domain-ssl renew
+StandardInput=null
+Nice=10
+MemoryMax=256M
+TimeoutStartSec=3600
+UMask=0077

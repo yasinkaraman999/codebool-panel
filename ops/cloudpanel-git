@@ -1,0 +1,814 @@
+#!/usr/bin/python3 -I
+"""Root Git fetch/build adapter for the control panel.
+
+One verb, one canonical UUID, JSON on stdin, JSON on stdout:
+
+    cloudpanel-git fetch <release-uuid>
+
+The helper revalidates every field of the request, fetches the repository
+through the provider API (token auth, header delivered via a ``curl --config``
+file) or through ``git`` over HTTPS/SSH (deploy key), runs at most one
+allow-listed build argv array as the site user, then writes the *same*
+canonical artifact format the release pipeline already consumes to
+``/var/lib/cloudpanel-control/sources/<release>.json``.
+
+Guarantees:
+
+* the access token never appears on argv or in a log line; the root process
+  reads a controlapi-owned 0600 file whose path is the only thing crossing
+  stdin,
+* no shell is used anywhere; ``git`` and build commands receive argv arrays,
+* symlinks, hard links, special files, path traversal, ``.git`` content and
+  every size/file-count cap are enforced before an artifact is written,
+* the artifact is chowned to the unprivileged control API user and written
+  atomically with ``O_NOFOLLOW``,
+* one non-blocking per-site lock serializes fetch/build/artifact publication.
+"""
+import fcntl
+import hashlib
+import importlib.util
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import resource
+import secrets
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+
+MAX_ARCHIVE = 36 * 1024 * 1024
+MAX_TOTAL = 24 * 1024 * 1024
+MAX_FILE = 8 * 1024 * 1024
+MAX_FILES = 1500
+MAX_DEPTH = 16
+MAX_PATH = 240
+MAX_SPEC = 64 * 1024
+FETCH_TIMEOUT = 90
+BUILD_TIMEOUT = 300
+TOTAL_DEADLINE = 480
+# A Node.js or Python project is unpacked into the site's own folder, never kept as JSON.
+NODE_LIMITS = {'MAX_ARCHIVE': 150 * 1024 * 1024, 'MAX_TOTAL': 200 * 1024 * 1024,
+               'MAX_FILE': 50 * 1024 * 1024, 'MAX_FILES': 10000}
+NODE_STATE = Path(os.getenv('CLOUDPANEL_GIT_NODE_STATE', '/var/lib/katman-node'))
+SPOOL = Path(os.getenv('CLOUDPANEL_GIT_SPOOL', '/var/lib/cloudpanel-control/sources'))
+WORKROOT = Path(os.getenv('CLOUDPANEL_GIT_WORK', '/var/lib/cloudpanel-control/git-work'))
+SECRET_ROOT = Path(os.getenv('CLOUDPANEL_GIT_SECRET_ROOT',
+                             '/var/lib/cloudpanel-control/git-secrets'))
+LOCK_DIR = Path(os.getenv('CLOUDPANEL_GIT_LOCK_DIR', '/run/lock'))
+API_DIR = Path(os.getenv('CLOUDPANEL_API_DIR', '/opt/cloudpanel-control/api'))
+CONTROL_USER = os.getenv('CLOUDPANEL_GIT_CONTROL_USER', 'controlapi')
+CONTROL_UID = os.getenv('CLOUDPANEL_GIT_CONTROL_UID')
+CONTROL_GID = os.getenv('CLOUDPANEL_GIT_CONTROL_GID')
+NO_RUNUSER = os.getenv('CLOUDPANEL_GIT_NO_RUNUSER') == '1'
+ENV = {'PATH': '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C.UTF-8', 'HOME': '/nonexistent'}
+
+PROVIDERS = ('github', 'gitlab')
+AUTH_MODES = ('none', 'token', 'deploy_key')
+KINDS = ('php', 'node', 'python', 'dotnet')
+PROVIDER_HOST = {'github': 'github.com', 'gitlab': 'gitlab.com'}
+BUILD_ALLOWED = frozenset({'npm', 'pnpm', 'yarn', 'composer', 'pip', 'dotnet'})
+UUID_RE = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
+SITE_USER_RE = re.compile(r'^ks[0-9a-f]{18}$')
+SEGMENT_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$')
+CHECKOUT_RE = re.compile(r'^[A-Za-z0-9_@%+=:,./-]{1,200}$')
+SHA_RE = re.compile(r'^[0-9a-f]{7,40}$')
+FORBIDDEN = {'.', '..', '.git', '.hg', '.svn'}
+
+
+class GitError(Exception):
+    pass
+
+
+def redact(text):
+    value = str(text or '')
+    value = re.sub(r'\x1b\[[0-9;]*[A-Za-z]', '', value)
+    value = ''.join(char for char in value if char in '\n\t' or ord(char) >= 32)
+    value = re.sub(r'https?://[^\s/@]+:[^\s/@]+@', 'https://[redacted]@', value)
+    value = re.sub(r'(?i)(token|password|secret|authorization|private[_-]?key)[=: ]+[^\s]+',
+                   r'\1=[redacted]', value)
+    return value[:65536]
+
+
+# --------------------------------------------------------------- validation
+
+def normalize_repo(provider, value):
+    if provider not in PROVIDERS or not isinstance(value, str):
+        raise GitError('Invalid repository')
+    value = value.strip()
+    if not 10 <= len(value) <= 300 or any(ord(c) < 33 or ord(c) == 127 for c in value):
+        raise GitError('Invalid repository')
+    if '\\' in value or '%' in value or value.count('@') > 1:
+        raise GitError('Invalid repository')
+    from urllib.parse import urlsplit
+    parts = urlsplit(value)
+    host = PROVIDER_HOST[provider]
+    if parts.scheme != 'https' or parts.netloc != host or parts.hostname != host:
+        raise GitError('Invalid repository host')
+    if parts.username or parts.password or parts.port or parts.query or parts.fragment:
+        raise GitError('Invalid repository URL')
+    path = parts.path.strip('/')
+    if path.lower().endswith('.git'):
+        path = path[:-4]
+    segments = path.split('/') if path else []
+    if provider == 'github':
+        if len(segments) != 2:
+            raise GitError('Invalid GitHub repository path')
+    elif not 1 <= len(segments) <= 20 or len(path) > 200:
+        raise GitError('Invalid GitLab repository path')
+    for segment in segments:
+        if not SEGMENT_RE.fullmatch(segment) or segment in FORBIDDEN:
+            raise GitError('Invalid repository segment')
+    return 'https://' + host + '/' + '/'.join(segments)
+
+
+def validate_ref(value):
+    if not isinstance(value, str):
+        raise GitError('Invalid ref')
+    value = value.strip()
+    if SHA_RE.fullmatch(value):
+        return value
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_./-]{0,99}', value) \
+            or '..' in value or '//' in value or value.endswith(('/', '.lock', '.')):
+        raise GitError('Invalid ref')
+    return value
+
+
+def validate_build_cmd(value):
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple)):
+        if not value:
+            return []
+        if all(isinstance(item, str) for item in value):
+            commands = [value]
+        elif all(isinstance(item, (list, tuple)) for item in value):
+            commands = list(value)
+        else:
+            raise GitError('Build command must be an argv array')
+    else:
+        raise GitError('Build command must be an argv array')
+    result = []
+    for command in commands:
+        if not command or len(command) > 32:
+            raise GitError('Invalid build command length')
+        argv = []
+        for item in command:
+            if not isinstance(item, str) or not 1 <= len(item) <= 200:
+                raise GitError('Invalid build argument')
+            if any(ord(c) < 32 or ord(c) == 127 for c in item):
+                raise GitError('Invalid build argument')
+            if item.startswith('/') or item.startswith('~') or '..' in item or '\\' in item:
+                raise GitError('Build path must stay inside the workspace')
+            if not CHECKOUT_RE.fullmatch(item):
+                raise GitError('Unsupported build argument')
+            argv.append(item)
+        if argv[0] not in BUILD_ALLOWED:
+            raise GitError('Build command is not allow-listed')
+        result.append(argv)
+    return result
+
+
+def repo_segments(provider, repo_url):
+    path = normalize_repo(provider, repo_url).split(PROVIDER_HOST[provider] + '/', 1)[1]
+    return path.split('/')
+
+
+def safe_rel(name):
+    if not isinstance(name, str) or not 1 <= len(name) <= MAX_PATH:
+        raise GitError('Unsafe source path')
+    parts = name.split('/')
+    if len(parts) > MAX_DEPTH:
+        raise GitError('Source path depth exceeded')
+    for part in parts:
+        if part in FORBIDDEN or part in ('', '.', '..') or part.endswith((' ', '.')):
+            raise GitError('Unsafe source path')
+        if any(ord(c) < 32 or ord(c) == 127 for c in part):
+            raise GitError('Unsafe source path')
+    return parts
+
+
+def control_identity():
+    if CONTROL_UID:
+        uid = int(CONTROL_UID)
+        gid = int(CONTROL_GID or uid)
+        return uid, gid
+    try:
+        account = pwd.getpwnam(CONTROL_USER)
+        return account.pw_uid, account.pw_gid
+    except KeyError:
+        if os.geteuid() != 0:
+            return os.getuid(), os.getgid()
+        raise GitError('Control API account is missing')
+
+
+def check_secret_file(path, label):
+    if not isinstance(path, str) or len(path) > 300:
+        raise GitError('Invalid %s path' % label)
+    target = Path(path)
+    try:
+        resolved = target.resolve(strict=True)
+        root = SECRET_ROOT.resolve(strict=True)
+    except OSError:
+        raise GitError('%s file is missing' % label)
+    if root not in resolved.parents:
+        raise GitError('%s path is outside the secret directory' % label)
+    info = target.lstat()
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        raise GitError('%s file is not a regular file' % label)
+    if info.st_mode & 0o077:
+        raise GitError('%s file permissions are too open' % label)
+    uid, _gid = control_identity()
+    if info.st_uid != uid:
+        raise GitError('%s file owner is not the control API account' % label)
+    return target
+
+
+def validate_spec(raw):
+    if not isinstance(raw, dict):
+        raise GitError('Invalid request')
+    fields = {'release_id', 'site_id', 'kind', 'provider', 'repo_url', 'branch',
+              'ref', 'auth', 'build_cmd'}
+    if not fields <= set(raw) or set(raw) - (fields | {'token_path', 'deploy_key_path'}):
+        raise GitError('Invalid request fields')
+    if not UUID_RE.fullmatch(str(raw['release_id'])) or not UUID_RE.fullmatch(str(raw['site_id'])):
+        raise GitError('Invalid release or site id')
+    if raw['kind'] not in KINDS:
+        raise GitError('Unsupported runtime')
+    provider = raw['provider']
+    if provider not in PROVIDERS:
+        raise GitError('Unsupported provider')
+    repo_url = normalize_repo(provider, raw['repo_url'])
+    branch = validate_ref(raw['branch'])
+    ref = validate_ref(raw['ref'] or branch)
+    auth = raw['auth']
+    if auth not in AUTH_MODES:
+        raise GitError('Unsupported authentication')
+    commands = validate_build_cmd(raw['build_cmd'])
+    token_path = raw.get('token_path')
+    deploy_key_path = raw.get('deploy_key_path')
+    if auth == 'token':
+        if not token_path or deploy_key_path:
+            raise GitError('Token authentication requires a token file')
+        token_path = str(check_secret_file(token_path, 'token'))
+    elif auth == 'deploy_key':
+        if not deploy_key_path or token_path:
+            raise GitError('Deploy-key authentication requires a key file')
+        deploy_key_path = str(check_secret_file(deploy_key_path, 'deploy key'))
+    elif token_path or deploy_key_path:
+        raise GitError('Secrets are not allowed with anonymous authentication')
+    return {'release_id': str(raw['release_id']), 'site_id': str(raw['site_id']),
+            'kind': raw['kind'], 'provider': provider, 'repo_url': repo_url,
+            'branch': branch, 'ref': ref, 'auth': auth, 'build_cmd': commands,
+            'token_path': token_path, 'deploy_key_path': deploy_key_path}
+
+
+# ----------------------------------------------------------- fetch utilities
+
+def _curl_quote(value):
+    return '"' + str(value).replace('\\', '\\\\').replace('"', '\\"').replace('\n', '') + '"'
+
+
+def _curl_config(directory, url, output, headers, deadline=FETCH_TIMEOUT):
+    lines = [
+        'url = ' + _curl_quote(url),
+        'output = ' + _curl_quote(str(output)),
+        'location',
+        'fail',
+        'silent',
+        'show-error',
+        'proto = "=https"',
+        'proto-redir = "=https"',
+        'max-time = ' + str(int(deadline)),
+        'connect-timeout = 8',
+        'max-filesize = ' + str(MAX_ARCHIVE),
+        'noproxy = "*"',
+    ]
+    for name, value in headers:
+        lines.append('header = ' + _curl_quote(name + ': ' + value))
+    path = directory / ('curl-' + secrets.token_hex(8) + '.conf')
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, 'w') as handle:
+        handle.write('\n'.join(lines) + '\n')
+        handle.flush()
+        os.fsync(handle.fileno())
+    return path
+
+
+def _curl(directory, url, output, headers, timeout=FETCH_TIMEOUT):
+    config = _curl_config(directory, url, output, headers, timeout)
+    try:
+        result = subprocess.run(
+            ['/usr/bin/curl', '--disable', '--config', str(config)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE, timeout=timeout + 5, env=ENV,
+            preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_FSIZE,
+                                                  (MAX_ARCHIVE, MAX_ARCHIVE)))
+    finally:
+        try:
+            config.unlink()
+        except OSError:
+            pass
+    if result.returncode:
+        raise GitError('Repository fetch failed or exceeded limits')
+    if not output.is_file() or output.stat().st_size > MAX_ARCHIVE:
+        raise GitError('Repository fetch exceeded limits')
+    return output
+
+
+def token_headers(provider, token):
+    if provider == 'github':
+        return [('Accept', 'application/vnd.github+json'),
+                ('User-Agent', 'cloudpanel-git'),
+                ('Authorization', 'Bearer ' + token)]
+    return [('User-Agent', 'cloudpanel-git'), ('PRIVATE-TOKEN', token)]
+
+
+def tarball_url(provider, segments, ref):
+    from urllib.parse import quote
+    if provider == 'github':
+        return ('https://api.github.com/repos/%s/%s/tarball/%s'
+                % (segments[0], segments[1], quote(ref, safe='')))
+    project = quote('/'.join(segments), safe='')
+    return ('https://gitlab.com/api/v4/projects/%s/repository/archive.tar.gz?sha=%s'
+            % (project, quote(ref, safe='')))
+
+
+def commit_url(provider, segments, ref):
+    from urllib.parse import quote
+    if provider == 'github':
+        return ('https://api.github.com/repos/%s/%s/commits/%s'
+                % (segments[0], segments[1], quote(ref, safe='')))
+    project = quote('/'.join(segments), safe='')
+    return ('https://gitlab.com/api/v4/projects/%s/repository/commits/%s'
+            % (project, quote(ref, safe='')))
+
+
+def commit_meta(provider, payload):
+    if not isinstance(payload, dict):
+        return None, None
+    if provider == 'github':
+        sha = payload.get('sha')
+        message = (payload.get('commit') or {}).get('message') if isinstance(
+            payload.get('commit'), dict) else None
+    else:
+        sha = payload.get('id')
+        message = payload.get('message')
+    if sha is not None and not SHA_RE.fullmatch(str(sha)):
+        sha = None
+    return (str(sha) if sha else None), (str(message or '').splitlines()[0][:500] if message else '')
+
+
+def tar_entries(archive):
+    entries = []
+    total = 0
+    try:
+        handle = tarfile.open(archive, 'r:gz')
+    except (OSError, tarfile.TarError):
+        raise GitError('Repository archive could not be read') from None
+    with handle:
+        try:
+            members = handle.getmembers()
+        except (OSError, tarfile.TarError):
+            raise GitError('Repository archive could not be read') from None
+        if len(members) > MAX_FILES + 2:
+            raise GitError('Repository archive file count exceeded')
+        roots = set()
+        for member in members:
+            name = member.name.strip('/')
+            if name:
+                roots.add(name.split('/')[0])
+        if len(roots) != 1:
+            raise GitError('Repository archive root is invalid')
+        prefix = next(iter(roots)) + '/'
+        for member in members:
+            name = member.name
+            if name in (prefix, prefix.rstrip('/')):
+                continue
+            if not name.startswith(prefix):
+                raise GitError('Repository archive path escaped its root')
+            relative = name[len(prefix):].rstrip('/')
+            if not relative:
+                continue
+            safe_rel(relative)
+            if member.issym() or member.islnk() or not (member.isfile() or member.isdir()):
+                raise GitError('Repository archive contains a non-regular file')
+            if member.isdir():
+                continue
+            if member.size > MAX_FILE:
+                raise GitError('Repository archive file is too large')
+            total += member.size
+            if total > MAX_TOTAL:
+                raise GitError('Repository archive is too large')
+            source = handle.extractfile(member)
+            if source is None:
+                raise GitError('Repository archive entry could not be read')
+            data = source.read(MAX_FILE + 1)
+            if len(data) != member.size or len(data) > MAX_FILE:
+                raise GitError('Repository archive entry is invalid')
+            entries.append((relative, data))
+    return entries
+
+
+def tree_entries(work):
+    entries = []
+    total = 0
+    if not work.is_dir() or work.is_symlink():
+        raise GitError('Git workspace is invalid')
+    for parent, directories, files in os.walk(work, followlinks=False):
+        base = Path(parent)
+        for name in list(directories):
+            target = base / name
+            info = target.lstat()
+            if stat.S_ISLNK(info.st_mode):
+                raise GitError('Repository contains a symlink')
+            if not stat.S_ISDIR(info.st_mode):
+                raise GitError('Repository contains a special file')
+            if name in FORBIDDEN:
+                directories.remove(name)
+        for name in files:
+            target = base / name
+            info = target.lstat()
+            if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise GitError('Repository contains a non-regular file')
+            relative = target.relative_to(work).as_posix()
+            safe_rel(relative)
+            if info.st_size > MAX_FILE:
+                raise GitError('Repository file is too large')
+            total += info.st_size
+            if total > MAX_TOTAL:
+                raise GitError('Repository tree is too large')
+            if len(entries) + 1 > MAX_FILES:
+                raise GitError('Repository file count exceeded')
+            entries.append((relative, target.read_bytes()))
+    return entries
+
+
+def site_ids(site_user):
+    if NO_RUNUSER:
+        return os.getuid(), os.getgid()
+    try:
+        account = pwd.getpwnam(site_user)
+    except KeyError:
+        raise GitError('Site account is missing') from None
+    if account.pw_uid < 1000:
+        raise GitError('Invalid site account')
+    return account.pw_uid, account.pw_gid
+
+
+def chown_tree(root, uid, gid):
+    if root.is_symlink() or not root.is_dir():
+        raise GitError('Git workspace is invalid')
+    os.chown(root, uid, gid)
+    os.chmod(root, 0o700)
+    for parent, directories, files in os.walk(root, followlinks=False):
+        base = Path(parent)
+        for name in directories + files:
+            target = base / name
+            info = target.lstat()
+            if stat.S_ISLNK(info.st_mode):
+                raise GitError('Repository contains a symlink')
+            if stat.S_ISDIR(info.st_mode):
+                os.chown(target, uid, gid)
+                os.chmod(target, 0o700)
+            elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                os.chown(target, uid, gid)
+                os.chmod(target, 0o600)
+            else:
+                raise GitError('Repository contains a non-regular file')
+
+
+def materialize(entries, root, uid, gid):
+    root.mkdir(mode=0o700, exist_ok=False)
+    os.chown(root, uid, gid)
+    os.chmod(root, 0o700)
+    for relative, data in entries:
+        components = safe_rel(relative)
+        parent = root
+        for component in components[:-1]:
+            parent = parent / component
+            if not parent.exists():
+                parent.mkdir(mode=0o700)
+                os.chown(parent, uid, gid)
+                os.chmod(parent, 0o700)
+            info = parent.lstat()
+            if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+                raise GitError('Repository path is invalid')
+        target = parent / components[-1]
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, 'wb') as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+            os.fchown(handle.fileno(), uid, gid)
+            os.fchmod(handle.fileno(), 0o600)
+    return root
+
+
+def _git(work, args, extra_env=None, timeout=FETCH_TIMEOUT):
+    environment = dict(ENV)
+    environment.update({'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': '/dev/null',
+                        'GIT_TERMINAL_PROMPT': '0'})
+    if extra_env:
+        environment.update(extra_env)
+    result = subprocess.run(['/usr/bin/git', '-C', str(work), *args],
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, timeout=timeout,
+                            env=environment, cwd='/')
+    if result.returncode:
+        raise GitError('Git operation failed')
+    return result.stdout.decode('utf-8', 'replace')
+
+
+def clone_entries(work, provider, segments, ref, auth, key_path):
+    host = PROVIDER_HOST[provider]
+    path = '/'.join(segments) + '.git'
+    environment = {}
+    if auth == 'deploy_key':
+        known_hosts = work.parent / (work.name + '-known-hosts')
+        known_hosts.touch(mode=0o600, exist_ok=True)
+        environment['GIT_SSH_COMMAND'] = (
+            'ssh -i %s -o IdentitiesOnly=yes -o BatchMode=yes '
+            '-o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=%s'
+            % (key_path, known_hosts))
+        remote = 'git@%s:%s' % (host, path)
+    else:
+        remote = 'https://%s/%s' % (host, path)
+    work.mkdir(mode=0o700, exist_ok=False)
+    _git(work, ['init', '--quiet'])
+    _git(work, ['remote', 'add', 'origin', remote])
+    _git(work, ['-c', 'protocol.version=2', 'fetch', '--quiet', '--depth', '1',
+                '--no-tags', 'origin', ref], extra_env=environment, timeout=FETCH_TIMEOUT)
+    _git(work, ['checkout', '--quiet', '--detach', 'FETCH_HEAD'])
+    sha = _git(work, ['rev-parse', 'HEAD']).strip()
+    message = _git(work, ['log', '-1', '--format=%s']).strip()
+    return (sha if SHA_RE.fullmatch(sha) else None), message[:500]
+
+
+def run_build(work, commands, site_user):
+    if not commands:
+        return ''
+    if not SITE_USER_RE.fullmatch(site_user or ''):
+        raise GitError('Invalid site user')
+    logs = []
+    budget = BUILD_TIMEOUT
+    for argv in commands:
+        prefix = []
+        if not NO_RUNUSER:
+            if os.geteuid() != 0:
+                raise GitError('Build requires the root helper')
+            prefix = ['/usr/sbin/runuser', '-u', site_user, '--']
+            home = '/home/' + site_user
+        else:
+            home = str(WORKROOT)
+        environment = dict(ENV)
+        environment.update({'HOME': home, 'CI': '1', 'npm_config_update_notifier': 'false',
+                            'npm_config_fund': 'false', 'npm_config_audit': 'false'})
+        deadline = time.monotonic() + budget
+        # One process group per command: a timeout must kill the whole group,
+        # not only the direct child, or a forked npm/node worker keeps running
+        # after the helper exits.
+        process = subprocess.Popen(prefix + argv, cwd=str(work),
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, env=environment,
+                                   start_new_session=True)
+        try:
+            stdout, stderr = process.communicate(timeout=budget)
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(OSError):
+                os.killpg(process.pid, signal.SIGKILL)
+            with contextlib.suppress(Exception):
+                process.communicate(timeout=10)
+            raise GitError('Build time budget exceeded') from None
+        logs.append(redact((stderr or b'').decode('utf-8', 'replace'))[-16384:])
+        if process.returncode:
+            raise GitError('Build command failed: ' + (logs[-1][-300:] or argv[0]))
+        budget = max(1, int(deadline - time.monotonic()))
+    return '\n'.join(part for part in logs if part)[-32768:]
+
+
+# --------------------------------------------------------------- artifact I/O
+
+def load_deployment():
+    path = API_DIR / 'deployment.py'
+    if not path.is_file():
+        raise GitError('Deployment module is not installed')
+    spec = importlib.util.spec_from_file_location('cloudpanel_deployment', path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def write_artifact(release_id, entries, kind):
+    if not UUID_RE.fullmatch(release_id):
+        raise GitError('Invalid release id')
+    if SPOOL.is_symlink():
+        raise GitError('Artifact spool is invalid')
+    created = not SPOOL.exists()
+    SPOOL.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if created:
+        uid, gid = control_identity()
+        os.chown(SPOOL, uid, gid)
+        os.chmod(SPOOL, 0o700)
+    spool = SPOOL
+    info = spool.lstat()
+    uid, _gid = control_identity()
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode) or info.st_uid != uid:
+        raise GitError('Artifact spool is invalid')
+    deployment = load_deployment()
+    try:
+        raw = deployment.canonical_files(entries, kind)
+    except Exception:
+        raise GitError('Repository content is not a valid deployment source') from None
+    digest = hashlib.sha256(raw).hexdigest()
+    target = spool / (release_id + '.json')
+    temporary = spool / ('.tmp-' + secrets.token_hex(12))
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, 'wb') as handle:
+            handle.write(raw)
+            handle.flush()
+            os.fsync(handle.fileno())
+            uid, gid = control_identity()
+            os.fchown(handle.fileno(), uid, gid)
+            os.fchmod(handle.fileno(), 0o600)
+        os.replace(temporary, target)
+    finally:
+        try:
+            temporary.unlink()
+        except OSError:
+            pass
+    return target, digest
+
+
+def write_app_source(site_id, entries):
+    """source.tar for ``cloudpanel-node`` (action ``git``), readable by root only."""
+    NODE_STATE.mkdir(mode=0o700, exist_ok=True)
+    folder = NODE_STATE / site_id
+    folder.mkdir(mode=0o700, exist_ok=True)
+    target, temporary = folder / 'source.tar', folder / '.source.tar.new'
+    temporary.unlink(missing_ok=True)
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, 'wb') as handle, tarfile.open(fileobj=handle, mode='w') as archive:
+        for relative, data in entries:
+            info = tarfile.TarInfo(relative)
+            info.size = len(data)
+            archive.addfile(info, io.BytesIO(data))
+    digest = hashlib.sha256(temporary.read_bytes()).hexdigest()
+    os.replace(temporary, target)
+    return target, digest
+
+
+def site_lock(site_id):
+    LOCK_DIR.mkdir(mode=0o755, parents=True, exist_ok=True)
+    path = LOCK_DIR / ('cloudpanel-git-' + site_id + '.lock')
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        raise GitError('A Git operation is already running for this site') from None
+    return fd
+
+
+# --------------------------------------------------------------------- driver
+
+def sweep_workspaces(root, max_age=None, limit=16):
+    """Remove stale per-run work directories left by a killed helper.
+
+    The current run's directory is created afterwards, so everything under
+    ``fetch-*`` that is older than the whole-operation deadline is abandoned.
+    Bounded so one call cannot spend its budget walking a huge directory.
+    """
+    cutoff = time.time() - (TOTAL_DEADLINE * 2 if max_age is None else max_age)
+    try:
+        entries = list(os.scandir(root))
+    except OSError:
+        return 0
+    removed = 0
+    for entry in entries[:limit]:
+        if removed >= limit or not entry.name.startswith('fetch-'):
+            continue
+        try:
+            path = Path(entry.path)
+            if path.is_symlink() or not path.is_dir():
+                continue
+            if entry.stat(follow_symlinks=False).st_mtime > cutoff:
+                continue
+            shutil.rmtree(path, ignore_errors=True)
+            removed += 1
+        except OSError:
+            continue
+    return removed
+
+
+def fetch(spec):
+    if spec['kind'] != 'php':
+        globals().update(NODE_LIMITS)                # one run handles one site
+    token = None
+    key_path = None
+    if spec['token_path']:
+        token = Path(spec['token_path']).read_text().strip()
+    if spec['deploy_key_path']:
+        key_path = spec['deploy_key_path']
+    segments = repo_segments(spec['provider'], spec['repo_url'])
+    deadline = time.monotonic() + TOTAL_DEADLINE
+    if WORKROOT.is_symlink():
+        raise GitError('Git workspace is invalid')
+    WORKROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(WORKROOT, 0o711)
+    sweep_workspaces(WORKROOT)
+    work = Path(tempfile.mkdtemp(prefix='fetch-', dir=str(WORKROOT)))
+    os.chmod(work, 0o711)
+    account_uid, account_gid = site_ids('ks' + spec['site_id'].replace('-', '')[:18])
+    build_logs = ''
+    try:
+        sha = message = None
+        if spec['auth'] == 'token':
+            archive = work / 'source.tar.gz'
+            _curl(work, tarball_url(spec['provider'], segments, spec['ref']),
+                  archive, token_headers(spec['provider'], token))
+            try:
+                meta = work / 'commit.json'
+                _curl(work, commit_url(spec['provider'], segments, spec['ref']),
+                      meta, token_headers(spec['provider'], token), timeout=20)
+                sha, message = commit_meta(spec['provider'], json.loads(meta.read_text()))
+            except Exception:
+                sha, message = None, None
+            entries = tar_entries(archive)
+            build_root = materialize(entries, work / 'src', account_uid, account_gid)
+        else:
+            sha, message = clone_entries(work / 'repo', spec['provider'], segments,
+                                         spec['ref'], spec['auth'], key_path)
+            build_root = work / 'repo'
+            chown_tree(build_root, account_uid, account_gid)
+            entries = tree_entries(build_root)
+        if not entries:
+            raise GitError('Repository has no deployable files')
+        if spec['kind'] != 'php':
+            # Installed and built by cloudpanel-node with the site's own version.
+            target, digest = write_app_source(spec['site_id'], entries)
+            return {'status': 'ok', 'digest': digest, 'commit_sha': sha, 'commit_message': message or '',
+                    'artifact': str(target), 'logs': ''}
+        build_logs = run_build(build_root, spec['build_cmd'],
+                               'ks' + spec['site_id'].replace('-', '')[:18])
+        if spec['build_cmd']:
+            entries = tree_entries(build_root)
+        if time.monotonic() > deadline:
+            raise GitError('Git operation time budget exceeded')
+        target, digest = write_artifact(spec['release_id'], entries, spec['kind'])
+        return {'status': 'ok', 'digest': digest, 'commit_sha': sha,
+                'commit_message': message or '', 'artifact': str(target),
+                'logs': build_logs}
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def main():
+    try:
+        if len(sys.argv) != 3 or sys.argv[1] != 'fetch':
+            raise GitError('Invalid operation')
+        if os.geteuid() != 0 and os.getenv('CLOUDPANEL_GIT_ALLOW_NONROOT') != '1':
+            raise GitError('Root required')
+        release_id = sys.argv[2]
+        if not UUID_RE.fullmatch(release_id):
+            raise GitError('Invalid release id')
+        raw = sys.stdin.buffer.read(MAX_SPEC + 1)
+        if len(raw) > MAX_SPEC:
+            raise GitError('Request is too large')
+        try:
+            request = json.loads(raw or b'{}')
+        except (TypeError, ValueError):
+            raise GitError('Invalid request JSON') from None
+        spec = validate_spec(request)
+        if spec['release_id'] != release_id:
+            raise GitError('Release id mismatch')
+        lock = site_lock(spec['site_id'])
+        try:
+            report = fetch(spec)
+        finally:
+            try:
+                os.close(lock)
+            except OSError:
+                pass
+        print(json.dumps(report))
+        return 0
+    except GitError as error:
+        print(json.dumps({'status': 'failed', 'message': redact(str(error))[:300]}))
+        return 1
+    except Exception:
+        print(json.dumps({'status': 'failed',
+                          'message': 'Git operation stopped; inspect the helper as administrator'}))
+        return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

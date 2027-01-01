@@ -1,0 +1,2823 @@
+#!/usr/bin/python3 -I
+"""Jailed filesystem operations for the panel file manager (root side).
+
+Invocation (root only, one verb in argv[1], JSON on stdin):
+
+    cloudpanel-files-helper list     <<< '{"site_id":"…","kind":"php","domain":"…","root":"docroot","path":"css"}'
+    cloudpanel-files-helper read     <<< '{"…":"…","path":"index.php","max_bytes":1048576}'
+    cloudpanel-files-helper write    <<< '{"…":"…","path":"index.php","data_b64":"…"}'
+    cloudpanel-files-helper upload   <<< '{"…":"…","path":"","name":"app.js","source":"/var/lib/…"}'
+    cloudpanel-files-helper mkdir    <<< '{"…":"…","name":"assets","mode":493}'
+    cloudpanel-files-helper rename   <<< '{"…":"…","path":"a.txt","new_name":"b.txt"}'
+    cloudpanel-files-helper delete   <<< '{"…":"…","path":"a.txt","recursive":false}'
+    cloudpanel-files-helper chmod    <<< '{"…":"…","path":"a.txt","mode":420}'
+    cloudpanel-files-helper archive  <<< '{"…":"…","path":"","paths":[],"blocked_names":[]}'
+    cloudpanel-files-helper download <<< '{"…":"…","path":"logo.png","max_bytes":1073741824}'
+    cloudpanel-files-helper usage    <<< '{"…":"…","path":"optional/dir"}'
+    cloudpanel-files-helper copy     <<< '{"…":"…","paths":["a.txt"],"dest":"sub","overwrite":false}'
+    cloudpanel-files-helper move     <<< '{"…":"…","paths":["a.txt"],"dest":"sub","overwrite":false}'
+
+Safety properties (each one is exercised by ``tests/test_files_helper.py``):
+
+* The allowed roots are re-derived from the site id, never accepted from the
+  caller: ``/home/ks<hex>/htdocs/<domain>`` or ``/home/ks<hex>/storage``.
+* Paths are relative, byte-bounded and component-validated. Every component is
+  opened with ``O_NOFOLLOW``/``O_DIRECTORY`` and ``dir_fd``; a symlink anywhere
+  in the chain (including the final entry) fails closed. ``..``, ``.``,
+  absolute paths, NUL/C0 bytes and empty segments are rejected.
+* Ownership is checked: the root and every writable directory must belong to
+  the site uid; files must belong to the site uid or root (the scaffold
+  ``index.php`` is root-owned). Directories are mutated only through fds, so a
+  symlink swap between stat and chmod/chown cannot retarget root.
+* Writes are atomic (same-directory ``O_EXCL`` temp, fsync, ``os.replace``),
+  never preserve execute bits and create exactly one backup (``.name.bak``, a
+  dot file the web server never serves) of the previous content. Uploads arrive from a spool that must be under the incoming root and
+  owned by the calling uid; every source is opened ``O_NOFOLLOW``.
+* Every mutation is appended to a local audit log and returns only stable
+  codes/messages. No shell, no ``subprocess``, no eval, no caller-supplied
+  program or template.
+"""
+from __future__ import annotations
+
+import base64
+import binascii
+import errno
+import gzip
+import hashlib
+import json
+import os
+import pwd
+import re
+import secrets
+import stat
+import sys
+import tarfile
+import time
+import unicodedata
+import zipfile
+import zlib
+from pathlib import Path
+
+UUID_RE = re.compile(r'\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z')
+DOMAIN_RE = re.compile(
+    r'\A(?=.{3,253}\Z)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}\Z')
+RELEASE_RE = re.compile(r'\A[A-Za-z0-9](?:[A-Za-z0-9._-]{0,126}[A-Za-z0-9])?\Z')
+# Legacy CloudPanel site ids (`php-demo`, `node-demo`) are slugs, not UUIDs.
+LEGACY_ID_RE = re.compile(r'\A[a-z0-9][a-z0-9-]{0,63}\Z')
+SYSTEM_USER_RE = re.compile(r'\A[a-z][a-z0-9_-]{0,31}\Z')
+# Secret policy shared verbatim with files_api.py: these files are closed to a
+# user who may only look. Whoever may write in the file manager works with them
+# like with any other file (``open_secrets``, set by the API from the user's
+# rights): the same person reads and changes them over SFTP anyway.
+SECRET_NAMES = frozenset({
+    '.env', '.htpasswd', '.my.cnf', '.git-credentials', '.netrc', '.pgpass',
+    '.npmrc', 'auth.json', 'credentials', 'secrets', 'id_rsa', 'id_ed25519',
+})
+SECRET_PREFIXES = ('.env', 'wp-config', 'id_rsa', 'id_ed25519')
+SECRET_SUFFIXES = ('.key', '.pem', '.p12', '.pfx', '.kdbx', '.jks', '.keystore',
+                   '.secret')
+NAME_MAX = 255
+PATH_MAX = 4096
+MAX_LIST = 5000
+MAX_READ = 1 << 20
+MAX_WRITE = 1 << 20
+# What really limits a user is the plan's disk space and the room left on the
+# server's disk (``_quota``, ``_room``). These numbers only stop a runaway.
+MAX_ENTRIES = 300000
+MAX_BYTES = 64 << 30
+DISK_RESERVE = 1 << 30
+# The API assembles chunked uploads and fetched files of up to 4 GiB.
+MAX_UPLOAD = 4 << 30
+MAX_DOWNLOAD = 8 << 30
+MAX_SCAN_ENTRIES = 200000
+MAX_SCAN_SECONDS = 1.5
+MAX_DEPTH = 100
+MAX_STATE = 1 << 20
+# Trash keeps deleted entries inside the same jail root for 30 days.
+TRASH_NAME = '.cpfm-trash'
+TRASH_RETENTION = 30 * 24 * 3600
+TRASH_ID_RE = re.compile(r'\A[0-9a-f]{32}\Z')
+TRASH_META_MAX = 64 << 10
+MAX_TRASH_ENTRIES = 5000
+MAX_LINK = 4096
+MAX_TAR_READ = 1 << 20
+MAX_SKIPPED = 5
+# Search is a bounded, name-only walk (no content scan in M1).
+MAX_SEARCH_RESULTS = 200
+MAX_SEARCH_ENTRIES = 200000
+MAX_SEARCH_SECONDS = 1.5
+MAX_SEARCH_DEPTH = 16
+MAX_SEARCH_QUERY = 128
+# Search inside files: text files only, one result per file.
+MAX_CONTENT_SECONDS = 8.0
+MAX_CONTENT_FILE = 1 << 20
+MAX_CONTENT_LINE = 200
+# Third-party trees are read last, so the site's own files are found first.
+LATE_DIRS = frozenset(('node_modules', 'vendor', '.git'))
+MAX_COPY_ITEMS = MAX_LIST
+SPOOL_SUFFIX = {'download': '.bin', 'archive': '.zip'}
+SPOOL_MAX_AGE = 3600
+SPOOL_RE = re.compile(r'\A[0-9a-f]{32}\.(?:bin|zip)\Z')
+ALLOWED_MODES = frozenset({0o600, 0o640, 0o644, 0o660, 0o664,
+                           0o700, 0o750, 0o755, 0o770, 0o775})
+TEMP_PREFIX = '.cpfm-'
+STAGING = TEMP_PREFIX + 'extract-'
+AUDIT_DEFAULT = '/var/log/cloudpanel-files.log'
+# PHP files a user put here through the panel, for cloudpanel-malware-scan: it
+# does not report exactly these contents as "new PHP file". Its signatures
+# still look at them.
+KNOWN_DEFAULT = '/var/lib/cloudpanel-malware/known'
+PHP_SUFFIXES = ('.php', '.phtml', '.phar', '.pht', '.phps', '.php3', '.php4', '.php5',
+                '.php7', '.php8')
+AUDIT_LIMIT = 5 * 1024 * 1024
+
+
+class Failure(Exception):
+    """Expected, caller-safe failure. ``message`` never contains a path."""
+
+    def __init__(self, code, message=''):
+        super().__init__(message or code)
+        self.code = code
+        self.message = message or code
+
+
+def _fail(code, message=''):
+    raise Failure(code, message)
+
+
+def valid_uuid(value):
+    return isinstance(value, str) and bool(UUID_RE.match(value))
+
+
+def is_secret_name(name, request=None):
+    if (request or {}).get('open_secrets') is True:
+        return False
+    value = unicodedata.normalize('NFC', str(name or '')).casefold()
+    if not value:
+        return False
+    if value.startswith(SECRET_PREFIXES) or value in SECRET_NAMES:
+        return True
+    if value.endswith(SECRET_SUFFIXES):
+        return True
+    for extra in (request or {}).get('secret_names') or ():
+        if isinstance(extra, str) and value == extra.casefold():
+            return True
+    for extra in (request or {}).get('secret_prefixes') or ():
+        if isinstance(extra, str) and extra and value.startswith(extra.casefold()):
+            return True
+    for extra in (request or {}).get('secret_suffixes') or ():
+        if isinstance(extra, str) and extra and value.endswith(extra.casefold()):
+            return True
+    return False
+
+
+def site_user(site_id):
+    return 'ks' + str(site_id).replace('-', '')[:18]
+
+
+class _TarSource:
+    """What tarfile reads the headers through. A header names the size of its
+    own long name; nobody's file makes root read more than this at once."""
+
+    def __init__(self, raw):
+        self._raw = raw
+        self.seek, self.tell = raw.seek, raw.tell
+
+    def read(self, size=-1):
+        if size is None or not 0 <= size <= MAX_TAR_READ:
+            raise tarfile.ReadError('header too large')
+        return self._raw.read(size)
+
+
+class _TarEntry:
+    __slots__ = ('filename', 'flag_bits', 'external_attr', 'file_size', 'offset', 'target')
+
+
+class _TarBody:
+    """One file's bytes, read straight out of the (unpacked) TAR stream."""
+
+    def __init__(self, raw, offset, size):
+        self._raw, self._left = raw, size
+        raw.seek(offset)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        return False
+
+    def read(self, size):
+        data = self._raw.read(min(size, self._left))
+        self._left -= len(data)
+        return data
+
+
+class TarArchive:
+    """A .tar or .tar.gz with the few methods of ``ZipFile`` that extract uses,
+    so both kinds go through the same checks and the same writer."""
+
+    def __init__(self, raw):
+        start = raw.read(2)
+        raw.seek(0)
+        self._gzip = start == b'\x1f\x8b'
+        self._raw = gzip.GzipFile(fileobj=raw, mode='rb') if self._gzip else raw
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        if self._gzip:
+            self._raw.close()
+        return False
+
+    def infolist(self):
+        entries, files, total = [], {}, 0
+        with tarfile.open(fileobj=_TarSource(self._raw), mode='r:', encoding='utf-8',
+                          errors='surrogateescape') as tar:
+            while True:
+                info = tar.next()
+                if info is None:
+                    break
+                tar.members = []            # a list of 300 000 of them is ~300 MB
+                entry = _TarEntry()
+                entry.filename = info.name + ('/' if info.isdir() else '')
+                entry.flag_bits, entry.file_size = 0x800, int(info.size)
+                entry.offset, entry.target = info.offset_data, None
+                kind = stat.S_IFCHR         # a device, a pipe, a sparse file: skipped
+                if info.isdir():
+                    kind, entry.file_size = stat.S_IFDIR, 0
+                elif info.issym():
+                    kind, entry.target = stat.S_IFLNK, os.fsencode(info.linkname)
+                    entry.file_size = len(entry.target)
+                elif info.islnk():
+                    # a second name of a file already listed: written as its copy
+                    first = files.get(info.linkname)
+                    if first is not None:
+                        kind = stat.S_IFREG
+                        entry.offset, entry.file_size = first
+                elif info.isreg() and not info.issparse():
+                    kind = stat.S_IFREG
+                    files[info.name] = (entry.offset, entry.file_size)
+                entry.external_attr = (kind | (info.mode & 0o7777)) << 16
+                entries.append(entry)
+                if len(entries) > MAX_ENTRIES:
+                    return entries          # the plan refuses it
+                total += entry.file_size
+                if total > MAX_BYTES:
+                    return entries
+            # tarfile takes a damaged header for the end of the archive.
+            self._raw.seek(tar.offset)
+            if self._raw.read(512).strip(b'\0'):
+                raise tarfile.ReadError('damaged header')
+        return entries
+
+    def open(self, entry):
+        return _TarBody(self._raw, entry.offset, entry.file_size)
+
+    def read(self, entry):
+        return entry.target
+
+
+def open_archive(raw):
+    """ZIP or TAR by what the file holds, not by its name."""
+    head = raw.read(512)
+    raw.seek(0)
+    if head[:2] == b'\x1f\x8b' or head[257:262] == b'ustar':
+        return TarArchive(raw)
+    return zipfile.ZipFile(raw)
+
+
+def split_rel(value):
+    """Return path components or raise ``invalid``. ``''`` means the root."""
+    if not isinstance(value, str):
+        _fail('invalid', 'path')
+    if len(value) > PATH_MAX:
+        _fail('invalid', 'path')
+    if value == '':
+        return ()
+    if value.startswith('/') or '\\' in value:
+        _fail('invalid', 'path')
+    parts = value.split('/')
+    for part in parts:
+        if part in ('', '.', '..'):
+            _fail('invalid', 'path')
+        if len(part.encode('utf-8', 'surrogatepass')) > NAME_MAX:
+            _fail('invalid', 'path')
+        for char in part:
+            if char == '\x00' or ord(char) < 32 or ord(char) == 127:
+                _fail('invalid', 'path')
+    return tuple(parts)
+
+
+def valid_name(value):
+    parts = split_rel(value)
+    if len(parts) != 1 or parts[0].startswith(TEMP_PREFIX):
+        _fail('invalid', 'name')
+    return parts[0]
+
+
+_OWNER_NAMES = {}
+
+
+def _owner_name(uid):
+    """Account name for a uid (cached per run); the bare number if unknown."""
+    if uid not in _OWNER_NAMES:
+        try:
+            _OWNER_NAMES[uid] = pwd.getpwuid(uid).pw_name
+        except (KeyError, OverflowError):
+            _OWNER_NAMES[uid] = str(uid)
+    return _OWNER_NAMES[uid]
+
+
+# Users of Docker applications whose folders lie in a site's storage: ids that
+# exist nowhere else on the server (ID_BASE of ops/cloudpanel-apps).
+CONTAINER_IDS = range(0x70000000, 0x70000000 + 65536)
+
+
+def _owner_ok(value, uid, allow_root=True):
+    return value == uid or (allow_root and value == 0) or value in CONTAINER_IDS
+
+
+def _write_all(fd, data):
+    offset = 0
+    while offset < len(data):
+        written = os.write(fd, data[offset:])
+        if written <= 0:
+            _fail('io', 'write')
+        offset += written
+    return offset
+
+
+def _read_all(fd, limit):
+    chunks = []
+    remaining = limit
+    while remaining > 0:
+        chunk = os.read(fd, min(1 << 20, remaining))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b''.join(chunks)
+
+
+class FileJail:
+    """One helper process; methods are synchronous and bounded."""
+
+    def __init__(self, home_root='/home',
+                 spool_root=None, incoming_root=None, uid_override=None,
+                 gid_override=None, sudo_uid=None, sudo_gid=None,
+                 audit_log=AUDIT_DEFAULT, known_root=KNOWN_DEFAULT):
+        self.home_root = Path(home_root)
+        self.spool_root = Path(spool_root or os.environ.get(
+            'CLOUDPANEL_FILES_SPOOL', '/var/lib/cloudpanel-control/files-spool'))
+        self.incoming_root = Path(incoming_root or os.environ.get(
+            'CLOUDPANEL_FILES_INCOMING', '/var/lib/cloudpanel-control/files-incoming'))
+        self.uid_override = uid_override
+        self.gid_override = gid_override
+        if sudo_uid is None:
+            try:
+                sudo_uid = int(os.environ.get('SUDO_UID', os.getuid()))
+            except ValueError:
+                sudo_uid = os.getuid()
+        if sudo_gid is None:
+            try:
+                sudo_gid = int(os.environ.get('SUDO_GID', os.getgid()))
+            except ValueError:
+                sudo_gid = os.getgid()
+        self.sudo_uid = sudo_uid
+        self.sudo_gid = sudo_gid
+        self.audit_log = Path(audit_log)
+        self.known_root = Path(known_root)
+        self._audit_detail = {}
+
+    # -- identity / roots -------------------------------------------------
+
+    def _identity(self, user):
+        if self.uid_override is not None:
+            return self.uid_override, (self.gid_override
+                                       if self.gid_override is not None else os.getgid())
+        try:
+            entry = pwd.getpwnam(user)
+        except KeyError:
+            _fail('not_ready', 'site user')
+        return entry.pw_uid, entry.pw_gid
+
+    def _legacy_identity(self, domain):
+        """Resolve a legacy slug site to the single user owning its docroot.
+
+        Legacy demo rows predate UUID site ids and store no site user, so the
+        jail is derived from the filesystem: exactly one real home directory
+        ``/home/<user>`` whose ``htdocs/<domain>`` is a real directory owned by
+        that account's uid. Zero or multiple matches fail closed.
+        """
+        if not isinstance(domain, str) or not DOMAIN_RE.match(domain):
+            _fail('invalid', 'domain')
+        try:
+            entries = os.scandir(self.home_root)
+        except OSError:
+            _fail('not_ready', 'home')
+        matches = []
+        with entries:
+            for entry in entries:
+                if not SYSTEM_USER_RE.match(entry.name):
+                    continue
+                try:
+                    if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                        continue
+                    doc = os.path.join(entry.path, 'htdocs', domain)
+                    info = os.lstat(doc)
+                except OSError:
+                    continue
+                if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode):
+                    continue
+                try:
+                    uid, gid = self._identity(entry.name)
+                except Failure:
+                    continue
+                if info.st_uid != uid:
+                    continue
+                if self.uid_override is None:
+                    try:
+                        account = pwd.getpwnam(entry.name)
+                    except KeyError:
+                        continue
+                    if account.pw_dir != entry.path:
+                        continue
+                matches.append((entry.name, uid, gid))
+        if len(matches) != 1:
+            _fail('not_ready', 'site')
+        return matches[0]
+
+    def _lstat(self, path, code='not_found'):
+        try:
+            return os.lstat(path)
+        except FileNotFoundError:
+            _fail(code, 'path')
+        except OSError:
+            _fail('io', 'stat')
+
+    def _open_under(self, root_path, parts):
+        try:
+            root_fd = os.open(root_path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                              | os.O_CLOEXEC)
+        except OSError:
+            _fail('not_ready', 'root')
+        try:
+            return self._open_dirs(root_fd, parts)
+        finally:
+            os.close(root_fd)
+
+    def _root_fd(self, request):
+        site_id = request.get('site_id')
+        kind = request.get('kind')
+        if kind not in ('php', 'node', 'python', 'dotnet'):
+            _fail('invalid', 'kind')
+        legacy = not valid_uuid(site_id)
+        if legacy:
+            if not isinstance(site_id, str) or not LEGACY_ID_RE.match(site_id):
+                _fail('invalid', 'site')
+            if not isinstance(request.get('domain'), str):
+                _fail('invalid', 'domain')
+            user, uid, gid = self._legacy_identity(request.get('domain'))
+        else:
+            user = site_user(site_id)
+            uid, gid = self._identity(user)
+        # An application site has the folders of a PHP site (docs/node-apps.md).
+        native = kind == 'php' or not legacy
+        rootname = request.get('root') or 'docroot'
+        if native:
+            if rootname not in ('docroot', 'storage'):
+                _fail('invalid', 'root')
+            domain = request.get('domain')
+            if not isinstance(domain, str) or not DOMAIN_RE.match(domain):
+                _fail('invalid', 'domain')
+            parts = (user, 'htdocs', domain) if rootname == 'docroot' else (user, 'storage')
+            fd = self._open_under(self.home_root, parts)
+        else:
+            # Legacy container sites keep their classic htdocs layout. They are
+            # still read-only because read_only is derived from `kind`.
+            if rootname != 'docroot':
+                _fail('invalid', 'root')
+            parts = (user, 'htdocs', request.get('domain'))
+            fd = self._open_under(self.home_root, parts)
+        info = os.fstat(fd)
+        if not stat.S_ISDIR(info.st_mode):
+            os.close(fd)
+            _fail('not_dir', 'root')
+        if not _owner_ok(info.st_uid, uid):
+            os.close(fd)
+            _fail('wrong_owner', 'root')
+        return fd, {'uid': uid, 'gid': gid, 'read_only': not native,
+                    'root': rootname, 'kind': kind, 'user': user,
+                    'legacy': legacy, 'path': str(self.home_root.joinpath(*parts))}
+
+    # -- path walk --------------------------------------------------------
+
+    @staticmethod
+    def _open_dirs(base_fd, parts):
+        fd = os.dup(base_fd)
+        try:
+            for part in parts:
+                try:
+                    nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                                  | os.O_CLOEXEC, dir_fd=fd)
+                except OSError as error:
+                    if error.errno == errno.ELOOP:
+                        _fail('symlink', 'path')
+                    if error.errno == errno.ENOTDIR:
+                        try:
+                            info = os.stat(part, dir_fd=fd, follow_symlinks=False)
+                        except OSError:
+                            _fail('not_dir', 'path')
+                        _fail('symlink' if stat.S_ISLNK(info.st_mode) else 'not_dir',
+                              'path')
+                    if error.errno == errno.ENOENT:
+                        _fail('not_found', 'path')
+                    _fail('io', 'path')
+                os.close(fd)
+                fd = nxt
+            return fd
+        except BaseException:
+            os.close(fd)
+            raise
+
+    def _parent(self, base_fd, path, create_parent=False):
+        parts = split_rel(path)
+        if not parts:
+            _fail('invalid', 'path')
+        return self._open_dirs(base_fd, parts[:-1]), parts[-1], parts
+
+    def _lstat_at(self, dfd, name):
+        try:
+            return os.stat(name, dir_fd=dfd, follow_symlinks=False)
+        except FileNotFoundError:
+            return None
+        except OSError:
+            _fail('io', 'stat')
+
+    def _open_file(self, dfd, name, flags=os.O_RDONLY):
+        try:
+            fd = os.open(name, flags | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dfd)
+        except OSError as error:
+            if error.errno == errno.ELOOP:
+                _fail('symlink', 'file')
+            if error.errno in (errno.ENOENT,):
+                _fail('not_found', 'file')
+            if error.errno == errno.EISDIR:
+                _fail('not_file', 'file')
+            _fail('io', 'file')
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            os.close(fd)
+            _fail('not_file', 'file')
+        return fd, info
+
+    def _check_file_owner(self, info, ctx):
+        if not _owner_ok(info.st_uid, ctx['uid']):
+            _fail('wrong_owner', 'file')
+
+    def _check_dir_owner(self, info, ctx):
+        # The PHP hardening seal keeps htdocs/<domain> root-owned (0755) so the
+        # site process cannot persist code. The panel is the trusted writer, so
+        # a root-owned directory is allowed exactly like a root-owned file;
+        # anything else is a flat wrong_owner. A root-owned directory must not
+        # be writable for anybody but the site itself (its own group: 1775 of an
+        # SFTP or Node.js site); that is no more than a folder the site owns.
+        if not _owner_ok(info.st_uid, ctx['uid']):
+            _fail('wrong_owner', 'dir')
+        # What is made inside a container user's folder belongs to that user,
+        # or the application could not write to it.
+        inside = info.st_uid in CONTAINER_IDS
+        ctx['make'] = (info.st_uid, info.st_gid) if inside else (ctx['uid'], ctx['gid'])
+        if info.st_uid == 0 and (info.st_mode & 0o002
+                                 or info.st_mode & 0o020 and info.st_gid != ctx['gid']):
+            _fail('wrong_owner', 'dir')
+
+    # -- spool ------------------------------------------------------------
+
+    def _trust_spool(self):
+        root = self.spool_root
+        try:
+            info = os.lstat(root)
+        except OSError:
+            _fail('internal', 'spool')
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            _fail('internal', 'spool')
+        if not _owner_ok(info.st_uid, 0 if os.geteuid() == 0 else self.sudo_uid):
+            _fail('internal', 'spool')
+        mode = stat.S_IMODE(info.st_mode)
+        # The deployed mode is 0770 root:controlapi: the API can enumerate the
+        # spool (retention sweep) and unlink its own random spool file after a
+        # response. Other write is always rejected, and group write is only
+        # accepted when the group is the API's own gid.
+        if mode & 0o002:
+            _fail('internal', 'spool')
+        if mode & 0o020 and info.st_gid != self.sudo_gid:
+            _fail('internal', 'spool')
+        return root
+
+    def _sweep_spool(self, root):
+        """Root-side retention for spool files a killed worker left behind."""
+        now = time.time()
+        try:
+            entries = os.scandir(root)
+        except OSError:
+            return
+        with entries:
+            for entry in entries:
+                if not SPOOL_RE.match(entry.name):
+                    continue
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if not stat.S_ISREG(info.st_mode):
+                    continue
+                if now - info.st_mtime < SPOOL_MAX_AGE:
+                    continue
+                try:
+                    os.unlink(entry.path)
+                except OSError:
+                    continue
+
+    def _spool_file(self, suffix):
+        root = self._trust_spool()
+        self._sweep_spool(root)
+        token = secrets.token_hex(16)
+        path = root / (token + suffix)
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                         | os.O_CLOEXEC, 0o600)
+        except OSError:
+            _fail('internal', 'spool')
+        os.fchmod(fd, 0o600)
+        if os.geteuid() == 0:
+            try:
+                os.fchown(fd, self.sudo_uid, self.sudo_gid)
+            except OSError:
+                os.close(fd)
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+                _fail('internal', 'spool')
+        return fd, path
+
+    def _incoming_source(self, value):
+        if not isinstance(value, str) or not value:
+            _fail('invalid', 'source')
+        root = self.incoming_root
+        try:
+            info = os.lstat(root)
+        except OSError:
+            _fail('internal', 'incoming')
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            _fail('internal', 'incoming')
+        if os.geteuid() == 0 and not _owner_ok(info.st_uid, self.sudo_uid):
+            _fail('internal', 'incoming')
+        if info.st_mode & 0o022:
+            _fail('internal', 'incoming')
+        real_root = os.path.realpath(root)
+        real = os.path.realpath(value)
+        if os.path.dirname(real) != real_root:
+            _fail('invalid', 'source')
+        name = os.path.basename(real)
+        if not re.fullmatch(r'up-[A-Za-z0-9_-]{6,64}', name):
+            _fail('invalid', 'source')
+        try:
+            dfd = os.open(real_root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except OSError:
+            _fail('internal', 'incoming')
+        try:
+            fd, info = self._open_file(dfd, name)
+        finally:
+            os.close(dfd)
+        expected = self.sudo_uid if os.geteuid() == 0 else os.getuid()
+        if info.st_uid not in (expected, 0):
+            os.close(fd)
+            _fail('wrong_owner', 'source')
+        return fd, info, name
+
+    # -- usage ------------------------------------------------------------
+
+    def _usage(self, base_fd, budget=MAX_SCAN_SECONDS):
+        deadline = time.monotonic() + budget
+        state = {'bytes': 0, 'files': 0, 'entries': 0, 'partial': False}
+        stack = [(os.dup(base_fd), 0)]
+        try:
+            while stack:
+                fd, depth = stack.pop()
+                try:
+                    with os.scandir(fd) as entries:
+                        for entry in entries:
+                            state['entries'] += 1
+                            if state['entries'] > MAX_SCAN_ENTRIES \
+                                    or time.monotonic() > deadline:
+                                state['partial'] = True
+                                break
+                            try:
+                                info = entry.stat(follow_symlinks=False)
+                            except OSError:
+                                continue
+                            if stat.S_ISREG(info.st_mode):
+                                state['files'] += 1
+                                state['bytes'] += info.st_size
+                            elif stat.S_ISDIR(info.st_mode) and depth < MAX_DEPTH:
+                                try:
+                                    child = os.open(entry.name, os.O_RDONLY | os.O_DIRECTORY
+                                                    | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+                                except OSError:
+                                    continue
+                                stack.append((child, depth + 1))
+                finally:
+                    os.close(fd)
+                if state['partial']:
+                    break
+        finally:
+            for fd, _depth in stack:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        return state
+
+    @staticmethod
+    def _pool_check(request, size):
+        """Subscription pool check. The panel passes the plan limit and the
+        kernel-accounted usage of every tagged site tree. This helper runs as
+        root, which bypasses the project hard limit, so this is the wall for
+        panel writes. Returns True when the request carries pool fields."""
+        limit = request.get('pool_limit_bytes')
+        if limit is None:
+            return False
+        used = request.get('pool_used_bytes')
+        for value in (limit, used):
+            if isinstance(value, bool) or not isinstance(value, int) \
+                    or not 0 <= value <= (1 << 50):
+                _fail('invalid', 'quota')
+        if limit < 1:
+            _fail('invalid', 'quota')
+        if used + max(0, int(size)) > limit:
+            _fail('quota', 'quota')
+        return True
+
+    @staticmethod
+    def _room(fd, size):
+        """The server's disk keeps some space whatever the plan allows."""
+        info = os.fstatvfs(fd)
+        if info.f_bavail * info.f_frsize < size + DISK_RESERVE:
+            _fail('disk_full', 'disk')
+
+    def _quota(self, request, base_fd, size):
+        if size > 16 << 20:
+            self._room(base_fd, size)
+        if self._pool_check(request, size):
+            return
+        quota_mb = request.get('quota_mb')
+        if quota_mb is None:
+            return
+        if isinstance(quota_mb, bool) or not isinstance(quota_mb, int) or not 1 <= quota_mb <= 1_000_000:
+            _fail('invalid', 'quota')
+        used = self._usage(base_fd, budget=0.5)
+        if used['bytes'] + size > quota_mb * 1024 * 1024:
+            _fail('quota', 'quota')
+
+    # -- shared walks -----------------------------------------------------
+
+    @staticmethod
+    def _internal_name(name):
+        """Panel-private names are never listed, searched or restorable."""
+        return not name or name.startswith(TEMP_PREFIX)
+
+    def _ensure_dirs(self, base_fd, parts, ctx):
+        """Create/open a relative directory chain with O_NOFOLLOW at each step.
+        A new folder belongs to whoever owns the things in that place."""
+        fd = os.dup(base_fd)
+        try:
+            for part in parts:
+                try:
+                    nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                                  | os.O_CLOEXEC, dir_fd=fd)
+                except FileNotFoundError:
+                    try:
+                        os.mkdir(part, 0o755, dir_fd=fd)
+                    except FileExistsError:
+                        pass
+                    try:
+                        nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                                      | os.O_CLOEXEC, dir_fd=fd)
+                    except OSError:
+                        _fail('io', 'mkdir')
+                    try:
+                        os.fchown(nxt, *(ctx.get('make') or (ctx['uid'], ctx['gid'])))
+                        os.fchmod(nxt, 0o755)
+                    except OSError:
+                        os.close(nxt)
+                        _fail('io', 'mkdir')
+                except OSError as error:
+                    if error.errno == errno.ELOOP:
+                        _fail('symlink', 'path')
+                    if error.errno == errno.ENOTDIR:
+                        _fail('not_dir', 'path')
+                    _fail('io', 'path')
+                info = os.fstat(nxt)
+                if not stat.S_ISDIR(info.st_mode):
+                    os.close(nxt)
+                    _fail('not_dir', 'path')
+                self._check_dir_owner(info, ctx)
+                os.close(fd)
+                fd = nxt
+            return fd
+        except BaseException:
+            os.close(fd)
+            raise
+
+    # -- trash ------------------------------------------------------------
+
+    def _trash_root(self, base_fd, ctx, create=False):
+        try:
+            info = os.stat(TRASH_NAME, dir_fd=base_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            if not create:
+                return None
+            try:
+                os.mkdir(TRASH_NAME, 0o700, dir_fd=base_fd)
+                new_fd = os.open(TRASH_NAME, os.O_RDONLY | os.O_DIRECTORY
+                                 | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=base_fd)
+                try:
+                    os.fchown(new_fd, ctx['uid'], ctx['gid'])
+                    os.fchmod(new_fd, 0o700)
+                finally:
+                    os.close(new_fd)
+                info = os.stat(TRASH_NAME, dir_fd=base_fd, follow_symlinks=False)
+            except OSError:
+                _fail('io', 'trash')
+        except OSError:
+            _fail('io', 'trash')
+        if stat.S_ISLNK(info.st_mode):
+            _fail('symlink', 'trash')
+        if not stat.S_ISDIR(info.st_mode):
+            _fail('wrong_owner', 'trash')
+        if info.st_uid != ctx['uid'] or info.st_mode & 0o077:
+            _fail('wrong_owner', 'trash')
+        try:
+            fd = os.open(TRASH_NAME, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                         | os.O_CLOEXEC, dir_fd=base_fd)
+        except OSError:
+            _fail('io', 'trash')
+        return fd
+
+    def _read_trash_meta(self, root_fd, trash_id):
+        try:
+            child = os.open(trash_id, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                            | os.O_CLOEXEC, dir_fd=root_fd)
+        except OSError:
+            return None
+        try:
+            try:
+                meta_fd = os.open('meta.json', os.O_RDONLY | os.O_NOFOLLOW
+                                  | os.O_CLOEXEC, dir_fd=child)
+            except OSError:
+                return None
+            try:
+                info = os.fstat(meta_fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_size > TRASH_META_MAX:
+                    return None
+                raw = _read_all(meta_fd, TRASH_META_MAX + 1)
+            finally:
+                os.close(meta_fd)
+            try:
+                meta = json.loads(raw.decode('utf-8'))
+            except (ValueError, UnicodeError):
+                return None
+            if not isinstance(meta, dict) or not isinstance(meta.get('original'), str):
+                return None
+            return meta
+        finally:
+            os.close(child)
+
+    def _purge_trash_entry(self, root_fd, trash_id, ctx):
+        try:
+            child = os.open(trash_id, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                            | os.O_CLOEXEC, dir_fd=root_fd)
+        except FileNotFoundError:
+            return False
+        except OSError:
+            _fail('io', 'trash')
+        try:
+            with os.scandir(child) as entries:
+                names = [entry.name for entry in entries]
+            for name in names:
+                if name == 'meta.json':
+                    try:
+                        os.unlink(name, dir_fd=child)
+                    except OSError:
+                        _fail('io', 'trash')
+                else:
+                    try:
+                        self._remove(child, name, ctx)
+                    except FileNotFoundError:
+                        continue
+            os.fsync(child)
+        finally:
+            os.close(child)
+        try:
+            os.rmdir(trash_id, dir_fd=root_fd)
+        except OSError:
+            _fail('io', 'trash')
+        return True
+
+    def _trash_gc(self, base_fd, ctx):
+        root_fd = self._trash_root(base_fd, ctx, create=False)
+        if root_fd is None:
+            return 0
+        now = time.time()
+        removed = 0
+        try:
+            with os.scandir(root_fd) as entries:
+                names = [entry.name for entry in entries]
+            for name in names[:MAX_TRASH_ENTRIES]:
+                if not TRASH_ID_RE.match(name):
+                    continue
+                try:
+                    info = os.stat(name, dir_fd=root_fd, follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+                    continue
+                meta = self._read_trash_meta(root_fd, name)
+                if not meta:
+                    continue
+                try:
+                    age = now - int(meta.get('ts') or 0)
+                except (TypeError, ValueError):
+                    age = TRASH_RETENTION + 1
+                if age < TRASH_RETENTION:
+                    continue
+                try:
+                    if self._purge_trash_entry(root_fd, name, ctx):
+                        removed += 1
+                except Failure:
+                    continue
+        finally:
+            os.close(root_fd)
+        return removed
+
+    def _trash_move(self, base_fd, parent_fd, name, info, ctx, request):
+        self._trash_gc(base_fd, ctx)
+        root_fd = self._trash_root(base_fd, ctx, create=True)
+        try:
+            trash_id = secrets.token_hex(16)
+            try:
+                os.mkdir(trash_id, 0o700, dir_fd=root_fd)
+                child = os.open(trash_id, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                                | os.O_CLOEXEC, dir_fd=root_fd)
+            except OSError:
+                _fail('io', 'trash')
+            try:
+                try:
+                    os.fchown(child, ctx['uid'], ctx['gid'])
+                    os.fchmod(child, 0o700)
+                except OSError:
+                    _fail('io', 'trash')
+                original = '/'.join(split_rel(request.get('path', '')))
+                actor = request.get('actor')
+                if not isinstance(actor, str):
+                    actor = ''
+                meta = {'original': original, 'ts': int(time.time()),
+                        'actor': actor[:80], 'type': 'dir'
+                        if stat.S_ISDIR(info.st_mode) else 'file',
+                        'size': int(info.st_size)}
+                raw = json.dumps(meta, ensure_ascii=True, separators=(',', ':')).encode()
+                meta_fd = os.open('meta.json', os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                                  | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=child)
+                try:
+                    _write_all(meta_fd, raw)
+                    os.fsync(meta_fd)
+                finally:
+                    os.close(meta_fd)
+                try:
+                    os.rename(name, 'payload', src_dir_fd=parent_fd, dst_dir_fd=child)
+                except OSError:
+                    _fail('io', 'trash')
+                os.fsync(child)
+                os.fsync(parent_fd)
+            finally:
+                os.close(child)
+            return trash_id
+        finally:
+            os.close(root_fd)
+
+    def trash_list(self, request):
+        base, ctx = self._root_fd(request)
+        items = []
+        try:
+            removed = self._trash_gc(base, ctx)
+            root_fd = self._trash_root(base, ctx, create=False)
+            if root_fd is not None:
+                try:
+                    with os.scandir(root_fd) as entries:
+                        names = [entry.name for entry in entries]
+                    for name in names[:MAX_TRASH_ENTRIES]:
+                        if not TRASH_ID_RE.match(name):
+                            continue
+                        meta = self._read_trash_meta(root_fd, name)
+                        if not meta:
+                            continue
+                        try:
+                            original = '/'.join(split_rel(meta.get('original', '')))
+                        except Failure:
+                            continue
+                        if not original:
+                            continue
+                        try:
+                            child = os.open(name, os.O_RDONLY | os.O_DIRECTORY
+                                            | os.O_NOFOLLOW, dir_fd=root_fd)
+                        except OSError:
+                            continue
+                        try:
+                            try:
+                                payload = os.stat('payload', dir_fd=child,
+                                                  follow_symlinks=False)
+                            except OSError:
+                                continue
+                        finally:
+                            os.close(child)
+                        kind = 'dir' if stat.S_ISDIR(payload.st_mode) else 'file'
+                        if stat.S_ISLNK(payload.st_mode):
+                            kind = 'symlink'
+                        try:
+                            ts = int(meta.get('ts') or 0)
+                        except (TypeError, ValueError):
+                            ts = 0
+                        items.append({'id': name, 'path': original, 'ts': ts,
+                                      'actor': str(meta.get('actor') or '')[:80],
+                                      'type': kind, 'size': int(payload.st_size)})
+                finally:
+                    os.close(root_fd)
+        finally:
+            os.close(base)
+        items.sort(key=lambda item: item['ts'], reverse=True)
+        return {'status': 'ok', 'items': items[:MAX_TRASH_ENTRIES],
+                'removed': removed, 'retention_days': TRASH_RETENTION // 86400}
+
+    def trash_restore(self, request):
+        base, ctx = self._root_fd(request)
+        trash_id = request.get('id')
+        if not isinstance(trash_id, str) or not TRASH_ID_RE.match(trash_id):
+            _fail('invalid', 'trash')
+        try:
+            if ctx['read_only']:
+                _fail('read_only', 'root')
+            root_fd = self._trash_root(base, ctx, create=False)
+            if root_fd is None:
+                _fail('not_found', 'trash')
+            try:
+                meta = self._read_trash_meta(root_fd, trash_id)
+                if not meta:
+                    _fail('not_found', 'trash')
+                try:
+                    parts = split_rel(meta.get('original', ''))
+                except Failure:
+                    _fail('invalid', 'trash')
+                if not parts:
+                    _fail('invalid', 'trash')
+                for part in parts:
+                    if self._internal_name(part) or is_secret_name(part, request):
+                        _fail('invalid', 'trash')
+                try:
+                    child = os.open(trash_id, os.O_RDONLY | os.O_DIRECTORY
+                                    | os.O_NOFOLLOW, dir_fd=root_fd)
+                except OSError:
+                    _fail('not_found', 'trash')
+                try:
+                    payload = self._lstat_at(child, 'payload')
+                    if payload is None:
+                        _fail('not_found', 'trash')
+                    # A link is put back as a link; nothing is opened through it.
+                    if stat.S_IFMT(payload.st_mode) not in (stat.S_IFDIR, stat.S_IFREG,
+                                                            stat.S_IFLNK):
+                        _fail('invalid', 'trash')
+                    parent = self._open_dirs(base, parts[:-1])
+                    try:
+                        self._check_dir_owner(os.fstat(parent), ctx)
+                        if self._lstat_at(parent, parts[-1]) is not None:
+                            _fail('exists', 'path')
+                        try:
+                            os.rename('payload', parts[-1], src_dir_fd=child,
+                                      dst_dir_fd=parent)
+                            os.fsync(parent)
+                            os.fsync(child)
+                        except OSError:
+                            _fail('io', 'trash')
+                    finally:
+                        os.close(parent)
+                    try:
+                        os.unlink('meta.json', dir_fd=child)
+                    except OSError:
+                        pass
+                finally:
+                    os.close(child)
+                try:
+                    os.rmdir(trash_id, dir_fd=root_fd)
+                except OSError:
+                    _fail('io', 'trash')
+            finally:
+                os.close(root_fd)
+        finally:
+            os.close(base)
+        self._audit('trash_restore', request, {'id': trash_id, 'path': '/'.join(parts)})
+        return {'status': 'ok', 'path': '/'.join(parts), 'id': trash_id}
+
+    def trash_purge(self, request):
+        base, ctx = self._root_fd(request)
+        trash_id = request.get('id')
+        if not isinstance(trash_id, str) or not TRASH_ID_RE.match(trash_id):
+            _fail('invalid', 'trash')
+        try:
+            if ctx['read_only']:
+                _fail('read_only', 'root')
+            root_fd = self._trash_root(base, ctx, create=False)
+            if root_fd is None:
+                _fail('not_found', 'trash')
+            try:
+                if not self._purge_trash_entry(root_fd, trash_id, ctx):
+                    _fail('not_found', 'trash')
+            finally:
+                os.close(root_fd)
+        finally:
+            os.close(base)
+        self._audit('trash_purge', request, {'id': trash_id})
+        return {'status': 'ok', 'id': trash_id}
+
+    # -- search -----------------------------------------------------------
+
+    def search(self, request):
+        query = request.get('q')
+        if not isinstance(query, str) or not query.strip() \
+                or len(query) > MAX_SEARCH_QUERY:
+            _fail('invalid', 'q')
+        kind = request.get('type', 'all')
+        if kind not in ('all', 'file', 'dir'):
+            _fail('invalid', 'type')
+        try:
+            limit = int(request.get('limit', 100))
+        except (TypeError, ValueError):
+            _fail('invalid', 'limit')
+        limit = max(1, min(limit, MAX_SEARCH_RESULTS))
+        needle = query.casefold()
+        base, ctx = self._root_fd(request)
+        content = request.get('content', False)
+        if not isinstance(content, bool):
+            _fail('invalid', 'content')
+        pattern = re.compile(re.escape(query), re.IGNORECASE) if content else None
+        deadline = time.monotonic() + (MAX_CONTENT_SECONDS if content
+                                       else MAX_SEARCH_SECONDS)
+        results = []
+        scanned = 0
+        truncated = False
+        stack = []
+        try:
+            # Optional start directory: the walk is still O_NOFOLLOW from the
+            # root fd, results keep their root-relative path.
+            start = split_rel(request.get('path', ''))
+            self._deny_secret(request, request.get('path', ''))
+            if any(part.startswith(TEMP_PREFIX) for part in start):
+                _fail('invalid', 'path')
+            first = self._open_dirs(base, start)
+            stack.append((first, 0, ''.join(part + '/' for part in start)))
+        except BaseException:
+            for fd, _depth, _prefix in stack:
+                os.close(fd)
+            os.close(base)
+            raise
+        try:
+            while stack and len(results) < limit:
+                fd, depth, prefix = stack.pop()
+                try:
+                    with os.scandir(fd) as entries:
+                        for entry in entries:
+                            scanned += 1
+                            if scanned > MAX_SEARCH_ENTRIES or time.monotonic() > deadline:
+                                truncated = True
+                                break
+                            name = entry.name
+                            if self._internal_name(name) or '\\' in name \
+                                    or any(ord(ch) < 32 or ord(ch) == 127 for ch in name):
+                                continue
+                            try:
+                                info = entry.stat(follow_symlinks=False)
+                            except OSError:
+                                continue
+                            if stat.S_ISLNK(info.st_mode):
+                                continue
+                            if stat.S_ISDIR(info.st_mode):
+                                item_type = 'dir'
+                            elif stat.S_ISREG(info.st_mode):
+                                item_type = 'file'
+                            else:
+                                continue
+                            rel = prefix + name
+                            hit = {}
+                            if content:
+                                found = item_type == 'file' and self._grep(
+                                    fd, name, info, pattern, request, ctx)
+                                hit = found or {}
+                            else:
+                                found = needle in name.casefold() \
+                                    and kind in ('all', item_type)
+                            if found:
+                                results.append({
+                                    **hit,
+                                    'path': rel, 'name': name, 'type': item_type,
+                                    'size': int(info.st_size),
+                                    'mtime': int(info.st_mtime),
+                                    'secret': is_secret_name(name, request)})
+                                if len(results) >= limit:
+                                    truncated = True
+                                    break
+                            if item_type == 'dir' and depth < MAX_SEARCH_DEPTH:
+                                try:
+                                    child = os.open(name, os.O_RDONLY | os.O_DIRECTORY
+                                                    | os.O_NOFOLLOW | os.O_CLOEXEC,
+                                                    dir_fd=fd)
+                                except OSError:
+                                    continue
+                                if name in LATE_DIRS:
+                                    stack.insert(0, (child, depth + 1, rel + '/'))
+                                else:
+                                    stack.append((child, depth + 1, rel + '/'))
+                finally:
+                    os.close(fd)
+                if truncated:
+                    break
+        finally:
+            for fd, _depth, _prefix in stack:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            os.close(base)
+        results.sort(key=lambda item: item['path'].casefold())
+        return {'status': 'ok', 'results': results[:limit], 'truncated': truncated,
+                'scanned': scanned, 'limit': limit}
+
+    def _grep(self, dfd, name, info, pattern, request, ctx):
+        """First matching line and the match count of one text file."""
+        if not 0 < info.st_size <= MAX_CONTENT_FILE or is_secret_name(name, request) \
+                or not _owner_ok(info.st_uid, ctx['uid']):
+            return None
+        try:
+            # O_NONBLOCK: a file swapped for a FIFO must not hang the helper.
+            fd, info = self._open_file(dfd, name, os.O_RDONLY | os.O_NONBLOCK)
+        except Failure:
+            return None
+        try:
+            if not _owner_ok(info.st_uid, ctx['uid']):
+                return None
+            data = os.read(fd, MAX_CONTENT_FILE)
+        except OSError:
+            return None
+        finally:
+            os.close(fd)
+        if b'\0' in data[:4096]:
+            return None
+        text = data.decode('utf-8', 'replace')
+        first = pattern.search(text)
+        if first is None:
+            return None
+        start = text.rfind('\n', 0, first.start()) + 1
+        end = text.find('\n', first.end())
+        line = text[start:end if end >= 0 else len(text)]
+        at = first.start() - start
+        if at > MAX_CONTENT_LINE // 2:
+            line = '…' + line[at - 60:]
+        line = ''.join(ch if ch.isprintable() else ' ' for ch in line[:MAX_CONTENT_LINE])
+        return {'line': text.count('\n', 0, start) + 1, 'text': line.strip(),
+                'matches': sum(1 for _ in pattern.finditer(text))}
+
+    # -- zip extract ------------------------------------------------------
+
+    @staticmethod
+    def _zip_name(info):
+        """The entry's name as its author wrote it. Without the UTF-8 mark the
+        module reads the bytes as cp437: macOS writes UTF-8, Turkish Windows
+        cp857."""
+        name = info.filename
+        if not info.flag_bits & 0x800:
+            try:
+                raw = name.encode('cp437')
+            except UnicodeEncodeError:
+                raw = b''
+            for charset in ('utf-8', 'cp857') if raw else ():
+                try:
+                    name = raw.decode(charset)
+                    break
+                except UnicodeDecodeError:
+                    continue
+        # NFC like every path of the panel, or the file could not be opened there.
+        return unicodedata.normalize('NFC', name).replace('\\', '/')
+
+    def _zip_plan(self, zf):
+        """What the ZIP holds: (files and folders, links, bytes, skipped names).
+        Its content is the user's business; only a path that climbs out of the
+        folder makes the whole ZIP refused."""
+        infos = zf.infolist()
+        if len(infos) > MAX_ENTRIES:
+            _fail('zip_entries', 'zip')
+        items, links, total, skipped = [], [], 0, []
+        for info in infos:
+            name = self._zip_name(info)
+            pieces = [part for part in name.split('/') if part not in ('', '.')]
+            if '..' in pieces:
+                _fail('zip_path', 'zip')
+            if not pieces or any(self._internal_name(part) for part in pieces):
+                continue                    # nothing, or the panel's own trash of a site
+            kind = stat.S_IFMT((info.external_attr >> 16) & 0xFFFF)
+            is_dir = name.endswith('/') or kind == stat.S_IFDIR
+            try:
+                parts = split_rel('/'.join(pieces))
+            except Failure:
+                parts = None
+            if parts is None or len(parts) > MAX_DEPTH \
+                    or not is_dir and kind not in (0, stat.S_IFREG, stat.S_IFLNK):
+                skipped.append(''.join(c if c.isprintable() else '?' for c in name))
+                continue
+            if info.flag_bits & 0x1:
+                _fail('zip_password', 'zip')
+            if is_dir:
+                items.append((info, parts, True))
+            elif kind == stat.S_IFLNK and info.file_size <= MAX_LINK:
+                links.append((info, parts, None))
+            else:
+                total += int(info.file_size)
+                if total > MAX_BYTES:
+                    _fail('disk_full', 'zip')
+                items.append((info, parts, False))
+        return items, links, total, skipped
+
+    def _extract_file(self, zf, info, parent, name, ctx, digest):
+        """One entry into the private staging folder. The size the ZIP declares
+        was checked against the plan and the disk: not a byte more is written."""
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+        try:
+            out = os.open(name, flags, 0o600, dir_fd=parent)
+        except FileExistsError:
+            there = self._lstat_at(parent, name)
+            if there is not None and stat.S_ISDIR(there.st_mode):
+                return False
+            os.unlink(name, dir_fd=parent)       # listed twice: the last one counts
+            out = os.open(name, flags, 0o600, dir_fd=parent)
+        try:
+            os.fchown(out, *ctx['make'])
+            os.fchmod(out, 0o644 | ((info.external_attr >> 16) & 0o111))
+            left = int(info.file_size)
+            with zf.open(info) as src:
+                while True:
+                    chunk = src.read(1 << 20)
+                    if not chunk:
+                        break
+                    left -= len(chunk)
+                    if left < 0:
+                        _fail('zip_broken', 'zip')
+                    if digest is not None:
+                        digest.update(chunk)
+                    _write_all(out, chunk)
+            if left:
+                _fail('zip_broken', 'zip')
+        finally:
+            os.close(out)
+        return True
+
+    def _extract_all(self, zf, entries, tmp_fd, ctx, state):
+        """Entries are (info, parts, True = folder / False = file / None = link)."""
+        parent, folder = None, None
+        try:
+            for info, parts, is_dir in entries:
+                here = parts if is_dir else parts[:-1]
+                if parent is None or here != folder:
+                    if parent is not None:
+                        os.close(parent)
+                        parent = None
+                    try:
+                        parent = self._ensure_dirs(tmp_fd, here, ctx)
+                    except Failure as failure:
+                        if failure.code not in ('not_dir', 'symlink'):
+                            raise
+                        state['skipped'].append('/'.join(parts))   # below a file or a link
+                        continue
+                    folder = here
+                if is_dir:
+                    continue
+                if is_dir is None:
+                    # Links come last, so nothing of this ZIP is written through
+                    # one. They belong to the site's user, who could make the
+                    # same link; the web server follows it only to that user's files.
+                    target = zf.read(info)
+                    if not target or b'\0' in target \
+                            or self._lstat_at(parent, parts[-1]) is not None:
+                        state['skipped'].append('/'.join(parts))
+                        continue
+                    os.symlink(os.fsdecode(target), parts[-1], dir_fd=parent)
+                    os.chown(parts[-1], *ctx['make'], dir_fd=parent, follow_symlinks=False)
+                    state['files'] += 1
+                    continue
+                digest = hashlib.sha256() if parts[-1].lower().endswith(PHP_SUFFIXES) else None
+                if not self._extract_file(zf, info, parent, parts[-1], ctx, digest):
+                    state['skipped'].append('/'.join(parts))
+                    continue
+                state['files'] += 1
+                state['bytes'] += int(info.file_size)
+                if digest is not None:
+                    state['php']['/'.join(parts)] = digest.hexdigest()
+        finally:
+            if parent is not None:
+                os.close(parent)
+
+    def _folder_at(self, base, dst, name, there, parts, ctx):
+        """The existing folder a staged folder is merged into, or None. A link
+        counts when it leads to a folder of the same area (Laravel's
+        ``public/storage``); that folder is then opened step by step, not
+        through the link."""
+        if stat.S_ISDIR(there.st_mode):
+            return os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                           | os.O_CLOEXEC, dir_fd=dst)
+        if not stat.S_ISLNK(there.st_mode):
+            return None
+        here = os.path.join(ctx['path'], *parts)
+        goal = os.path.normpath(os.path.join(here, os.readlink(name, dir_fd=dst)))
+        inner = os.path.relpath(goal, ctx['path'])
+        if inner == '..' or inner.startswith('../'):
+            return None
+        try:
+            return self._open_dirs(base, () if inner == '.' else tuple(inner.split('/')))
+        except Failure:
+            return None
+
+    @staticmethod
+    def _left_out(src, name, item, path, state):
+        """Unpacked but not put in place: not among the extracted files."""
+        state['skipped'].append(path)
+        state['files'] -= 1 if not stat.S_ISDIR(item.st_mode) else sum(
+            len(files) for _, _, files, _ in os.fwalk(name, dir_fd=src))
+
+    def _merge(self, base, src, dst, parts, overwrite, ctx, state):
+        """Move a staged tree over an existing folder, name by name: what the
+        ZIP does not hold stays as it is, also inside folders both have."""
+        with os.scandir(src) as entries:
+            names = [entry.name for entry in entries]
+        for name in names:
+            item = os.stat(name, dir_fd=src, follow_symlinks=False)
+            there = self._lstat_at(dst, name)
+            if there is None:
+                os.rename(name, name, src_dir_fd=src, dst_dir_fd=dst)
+                continue
+            path = '/'.join(parts + (name,))
+            if stat.S_ISDIR(item.st_mode):
+                folder = self._folder_at(base, dst, name, there, parts, ctx)
+                if folder is not None:
+                    child = None
+                    try:
+                        if not _owner_ok(os.fstat(folder).st_uid, ctx['uid']):
+                            self._left_out(src, name, item, path, state)
+                            continue
+                        child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                                        | os.O_CLOEXEC, dir_fd=src)
+                        self._merge(base, child, folder, parts + (name,), overwrite, ctx, state)
+                    finally:
+                        if child is not None:
+                            os.close(child)
+                        os.close(folder)
+                    continue
+            # A folder of the site never gives way to a file of the ZIP.
+            if stat.S_ISDIR(there.st_mode) or not overwrite \
+                    or not _owner_ok(there.st_uid, ctx['uid']):
+                self._left_out(src, name, item, path, state)
+                continue
+            if stat.S_ISDIR(item.st_mode):
+                os.unlink(name, dir_fd=dst)
+            os.replace(name, name, src_dir_fd=src, dst_dir_fd=dst)
+
+    def _sweep_staging(self, dest_fd, ctx):
+        """Staging folders of extractions that were cut off (server restart)."""
+        with os.scandir(dest_fd) as entries:
+            old = [entry.name for entry in entries if entry.name.startswith(STAGING)
+                   and time.time() - entry.stat(follow_symlinks=False).st_mtime > 6 * 3600]
+        for name in old:
+            try:
+                self._remove(dest_fd, name, ctx)
+            except (Failure, OSError):
+                continue
+
+    def _extract_into(self, zf, entries, base, dest_fd, dest_parts, ctx, state, overwrite):
+        """Everything is unpacked aside first: a broken ZIP or a full disk
+        leaves the folder as it was."""
+        name = STAGING + secrets.token_hex(12)
+        os.mkdir(name, 0o700, dir_fd=dest_fd)
+        tmp_fd = None
+        try:
+            tmp_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                             | os.O_CLOEXEC, dir_fd=dest_fd)
+            os.fchown(tmp_fd, *ctx['make'])
+            self._extract_all(zf, entries, tmp_fd, ctx, state)
+            self._merge(base, tmp_fd, dest_fd, dest_parts, overwrite, ctx, state)
+            os.fsync(dest_fd)
+        finally:
+            if tmp_fd is not None:
+                os.close(tmp_fd)
+            try:
+                self._remove(dest_fd, name, ctx)
+            except (Failure, OSError):
+                pass
+
+    def extract(self, request):
+        """Unpack a ZIP or TAR(.GZ) into a folder ('' = the root itself), like ``unzip``."""
+        base, ctx = self._root_fd(request)
+        archive_parent = archive_fd = dest_fd = None
+        state = {'files': 0, 'bytes': 0, 'skipped': [], 'php': {}}
+        try:
+            if ctx['read_only']:
+                _fail('read_only', 'root')
+            archive_path = request.get('path', '')
+            dest_parts = split_rel(request.get('dest', ''))
+            self._deny_secret(request, archive_path, '/'.join(dest_parts))
+            if any(self._internal_name(part) for part in dest_parts):
+                _fail('invalid', 'dest')
+            archive_parent, archive_name, _parts = self._parent(base, archive_path)
+            archive_fd, archive_info = self._open_file(archive_parent, archive_name)
+            try:
+                with os.fdopen(os.dup(archive_fd), 'rb') as raw, open_archive(raw) as zf:
+                    items, links, total, state['skipped'] = self._zip_plan(zf)
+                    self._quota(request, base, total)
+                    self._room(base, total + 4096 * len(items))
+                    dest_fd = self._ensure_dirs(base, dest_parts, ctx)
+                    self._check_dir_owner(os.fstat(dest_fd), ctx)
+                    self._sweep_staging(dest_fd, ctx)
+                    self._extract_into(zf, items + links, base, dest_fd, dest_parts, ctx, state,
+                                       request.get('overwrite') is True)
+            except NotImplementedError:
+                _fail('zip_method', 'zip')
+            except (zipfile.BadZipFile, tarfile.TarError, gzip.BadGzipFile, zlib.error, EOFError, ValueError):
+                _fail('zip_broken', 'zip')
+            self._note_known(request, ctx, dest_parts, state['php'])
+            if request.get('delete_archive') is True:
+                info = self._lstat_at(archive_parent, archive_name)
+                # The ZIP may have held a file of its own name.
+                if info is not None and (info.st_dev, info.st_ino) == \
+                        (archive_info.st_dev, archive_info.st_ino):
+                    os.unlink(archive_name, dir_fd=archive_parent)
+        finally:
+            for fd in (dest_fd, archive_fd, archive_parent, base):
+                if fd is not None:
+                    os.close(fd)
+        skipped = state['skipped']
+        self._audit('extract', request, {'files': state['files'], 'bytes': state['bytes'],
+                                         'skipped': len(skipped), 'dest': '/'.join(dest_parts)})
+        return {'status': 'ok', 'dest': '/'.join(dest_parts), 'files': state['files'],
+                'bytes': state['bytes'], 'skipped': len(skipped),
+                'skipped_names': [name[:200] for name in skipped[:MAX_SKIPPED]]}
+
+    def _note_known(self, request, ctx, folder, files):
+        """Tell the malware scan which PHP files the user put here."""
+        domain = str(request.get('domain') or '')
+        if not files or not DOMAIN_RE.match(domain) or not self.known_root.parent.is_dir():
+            return
+        name = '%s@%s' % (domain, secrets.token_hex(8))
+        temp = self.known_root / ('.' + name)
+        try:
+            self.known_root.mkdir(mode=0o700, exist_ok=True)
+            fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                         | os.O_CLOEXEC, 0o600)
+            with os.fdopen(fd, 'w') as out:
+                json.dump({'root': os.path.join(ctx['path'], *folder), 'files': files}, out)
+            os.rename(temp, self.known_root / (name + '.json'))
+        except OSError:
+            pass                            # at worst the scan reports a new file
+
+    # -- operations -------------------------------------------------------
+
+    def list(self, request):
+        base, ctx = self._root_fd(request)
+        try:
+            parts = split_rel(request.get('path', ''))
+            dfd = self._open_dirs(base, parts)
+            try:
+                info = os.fstat(dfd)
+                if not stat.S_ISDIR(info.st_mode):
+                    _fail('not_dir', 'path')
+                names = [name for name in os.listdir(dfd)
+                         if isinstance(name, str) and not self._internal_name(name)]
+                entries = []
+                for name in names[:MAX_LIST]:
+                    if not isinstance(name, str) or not name:
+                        continue
+                    try:
+                        name.encode('utf-8')
+                    except UnicodeEncodeError:
+                        continue
+                    if any(ord(c) < 32 or ord(c) == 127 for c in name):
+                        continue
+                    try:
+                        item = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if stat.S_ISLNK(item.st_mode):
+                        kind = 'symlink'
+                    elif stat.S_ISDIR(item.st_mode):
+                        kind = 'dir'
+                    elif stat.S_ISREG(item.st_mode):
+                        kind = 'file'
+                    else:
+                        kind = 'other'
+                    entries.append({
+                        'name': name, 'type': kind, 'size': item.st_size,
+                        'mtime': int(item.st_mtime), 'mode': stat.S_IMODE(item.st_mode),
+                        'owner': 'site' if _owner_ok(item.st_uid, ctx['uid']) else 'other',
+                        'owner_name': _owner_name(item.st_uid),
+                    })
+            finally:
+                os.close(dfd)
+            entries.sort(key=lambda item: (0 if item['type'] == 'dir' else 1,
+                                           item['name'].casefold()))
+            usage = self._usage(base)
+        finally:
+            os.close(base)
+        return {'status': 'ok', 'root': ctx['root'], 'kind': ctx['kind'],
+                'read_only': ctx['read_only'], 'entries': entries,
+                'truncated': len(names) > MAX_LIST, 'usage': usage,
+                'limits': {'max_list': MAX_LIST, 'max_read': MAX_READ,
+                           'max_write': MAX_WRITE, 'max_upload': MAX_UPLOAD,
+                           'max_download': MAX_DOWNLOAD}}
+
+    def stat(self, request):
+        """Type and size of one name, without listing or measuring anything."""
+        base, _ctx = self._root_fd(request)
+        try:
+            self._deny_secret(request, request.get('path', ''))
+            parent, name, _parts = self._parent(base, request.get('path', ''))
+            try:
+                info = self._lstat_at(parent, name)
+            finally:
+                os.close(parent)
+        finally:
+            os.close(base)
+        if info is None:
+            return {'status': 'ok', 'type': None}
+        kind = 'file' if stat.S_ISREG(info.st_mode) else \
+            'dir' if stat.S_ISDIR(info.st_mode) else 'other'
+        return {'status': 'ok', 'type': kind, 'size': int(info.st_size),
+                'mtime': int(info.st_mtime)}
+
+    def read(self, request):
+        base, ctx = self._root_fd(request)
+        try:
+            self._deny_secret(request, request.get('path', ''))
+            parent, name, _parts = self._parent(base, request.get('path', ''))
+            try:
+                fd, info = self._open_file(parent, name)
+            finally:
+                os.close(parent)
+            try:
+                self._check_file_owner(info, ctx)
+                limit = request.get('max_bytes', MAX_READ)
+                if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_READ:
+                    limit = MAX_READ
+                if info.st_size > limit:
+                    _fail('too_large', 'file')
+                data = _read_all(fd, limit + 1)
+                if len(data) > limit:
+                    _fail('too_large', 'file')
+            finally:
+                os.close(fd)
+        finally:
+            os.close(base)
+        return {'status': 'ok', 'size': len(data), 'mtime': int(info.st_mtime),
+                'data_b64': base64.b64encode(data).decode('ascii')}
+
+    def _backup(self, dfd, name, original_fd, info):
+        # A dot file: nginx denies those, so the old text of a wp-config.php is
+        # not served as plain text the way ``wp-config.php.bak`` would be.
+        backup = ('' if name.startswith('.') else '.') + name + '.bak'
+        if len(backup.encode('utf-8', 'surrogatepass')) > NAME_MAX:
+            _fail('invalid', 'name')
+        if self._lstat_at(dfd, backup) is not None:
+            return False
+        try:
+            # A hard link is a zero-copy, atomic snapshot of the old inode. The
+            # subsequent os.replace publishes a new inode, so the backup stays
+            # the original even when the source is very large.
+            os.link(name, backup, src_dir_fd=dfd, dst_dir_fd=dfd,
+                    follow_symlinks=False)
+            return True
+        except FileExistsError:
+            return False
+        except OSError:
+            pass
+        if info.st_size > MAX_UPLOAD:
+            _fail('too_large', 'backup')
+        try:
+            out = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                          | os.O_CLOEXEC, 0o600, dir_fd=dfd)
+        except FileExistsError:
+            return False
+        except OSError:
+            _fail('io', 'backup')
+        try:
+            os.fchmod(out, 0o600)
+            os.lseek(original_fd, 0, os.SEEK_SET)
+            remaining = info.st_size
+            while remaining > 0:
+                chunk = os.read(original_fd, min(1 << 20, remaining))
+                if not chunk:
+                    break
+                _write_all(out, chunk)
+                remaining -= len(chunk)
+            os.fsync(out)
+        finally:
+            os.close(out)
+        return True
+
+    @staticmethod
+    def _keep_owner(info, ctx):
+        """Owner of the new inode: a container user's file stays its own."""
+        if info is not None and info.st_uid in CONTAINER_IDS:
+            return info.st_uid, info.st_gid
+        return ctx.get('make') or (ctx['uid'], ctx['gid'])
+
+    def write(self, request):
+        base, ctx = self._root_fd(request)
+        try:
+            if ctx['read_only']:
+                _fail('read_only', 'root')
+            self._deny_secret(request, request.get('path', ''))
+            raw = request.get('data_b64')
+            if not isinstance(raw, str):
+                _fail('invalid', 'content')
+            try:
+                data = base64.b64decode(raw, validate=True)
+            except (binascii.Error, ValueError):
+                _fail('invalid', 'content')
+            if len(data) > MAX_WRITE:
+                _fail('too_large', 'content')
+            parent, name, _parts = self._parent(base, request.get('path', ''))
+            try:
+                info = os.fstat(parent)
+                self._check_dir_owner(info, ctx)
+                existing = self._lstat_at(parent, name)
+                previous = existing.st_size if existing is not None \
+                    and stat.S_ISREG(existing.st_mode) else 0
+                self._quota(request, base, max(0, len(data) - previous))
+                backup = False
+                mode = 0o644
+                if existing is not None:
+                    if stat.S_ISLNK(existing.st_mode):
+                        _fail('symlink', 'file')
+                    if not stat.S_ISREG(existing.st_mode):
+                        _fail('not_file', 'file')
+                    self._check_file_owner(existing, ctx)
+                    if len(data) + existing.st_size > MAX_WRITE:
+                        _fail('too_large', 'content')
+                    expected = request.get('mtime')
+                    if expected is not None and int(existing.st_mtime) != int(expected):
+                        _fail('conflict', 'mtime')
+                    old_fd, old_info = self._open_file(parent, name)
+                    try:
+                        backup = self._backup(parent, name, old_fd, old_info)
+                    finally:
+                        os.close(old_fd)
+                    mode = stat.S_IMODE(existing.st_mode) & 0o666
+                    if not mode:
+                        mode = 0o644
+                temp = TEMP_PREFIX + secrets.token_hex(12)
+                out = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                              | os.O_CLOEXEC, mode, dir_fd=parent)
+                try:
+                    os.fchmod(out, mode)
+                    os.fchown(out, *self._keep_owner(existing, ctx))
+                    offset = 0
+                    while offset < len(data):
+                        offset += os.write(out, data[offset:])
+                    os.fsync(out)
+                except BaseException:
+                    os.close(out)
+                    try:
+                        os.unlink(temp, dir_fd=parent)
+                    except OSError:
+                        pass
+                    raise
+                else:
+                    os.close(out)
+                try:
+                    os.replace(temp, name, src_dir_fd=parent, dst_dir_fd=parent)
+                except BaseException:
+                    try:
+                        os.unlink(temp, dir_fd=parent)
+                    except OSError:
+                        pass
+                    raise
+                os.fsync(parent)
+            finally:
+                os.close(parent)
+        finally:
+            os.close(base)
+        if name.lower().endswith(PHP_SUFFIXES):
+            self._note_known(request, ctx, _parts[:-1], {name: hashlib.sha256(data).hexdigest()})
+        self._audit('write', request, {'size': len(data), 'backup': backup})
+        return {'status': 'ok', 'size': len(data), 'backup': backup,
+                'mtime': int(time.time())}
+
+    def upload(self, request):
+        base, ctx = self._root_fd(request)
+        source_fd = None
+        try:
+            if ctx['read_only']:
+                _fail('read_only', 'root')
+            self._deny_secret(request, request.get('name', ''))
+            name = valid_name(request.get('name'))
+            target = name
+            parent = self._open_dirs(base, split_rel(request.get('path', '')))
+            try:
+                source_fd, source_info, _source_name = self._incoming_source(
+                    request.get('source'))
+                if source_info.st_size > MAX_UPLOAD:
+                    _fail('too_large', 'upload')
+                self._check_dir_owner(os.fstat(parent), ctx)
+                existing = self._lstat_at(parent, target)
+                previous = existing.st_size if existing is not None \
+                    and stat.S_ISREG(existing.st_mode) else 0
+                self._quota(request, base, max(0, source_info.st_size - previous))
+                overwrite = request.get('overwrite') is True
+                backup = False
+                if existing is not None:
+                    if stat.S_ISLNK(existing.st_mode):
+                        _fail('symlink', 'file')
+                    if stat.S_ISDIR(existing.st_mode):
+                        _fail('not_file', 'file')
+                    if not overwrite:
+                        _fail('exists', 'file')
+                    self._check_file_owner(existing, ctx)
+                    old_fd, old_info = self._open_file(parent, target)
+                    try:
+                        backup = self._backup(parent, target, old_fd, old_info)
+                    finally:
+                        os.close(old_fd)
+                temp = TEMP_PREFIX + secrets.token_hex(12)
+                out = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                              | os.O_CLOEXEC, 0o644, dir_fd=parent)
+                digest = hashlib.sha256()
+                try:
+                    os.fchmod(out, 0o644)
+                    os.fchown(out, *ctx['make'])
+                    os.lseek(source_fd, 0, os.SEEK_SET)
+                    remaining = source_info.st_size
+                    while remaining > 0:
+                        chunk = os.read(source_fd, min(1 << 20, remaining))
+                        if not chunk:
+                            _fail('io', 'upload')
+                        digest.update(chunk)
+                        _write_all(out, chunk)
+                        remaining -= len(chunk)
+                    os.fsync(out)
+                except BaseException:
+                    os.close(out)
+                    try:
+                        os.unlink(temp, dir_fd=parent)
+                    except OSError:
+                        pass
+                    raise
+                else:
+                    os.close(out)
+                try:
+                    os.replace(temp, target, src_dir_fd=parent, dst_dir_fd=parent)
+                except BaseException:
+                    try:
+                        os.unlink(temp, dir_fd=parent)
+                    except OSError:
+                        pass
+                    raise
+                os.fsync(parent)
+            finally:
+                os.close(parent)
+        finally:
+            if source_fd is not None:
+                os.close(source_fd)
+            os.close(base)
+        if name.lower().endswith(PHP_SUFFIXES) and source_info.st_size:
+            self._note_known(request, ctx, split_rel(request.get('path', '')),
+                             {name: digest.hexdigest()})
+        self._audit('upload', request, {'name': name, 'size': source_info.st_size,
+                                        'backup': backup})
+        return {'status': 'ok', 'size': source_info.st_size, 'backup': backup}
+
+    def mkdir(self, request):
+        base, ctx = self._root_fd(request)
+        try:
+            if ctx['read_only']:
+                _fail('read_only', 'root')
+            name = valid_name(request.get('name'))
+            mode = request.get('mode', 0o755)
+            if isinstance(mode, bool) or not isinstance(mode, int) \
+                    or mode not in ALLOWED_MODES or not mode & 0o111:
+                _fail('invalid', 'mode')
+            parts = split_rel(request.get('path', '')) + (name,)
+            parent = self._open_dirs(base, parts[:-1])
+            try:
+                self._check_dir_owner(os.fstat(parent), ctx)
+                if self._lstat_at(parent, name) is not None:
+                    _fail('exists', 'dir')
+                os.mkdir(name, mode, dir_fd=parent)
+                try:
+                    child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                                    | os.O_CLOEXEC, dir_fd=parent)
+                except OSError:
+                    _fail('io', 'mkdir')
+                try:
+                    os.fchown(child, *ctx['make'])
+                    os.fchmod(child, mode)
+                finally:
+                    os.close(child)
+                os.fsync(parent)
+            finally:
+                os.close(parent)
+        finally:
+            os.close(base)
+        self._audit('mkdir', request, {'name': name, 'mode': int(mode)})
+        return {'status': 'ok', 'mode': int(mode)}
+
+    def rename(self, request):
+        base, ctx = self._root_fd(request)
+        old_name = new_name = ''
+        try:
+            if ctx['read_only']:
+                _fail('read_only', 'root')
+            self._deny_secret(request, request.get('path', ''),
+                              request.get('new_name', ''))
+            parent, old_name, _parts = self._parent(base, request.get('path', ''))
+            try:
+                self._check_dir_owner(os.fstat(parent), ctx)
+                new_name = valid_name(request.get('new_name'))
+                current = self._lstat_at(parent, old_name)
+                if current is None:
+                    _fail('not_found', 'path')
+                if not _owner_ok(current.st_uid, ctx['uid']):
+                    _fail('wrong_owner', 'path')
+                target = self._lstat_at(parent, new_name)
+                if target is not None:
+                    if request.get('overwrite') is not True:
+                        _fail('exists', 'target')
+                    if stat.S_ISDIR(target.st_mode):
+                        _fail('exists', 'target')
+                    if not _owner_ok(target.st_uid, ctx['uid']):
+                        _fail('wrong_owner', 'target')
+                os.rename(old_name, new_name, src_dir_fd=parent, dst_dir_fd=parent)
+                os.fsync(parent)
+            finally:
+                os.close(parent)
+        finally:
+            os.close(base)
+        self._audit('rename', request, {'from': old_name, 'to': new_name})
+        return {'status': 'ok'}
+
+    def _remove(self, dfd, name, ctx, depth=0):
+        if depth > MAX_DEPTH:
+            _fail('too_deep', 'delete')
+        info = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+        if stat.S_ISLNK(info.st_mode):
+            os.unlink(name, dir_fd=dfd)
+            return 1
+        if not _owner_ok(info.st_uid, ctx['uid']):
+            _fail('wrong_owner', 'path')
+        if stat.S_ISDIR(info.st_mode):
+            child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                            dir_fd=dfd)
+            removed = 0
+            try:
+                with os.scandir(child) as entries:
+                    names = [entry.name for entry in entries]
+                for item in names:
+                    removed += self._remove(child, item, ctx, depth + 1)
+            finally:
+                os.close(child)
+            os.rmdir(name, dir_fd=dfd)
+            return removed + 1
+        os.unlink(name, dir_fd=dfd)
+        return 1
+
+    def delete(self, request):
+        base, ctx = self._root_fd(request)
+        removed = 0
+        try:
+            if ctx['read_only']:
+                _fail('read_only', 'root')
+            parent, name, _parts = self._parent(base, request.get('path', ''))
+            try:
+                self._check_dir_owner(os.fstat(parent), ctx)
+                info = self._lstat_at(parent, name)
+                if info is None:
+                    _fail('not_found', 'path')
+                if stat.S_ISDIR(info.st_mode) and request.get('recursive') is not True:
+                    _fail('recursive_required', 'path')
+                if request.get('trash') is True:
+                    if self._internal_name(name):
+                        _fail('invalid', 'path')
+                    trash_id = self._trash_move(base, parent, name, info, ctx, request)
+                    self._audit('delete', request, {'trashed': trash_id})
+                    return {'status': 'ok', 'removed': 1, 'trash_id': trash_id}
+                removed = self._remove(parent, name, ctx)
+                os.fsync(parent)
+            finally:
+                os.close(parent)
+        finally:
+            os.close(base)
+        self._audit('delete', request, {'removed': removed})
+        return {'status': 'ok', 'removed': removed}
+
+    def chmod(self, request):
+        base, ctx = self._root_fd(request)
+        mode = request.get('mode')
+        try:
+            if ctx['read_only']:
+                _fail('read_only', 'root')
+            if isinstance(mode, bool) or not isinstance(mode, int) or mode not in ALLOWED_MODES:
+                _fail('invalid', 'mode')
+            parent, name, _parts = self._parent(base, request.get('path', ''))
+            try:
+                self._check_dir_owner(os.fstat(parent), ctx)
+                info = self._lstat_at(parent, name)
+                if info is None:
+                    _fail('not_found', 'path')
+                if stat.S_ISLNK(info.st_mode):
+                    _fail('symlink', 'path')
+                if info.st_uid != ctx['uid']:
+                    _fail('wrong_owner', 'path')
+                if stat.S_ISDIR(info.st_mode):
+                    if not mode & 0o111:
+                        _fail('invalid', 'mode')
+                    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                                 dir_fd=parent)
+                else:
+                    if not stat.S_ISREG(info.st_mode):
+                        _fail('not_file', 'path')
+                    fd, _info = self._open_file(parent, name)
+                try:
+                    os.fchmod(fd, mode)
+                finally:
+                    os.close(fd)
+            finally:
+                os.close(parent)
+        finally:
+            os.close(base)
+        self._audit('chmod', request, {'mode': int(mode)})
+        return {'status': 'ok', 'mode': int(mode)}
+
+    def download(self, request):
+        base, ctx = self._root_fd(request)
+        try:
+            self._deny_secret(request, request.get('path', ''))
+            parent, name, _parts = self._parent(base, request.get('path', ''))
+            try:
+                fd, info = self._open_file(parent, name)
+            finally:
+                os.close(parent)
+            try:
+                self._check_file_owner(info, ctx)
+                limit = request.get('max_bytes', MAX_DOWNLOAD)
+                if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_DOWNLOAD:
+                    limit = MAX_DOWNLOAD
+                if info.st_size > limit:
+                    _fail('too_large', 'file')
+                out, path = self._spool_file(SPOOL_SUFFIX['download'])
+                try:
+                    try:
+                        if info.st_size > 16 << 20:
+                            self._room(out, info.st_size)
+                        remaining = info.st_size
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        while remaining > 0:
+                            chunk = os.read(fd, min(1 << 20, remaining))
+                            if not chunk:
+                                _fail('io', 'file')
+                            _write_all(out, chunk)
+                            remaining -= len(chunk)
+                        os.fsync(out)
+                    finally:
+                        os.close(out)
+                except BaseException:
+                    try:
+                        os.unlink(path)
+                    except OSError:
+                        pass
+                    raise
+            finally:
+                os.close(fd)
+        finally:
+            os.close(base)
+        return {'status': 'ok', 'spool': str(path), 'size': info.st_size,
+                'mtime': int(info.st_mtime), 'name': name}
+
+    def _zip_time(self, info):
+        try:
+            value = time.localtime(info.st_mtime)[:6]
+        except (OverflowError, OSError, ValueError):
+            value = (2020, 1, 1, 0, 0, 0)
+        if value[0] < 1980:
+            value = (1980, 1, 1, 0, 0, 0)
+        return value
+
+    def _deny_secret(self, request, *values):
+        """Fail closed when any path component matches the secret policy.
+
+        The API screens the same names; enforcing it here is defence in depth
+        so a compromised or buggy caller cannot read or rename a key file.
+        """
+        for value in values:
+            for part in split_rel(value or ''):
+                if is_secret_name(part, request):
+                    _fail('secret', 'policy')
+
+    def _blocked(self, name, request):
+        lowered = name.casefold()
+        for value in request.get('blocked_names') or []:
+            if isinstance(value, str) and lowered == value.casefold():
+                return True
+        for value in request.get('blocked_suffixes') or []:
+            if isinstance(value, str) and value and lowered.endswith(value.casefold()):
+                return True
+        return False
+
+    def _archive_add(self, zf, dfd, name, arcname, request, state, ctx,
+                     depth=0):
+        if depth > MAX_DEPTH:
+            _fail('too_deep', 'archive')
+        state['entries'] += 1
+        if '\\' in name or '\x00' in name:
+            state['skipped'] += 1
+            return
+        if is_secret_name(name, request) or self._blocked(name, request):
+            state['skipped'] += 1
+            return
+        info = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+        if not _owner_ok(info.st_uid, ctx['uid']):
+            state['skipped'] += 1
+            return
+        if stat.S_ISLNK(info.st_mode):
+            # The link itself, the way ``zip -y`` keeps it; never what it leads to.
+            zinfo = zipfile.ZipInfo(arcname, self._zip_time(info))
+            zinfo.create_system = 3
+            zinfo.external_attr = (stat.S_IFLNK | 0o777) << 16
+            zf.writestr(zinfo, os.fsencode(os.readlink(name, dir_fd=dfd)))
+            return
+        if stat.S_ISDIR(info.st_mode):
+            zinfo = zipfile.ZipInfo(arcname.rstrip('/') + '/', self._zip_time(info))
+            zinfo.external_attr = (stat.S_IFDIR | stat.S_IMODE(info.st_mode)) << 16
+            zf.writestr(zinfo, b'')
+            child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                            dir_fd=dfd)
+            try:
+                with os.scandir(child) as entries:
+                    for entry in entries:
+                        self._archive_add(zf, child, entry.name,
+                                          arcname.rstrip('/') + '/' + entry.name,
+                                          request, state, ctx, depth + 1)
+            finally:
+                os.close(child)
+            return
+        if not stat.S_ISREG(info.st_mode):
+            state['skipped'] += 1
+            return
+        self._room(state['spool'], 0)
+        state['bytes'] += info.st_size
+        zinfo = zipfile.ZipInfo(arcname, self._zip_time(info))
+        zinfo.external_attr = (stat.S_IFREG | stat.S_IMODE(info.st_mode)) << 16
+        zinfo.compress_type = zipfile.ZIP_DEFLATED
+        fd, _info = self._open_file(dfd, name)
+        try:
+            with zf.open(zinfo, 'w') as dst:
+                remaining = info.st_size
+                while remaining > 0:
+                    chunk = os.read(fd, min(1 << 20, remaining))
+                    if not chunk:
+                        break
+                    dst.write(chunk)
+                    remaining -= len(chunk)
+        finally:
+            os.close(fd)
+
+    def archive(self, request):
+        base, ctx = self._root_fd(request)
+        try:
+            if ctx['read_only']:
+                _fail('read_only', 'root')
+            parts = split_rel(request.get('path', ''))
+            for part in parts:
+                if is_secret_name(part, request):
+                    _fail('secret', 'path')
+            dfd = self._open_dirs(base, parts)
+            try:
+                if not stat.S_ISDIR(os.fstat(dfd).st_mode):
+                    _fail('not_dir', 'path')
+                selected = request.get('paths') or []
+                if not isinstance(selected, list) or len(selected) > MAX_COPY_ITEMS:
+                    _fail('invalid', 'paths')
+                names = []
+                if selected:
+                    for value in selected:
+                        child = split_rel(value)
+                        if len(child) != 1:
+                            _fail('invalid', 'paths')
+                        names.append(child[0])
+                else:
+                    with os.scandir(dfd) as entries:
+                        names = [entry.name for entry in entries]
+                state = {'entries': 0, 'bytes': 0, 'skipped': 0}
+                out, path = self._spool_file(SPOOL_SUFFIX['archive'])
+                try:
+                    with os.fdopen(out, 'wb') as raw:
+                        state['spool'] = raw.fileno()
+                        with zipfile.ZipFile(raw, 'w', zipfile.ZIP_DEFLATED,
+                                             allowZip64=True) as zf:
+                            for name in names:
+                                if not isinstance(name, str) or name in ('', '.', '..'):
+                                    continue
+                                try:
+                                    name.encode('utf-8')
+                                except UnicodeEncodeError:
+                                    continue
+                                if is_secret_name(name, request) \
+                                        or self._blocked(name, request):
+                                    state['skipped'] += 1
+                                    continue
+                                try:
+                                    self._archive_add(zf, dfd, name, name, request,
+                                                      state, ctx)
+                                except FileNotFoundError:
+                                    state['skipped'] += 1
+                        raw.flush()
+                        os.fsync(raw.fileno())
+                except BaseException:
+                    try:
+                        os.unlink(path)
+                    except OSError:
+                        pass
+                    raise
+            finally:
+                os.close(dfd)
+        finally:
+            os.close(base)
+        self._audit('archive', request, {'entries': state['entries'],
+                                         'bytes': state['bytes']})
+        return {'status': 'ok', 'spool': str(path), 'size': os.path.getsize(path),
+                'entries': state['entries'], 'skipped': state['skipped']}
+
+    # -- copy / move ------------------------------------------------------
+
+    def _transfer_args(self, request):
+        """Validated (source parts list, destination parts) for copy/move."""
+        paths = request.get('paths')
+        if not isinstance(paths, list) or not 1 <= len(paths) <= MAX_COPY_ITEMS:
+            _fail('invalid', 'paths')
+        items = []
+        for value in paths:
+            parts = split_rel(value)
+            if not parts or any(part.startswith(TEMP_PREFIX) for part in parts):
+                _fail('invalid', 'paths')
+            self._deny_secret(request, value)
+            items.append(parts)
+        dest_value = request.get('dest', '')
+        dest = split_rel(dest_value)
+        if any(part.startswith(TEMP_PREFIX) for part in dest):
+            _fail('invalid', 'dest')
+        self._deny_secret(request, dest_value)
+        chosen = set(items)
+        if len(chosen) != len(items):
+            _fail('invalid', 'paths')
+        for parts in items:
+            # A directory can never be moved or copied into itself.
+            if dest[:len(parts)] == parts:
+                _fail('invalid', 'dest')
+            if any(parts[:end] in chosen for end in range(1, len(parts))):
+                _fail('invalid', 'paths')
+        return items, dest
+
+    @staticmethod
+    def _copy_name(name, number):
+        stem, dot, ext = name.rpartition('.')
+        if not dot or not stem:
+            stem, ext = name, ''
+        else:
+            ext = '.' + ext
+        label = ' (kopya)' if number == 1 else ' (kopya %d)' % number
+        return stem + label + ext
+
+    def _transfer_target(self, dest_fd, name, src_info, request, ctx, used,
+                         overwrite, keep_both):
+        """Final name for one item; ``exists`` carries the conflicting name."""
+        if name in used:
+            _fail('exists', name)
+        existing = self._lstat_at(dest_fd, name)
+        if existing is None:
+            return name
+        if keep_both:
+            for number in range(1, 100):
+                candidate = self._copy_name(name, number)
+                if len(candidate.encode('utf-8')) > NAME_MAX or candidate in used \
+                        or is_secret_name(candidate, request) \
+                        or self._blocked(candidate, request):
+                    continue
+                if self._lstat_at(dest_fd, candidate) is None:
+                    return candidate
+            _fail('exists', name)
+        if overwrite and stat.S_ISREG(existing.st_mode) \
+                and stat.S_ISREG(src_info.st_mode) \
+                and _owner_ok(existing.st_uid, ctx['uid']) \
+                and (existing.st_dev, existing.st_ino) != (src_info.st_dev, src_info.st_ino):
+            return name
+        _fail('exists', name)
+
+    def _source_info(self, parent, name, request, ctx):
+        info = self._lstat_at(parent, name)
+        if info is None:
+            _fail('not_found', 'path')
+        if not _owner_ok(info.st_uid, ctx['uid']):
+            _fail('wrong_owner', 'path')
+        if stat.S_IFMT(info.st_mode) not in (stat.S_IFREG, stat.S_IFDIR, stat.S_IFLNK):
+            _fail('not_file', 'path')
+        if self._blocked(name, request):
+            _fail('blocked', 'name')
+        return info
+
+    def _copy_skip(self, name, info, request, ctx):
+        """Inside a copied tree these entries are left out (like archives)."""
+        if self._internal_name(name) or '\\' in name or '\x00' in name:
+            return True
+        if not request.get('administrator') and (
+                is_secret_name(name, request) or self._blocked(name, request)):
+            return True
+        if not _owner_ok(info.st_uid, ctx.get('source_uid', ctx['uid'])):
+            return True
+        return stat.S_IFMT(info.st_mode) not in (stat.S_IFREG, stat.S_IFDIR, stat.S_IFLNK)
+
+    def _copy_measure(self, parent, name, info, request, ctx, state, depth=0):
+        """Entry/byte total of one source tree, for the plan and the disk."""
+        if depth > MAX_DEPTH:
+            _fail('too_deep', 'copy')
+        state['entries'] += 1
+        if stat.S_ISREG(info.st_mode):
+            state['bytes'] += info.st_size
+        if not stat.S_ISDIR(info.st_mode):
+            return
+        child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                        | os.O_CLOEXEC, dir_fd=parent)
+        try:
+            with os.scandir(child) as entries:
+                for entry in entries:
+                    try:
+                        item = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if self._copy_skip(entry.name, item, request, ctx):
+                        continue
+                    self._copy_measure(child, entry.name, item, request, ctx,
+                                       state, depth + 1)
+        finally:
+            os.close(child)
+
+    def _discard_tree(self, dfd, name, depth=0):
+        """Best-effort removal of a half-copied private temp tree."""
+        if depth > MAX_DEPTH + 1:
+            return
+        try:
+            child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                            | os.O_CLOEXEC, dir_fd=dfd)
+        except OSError:
+            try:
+                os.unlink(name, dir_fd=dfd)
+            except OSError:
+                pass
+            return
+        try:
+            for entry in list(os.scandir(child)):
+                try:
+                    item = os.stat(entry.name, dir_fd=child, follow_symlinks=False)
+                    if stat.S_ISDIR(item.st_mode):
+                        self._discard_tree(child, entry.name, depth + 1)
+                    else:
+                        os.unlink(entry.name, dir_fd=child)
+                except OSError:
+                    continue
+        finally:
+            os.close(child)
+        try:
+            os.rmdir(name, dir_fd=dfd)
+        except OSError:
+            pass
+
+    def _copy_link(self, parent, name, info, dest_fd, target, ctx):
+        """The link itself, never what it leads to."""
+        os.symlink(os.readlink(name, dir_fd=parent), target, dir_fd=dest_fd)
+        os.chown(target, *self._keep_owner(info, ctx), dir_fd=dest_fd, follow_symlinks=False)
+
+    def _copy_file(self, parent, name, dest_fd, target, ctx, publish, sync=True):
+        """Copy one regular file; ``publish`` True keeps the no-clobber rule.
+        Files of a private temp tree need no fsync of their own."""
+        src_fd, info = self._open_file(parent, name)
+        temp = TEMP_PREFIX + secrets.token_hex(12)
+        try:
+            mode = (stat.S_IMODE(info.st_mode) & 0o775) or 0o644
+            out = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                          | os.O_CLOEXEC, 0o600, dir_fd=dest_fd)
+            try:
+                os.fchmod(out, mode)
+                os.fchown(out, *self._keep_owner(info, ctx))
+                remaining = info.st_size
+                while remaining > 0:
+                    chunk = os.read(src_fd, min(1 << 20, remaining))
+                    if not chunk:
+                        break
+                    _write_all(out, chunk)
+                    remaining -= len(chunk)
+                if sync:
+                    os.fsync(out)
+            except BaseException:
+                os.close(out)
+                try:
+                    os.unlink(temp, dir_fd=dest_fd)
+                except OSError:
+                    pass
+                raise
+            else:
+                os.close(out)
+        finally:
+            os.close(src_fd)
+        try:
+            if publish == 'overwrite':
+                os.replace(temp, target, src_dir_fd=dest_fd, dst_dir_fd=dest_fd)
+            else:
+                try:
+                    os.link(temp, target, src_dir_fd=dest_fd, dst_dir_fd=dest_fd)
+                except FileExistsError:
+                    _fail('exists', target)
+                os.unlink(temp, dir_fd=dest_fd)
+        except BaseException:
+            try:
+                os.unlink(temp, dir_fd=dest_fd)
+            except OSError:
+                pass
+            raise
+        return info.st_size
+
+    def _copy_children(self, src_dir, dst_dir, request, ctx, state, depth):
+        with os.scandir(src_dir) as entries:
+            listing = list(entries)
+        for entry in listing:
+            try:
+                item = os.stat(entry.name, dir_fd=src_dir, follow_symlinks=False)
+            except OSError:
+                continue
+            if self._copy_skip(entry.name, item, request, ctx):
+                state['skipped'] += 1
+                continue
+            if stat.S_ISDIR(item.st_mode):
+                if depth >= MAX_DEPTH:
+                    _fail('too_deep', 'copy')
+                os.mkdir(entry.name, 0o700, dir_fd=dst_dir)
+                child_dst = os.open(entry.name, os.O_RDONLY | os.O_DIRECTORY
+                                    | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dst_dir)
+                try:
+                    os.fchown(child_dst, *self._keep_owner(item, ctx))
+                    os.fchmod(child_dst, (stat.S_IMODE(item.st_mode) & 0o775) | 0o700)
+                    child_src = os.open(entry.name, os.O_RDONLY | os.O_DIRECTORY
+                                        | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=src_dir)
+                    try:
+                        self._copy_children(child_src, child_dst, request, ctx,
+                                            state, depth + 1)
+                    finally:
+                        os.close(child_src)
+                finally:
+                    os.close(child_dst)
+            elif stat.S_ISLNK(item.st_mode):
+                self._copy_link(src_dir, entry.name, item, dst_dir, entry.name, ctx)
+            else:
+                self._copy_file(src_dir, entry.name, dst_dir, entry.name, ctx,
+                                'overwrite', sync=False)
+
+    def _copy_dir(self, parent, name, dest_fd, target, request, ctx, state):
+        """Copy a tree into a private temp dir, then publish it by rename."""
+        info = self._lstat_at(parent, name)
+        if info is None or not stat.S_ISDIR(info.st_mode):
+            _fail('race', 'path')
+        temp = TEMP_PREFIX + secrets.token_hex(12)
+        os.mkdir(temp, 0o700, dir_fd=dest_fd)
+        try:
+            tmp_fd = os.open(temp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                             | os.O_CLOEXEC, dir_fd=dest_fd)
+            try:
+                os.fchown(tmp_fd, *self._keep_owner(info, ctx))
+                src_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                                 | os.O_CLOEXEC, dir_fd=parent)
+                try:
+                    self._copy_children(src_fd, tmp_fd, request, ctx, state, 1)
+                finally:
+                    os.close(src_fd)
+                os.fchmod(tmp_fd, (stat.S_IMODE(info.st_mode) & 0o775) | 0o700)
+                os.fsync(tmp_fd)
+            finally:
+                os.close(tmp_fd)
+            if self._lstat_at(dest_fd, target) is not None:
+                _fail('exists', target)
+            os.rename(temp, target, src_dir_fd=dest_fd, dst_dir_fd=dest_fd)
+        except BaseException:
+            self._discard_tree(dest_fd, temp)
+            raise
+
+    def copy(self, request):
+        base, ctx = self._root_fd(request)
+        done = []
+        state = {'skipped': 0}
+        try:
+            if ctx['read_only']:
+                _fail('read_only', 'root')
+            items, dest_parts = self._transfer_args(request)
+            overwrite = request.get('overwrite') is True
+            keep_both = request.get('keep_both') is True
+            dest_fd = self._open_dirs(base, dest_parts)
+            try:
+                self._check_dir_owner(os.fstat(dest_fd), ctx)
+                plan = []
+                used = set()
+                measure = {'entries': 0, 'bytes': 0}
+                for parts in items:
+                    parent = self._open_dirs(base, parts[:-1])
+                    try:
+                        info = self._source_info(parent, parts[-1], request, ctx)
+                        self._copy_measure(parent, parts[-1], info, request, ctx,
+                                           measure)
+                    finally:
+                        os.close(parent)
+                    target = self._transfer_target(dest_fd, parts[-1], info, request,
+                                                   ctx, used, overwrite, keep_both)
+                    # Only the overwrite path returns a name that already exists.
+                    replace = self._lstat_at(dest_fd, target) is not None
+                    used.add(target)
+                    plan.append((parts, target, info, replace))
+                self._quota(request, base, measure['bytes'])
+                for parts, target, info, replace in plan:
+                    parent = self._open_dirs(base, parts[:-1])
+                    try:
+                        if stat.S_ISLNK(info.st_mode):
+                            self._copy_link(parent, parts[-1], info, dest_fd, target, ctx)
+                        elif stat.S_ISDIR(info.st_mode):
+                            self._copy_dir(parent, parts[-1], dest_fd, target, request,
+                                           ctx, state)
+                        else:
+                            self._copy_file(parent, parts[-1], dest_fd, target, ctx,
+                                            'overwrite' if replace else 'new')
+                    finally:
+                        os.close(parent)
+                    done.append(target)
+                os.fsync(dest_fd)
+            finally:
+                os.close(dest_fd)
+        finally:
+            os.close(base)
+        self._audit('copy', request, {'count': len(done), 'skipped': state['skipped'],
+                                      'dest': '/'.join(dest_parts)})
+        return {'status': 'ok', 'names': done, 'count': len(done),
+                'skipped': state['skipped']}
+
+    def move(self, request):
+        base, ctx = self._root_fd(request)
+        done = []
+        try:
+            if ctx['read_only']:
+                _fail('read_only', 'root')
+            items, dest_parts = self._transfer_args(request)
+            overwrite = request.get('overwrite') is True
+            dest_fd = self._open_dirs(base, dest_parts)
+            try:
+                self._check_dir_owner(os.fstat(dest_fd), ctx)
+                dest_stat = os.fstat(dest_fd)
+                plan = []
+                used = set()
+                for parts in items:
+                    parent = self._open_dirs(base, parts[:-1])
+                    try:
+                        parent_stat = os.fstat(parent)
+                        if (parent_stat.st_dev, parent_stat.st_ino) == \
+                                (dest_stat.st_dev, dest_stat.st_ino):
+                            _fail('invalid', 'dest')
+                        self._check_dir_owner(parent_stat, ctx)
+                        info = self._source_info(parent, parts[-1], request, ctx)
+                    finally:
+                        os.close(parent)
+                    target = self._transfer_target(dest_fd, parts[-1], info, request,
+                                                   ctx, used, overwrite, False)
+                    used.add(target)
+                    plan.append((parts, target))
+                for parts, target in plan:
+                    parent = self._open_dirs(base, parts[:-1])
+                    try:
+                        os.rename(parts[-1], target, src_dir_fd=parent,
+                                  dst_dir_fd=dest_fd)
+                        os.fsync(parent)
+                    except OSError as error:
+                        if error.errno in (errno.EDQUOT, errno.ENOSPC):
+                            raise
+                        _fail('io', 'move')
+                    finally:
+                        os.close(parent)
+                    done.append(target)
+                os.fsync(dest_fd)
+            finally:
+                os.close(dest_fd)
+        finally:
+            os.close(base)
+        self._audit('move', request, {'count': len(done), 'dest': '/'.join(dest_parts)})
+        return {'status': 'ok', 'names': done, 'count': len(done)}
+
+    def transfer(self, request):
+        """Copy or move between two sites or two areas (administrators). Both
+        ends pass the same jail as every other action. A moved item goes to the
+        source's trash, and only when every entry below it was copied."""
+        source, target = request.get('source'), request.get('target')
+        if not isinstance(source, dict) or not isinstance(target, dict) \
+                or request.get('mode') not in ('copy', 'move'):
+            _fail('invalid', 'request')
+        source = {**source, 'administrator': True}
+        items, _ = self._transfer_args({**source, 'dest': ''} if source.get('paths') else {})
+        dest_parts = split_rel(target.get('dest', ''))
+        done, kept, state = [], [], {'skipped': 0}
+        src_base, src_ctx = self._root_fd(source)
+        try:
+            base, ctx = self._root_fd(target)
+            try:
+                if ctx['read_only'] or (request['mode'] == 'move' and src_ctx['read_only']):
+                    _fail('read_only', 'root')
+                here, there = os.fstat(src_base), os.fstat(base)
+                if (here.st_dev, here.st_ino) == (there.st_dev, there.st_ino):
+                    _fail('invalid', 'dest')                    # same area: plain copy/move
+                ctx['source_uid'] = src_ctx['uid']
+                dest_fd = self._open_dirs(base, dest_parts)
+                try:
+                    self._check_dir_owner(os.fstat(dest_fd), ctx)
+                    plan, used, measure = [], set(), {'entries': 0, 'bytes': 0}
+                    for parts in items:
+                        parent = self._open_dirs(src_base, parts[:-1])
+                        try:
+                            info = self._source_info(parent, parts[-1], source, src_ctx)
+                            self._copy_measure(parent, parts[-1], info, source, src_ctx, measure)
+                        finally:
+                            os.close(parent)
+                        name = self._transfer_target(dest_fd, parts[-1], info, source, ctx, used,
+                                                     request.get('overwrite') is True,
+                                                     request.get('keep_both') is True)
+                        used.add(name)
+                        plan.append((parts, name, info))
+                    self._quota(target, base, measure['bytes'])
+                    for parts, name, item in plan:
+                        parent = self._open_dirs(src_base, parts[:-1])
+                        try:
+                            before = state['skipped']
+                            if stat.S_ISLNK(item.st_mode):
+                                self._copy_link(parent, parts[-1], item, dest_fd, name, ctx)
+                            elif stat.S_ISDIR(item.st_mode):
+                                self._copy_dir(parent, parts[-1], dest_fd, name, source, ctx, state)
+                            else:
+                                self._copy_file(parent, parts[-1], dest_fd, name, ctx,
+                                                'overwrite' if self._lstat_at(dest_fd, name) else 'new')
+                            done.append(name)
+                            if request['mode'] == 'move':
+                                if state['skipped'] > before:
+                                    kept.append(parts[-1])
+                                    continue
+                                self._check_dir_owner(os.fstat(parent), src_ctx)
+                                info = self._lstat_at(parent, parts[-1])
+                                self._trash_move(src_base, parent, parts[-1], info, src_ctx,
+                                                 {**source, 'path': '/'.join(parts)})
+                        finally:
+                            os.close(parent)
+                    os.fsync(dest_fd)
+                finally:
+                    os.close(dest_fd)
+            finally:
+                os.close(base)
+        finally:
+            os.close(src_base)
+        self._audit('transfer', target, {'mode': request['mode'], 'count': len(done),
+                                         'from': str(source.get('site_id'))[:64],
+                                         'skipped': state['skipped'], 'dest': '/'.join(dest_parts)})
+        return {'status': 'ok', 'names': done, 'count': len(done), 'kept': kept,
+                'skipped': state['skipped']}
+
+    def usage(self, request):
+        base, ctx = self._root_fd(request)
+        try:
+            parts = split_rel(request.get('path', ''))
+            if parts:
+                # Directory size: same bounded walk, started below the root.
+                self._deny_secret(request, request.get('path', ''))
+                if any(part.startswith(TEMP_PREFIX) for part in parts):
+                    _fail('invalid', 'path')
+                start = self._open_dirs(base, parts)
+                try:
+                    stats = self._usage(start)
+                finally:
+                    os.close(start)
+            else:
+                stats = self._usage(base)
+        finally:
+            os.close(base)
+        return {'status': 'ok', 'bytes': stats['bytes'], 'files': stats['files'],
+                'partial': stats['partial']}
+
+    # -- dispatch / audit -------------------------------------------------
+
+    @staticmethod
+    def _audit_safe(value):
+        text = str(value or '')[:200]
+        return text.replace('\n', ' ').replace('\r', ' ')
+
+    def _audit(self, action, request, detail):
+        if not self.audit_log:
+            return
+        try:
+            if self.audit_log.exists() and self.audit_log.stat().st_size > AUDIT_LIMIT:
+                os.replace(self.audit_log, str(self.audit_log) + '.1')
+            line = json.dumps({
+                'time': int(time.time()), 'action': action,
+                'site': self._audit_safe(request.get('site_id')),
+                'path': self._audit_safe(request.get('path') or request.get('name')),
+                'uid': os.geteuid(), 'detail': {k: detail[k] for k in sorted(detail)[:8]
+                                                 if isinstance(detail[k], (str, int, bool))},
+            }, ensure_ascii=True, separators=(',', ':')) + '\n'
+            fd = os.open(self.audit_log, os.O_WRONLY | os.O_CREAT | os.O_APPEND
+                         | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+            try:
+                _write_all(fd, line.encode('ascii'))
+            finally:
+                os.close(fd)
+        except OSError:
+            pass
+
+    def dispatch(self, action, request):
+        if not isinstance(request, dict) or len(json.dumps(request)) > 2 << 20:
+            _fail('invalid', 'request')
+        handlers = {
+            'list': self.list, 'read': self.read, 'write': self.write,
+            'upload': self.upload, 'mkdir': self.mkdir, 'rename': self.rename,
+            'delete': self.delete, 'chmod': self.chmod, 'archive': self.archive,
+            'download': self.download, 'usage': self.usage,
+            'trash_list': self.trash_list, 'trash_restore': self.trash_restore,
+            'trash_purge': self.trash_purge, 'search': self.search, 'stat': self.stat,
+            'extract': self.extract, 'copy': self.copy, 'move': self.move,
+            'transfer': self.transfer,
+        }
+        handler = handlers.get(action)
+        if handler is None:
+            _fail('invalid', 'action')
+        try:
+            return handler(request)
+        except OSError as error:
+            # Disk full or project quota hit (site-owned writes): one stable
+            # code, the panel shows the quota message and answers 507.
+            if error.errno == errno.EDQUOT:
+                _fail('quota', 'quota')
+            if error.errno == errno.ENOSPC:
+                _fail('disk_full', 'disk')
+            raise
+
+
+def trusted_executable():
+    if os.geteuid() != 0:
+        return
+    info = os.lstat(os.path.realpath(__file__))
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+        raise RuntimeError('Untrusted helper executable')
+
+
+def main(argv):
+    try:
+        trusted_executable()
+        if len(argv) != 2:
+            _fail('invalid', 'action')
+        raw = sys.stdin.buffer.read(2 << 20)
+        try:
+            request = json.loads(raw.decode('utf-8'))
+        except (ValueError, UnicodeError):
+            _fail('invalid', 'request')
+        jail = FileJail()
+        result = jail.dispatch(argv[1], request)
+        sys.stdout.write(json.dumps(result, ensure_ascii=True, separators=(',', ':')))
+        return 0
+    except Failure as failure:
+        sys.stdout.write(json.dumps({'status': 'error', 'code': failure.code,
+                                     'message': failure.message}, ensure_ascii=True))
+        return 0
+    except Exception:  # noqa: BLE001 - details stay local
+        sys.stdout.write(json.dumps({'status': 'error', 'code': 'internal',
+                                     'message': 'File operation failed'}))
+        return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv))

@@ -1,0 +1,15 @@
+[Unit]
+Description=Scan PHP sites for webshells every 15 minutes
+
+[Timer]
+OnBootSec=5min
+# A clock time, not "so long after the last run": that lost its next run when
+# systemd reloaded during a deploy, and the job silently stopped.
+OnCalendar=*:0/15
+AccuracySec=1min
+RandomizedDelaySec=60s
+Persistent=true
+Unit=cloudpanel-security-scan.service
+
+[Install]
+WantedBy=timers.target

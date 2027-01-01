@@ -1,0 +1,9 @@
+[Unit]
+Description=Reload the MariaDB certificate when the panel host certificate is renewed
+
+[Path]
+PathChanged=/etc/nginx/ssl-certificates
+Unit=cloudpanel-db-tls.service
+
+[Install]
+WantedBy=multi-user.target

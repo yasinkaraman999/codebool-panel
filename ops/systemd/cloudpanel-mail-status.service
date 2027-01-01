@@ -1,0 +1,13 @@
+[Unit]
+Description=CloudPanel mail stack status probe
+Documentation=file:/usr/local/sbin/cloudpanel-mail-helper
+After=postgresql@16-main.service
+ConditionPathExists=/usr/local/sbin/cloudpanel-mail-helper
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/cloudpanel-mail-helper status
+Nice=10
+MemoryMax=64M
+TimeoutStartSec=60
+UMask=0077

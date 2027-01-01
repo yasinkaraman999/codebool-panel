@@ -1,0 +1,119 @@
+#!/usr/bin/env python3
+"""Keep nginx's Cloudflare real-IP list current.
+
+Behind a proxied (orange cloud) record nginx sees Cloudflare's address, so IP
+rules, WAF logs and statistics see the wrong client. This writes
+/etc/nginx/cloudflare-realip.conf: ``set_real_ip_from`` for every Cloudflare
+range plus ``real_ip_header CF-Connecting-IP``. nginx only honours the header
+when the connection really comes from one of those ranges, so a direct client
+cannot fake its address.
+
+  cloudpanel-cloudflare-ips update   # fetch live list (fallback: bundled), apply
+  cloudpanel-cloudflare-ips check    # print the active ranges
+
+A bad or short download never replaces a working file; ``nginx -t`` failing
+restores the previous file.
+"""
+import ipaddress
+import os
+import subprocess
+import sys
+import tempfile
+import urllib.request
+
+TARGET = '/etc/nginx/cloudflare-realip.conf'
+BUNDLED = '/usr/local/share/cloudpanel/cloudflare-ips.txt'
+URLS = ('https://www.cloudflare.com/ips-v4', 'https://www.cloudflare.com/ips-v6')
+MIN_V4, MIN_V6 = 8, 3
+
+
+def parse(text):
+    """CIDRs from a list; comments and blanks skipped, anything else rejected."""
+    nets = []
+    for raw in text.splitlines():
+        line = raw.split('#', 1)[0].strip()
+        if not line:
+            continue
+        net = ipaddress.ip_network(line, strict=True)  # ValueError on junk
+        if net.is_private or net.is_loopback or net.prefixlen < 8:
+            raise ValueError('refusing suspicious range %s' % line)
+        nets.append(net)
+    return nets
+
+
+def valid(nets):
+    v4 = sum(1 for n in nets if n.version == 4)
+    v6 = sum(1 for n in nets if n.version == 6)
+    return v4 >= MIN_V4 and v6 >= MIN_V6
+
+
+def fetch():
+    text = []
+    for url in URLS:
+        # Cloudflare answers 403 to urllib's default User-Agent.
+        request = urllib.request.Request(url, headers={'User-Agent': 'cloudpanel-cloudflare-ips/1'})
+        with urllib.request.urlopen(request, timeout=15) as response:
+            text.append(response.read(65536).decode('ascii'))
+    return parse('\n'.join(text))
+
+
+def render(nets):
+    lines = ['# Managed by cloudpanel-cloudflare-ips; do not edit.']
+    lines += ['set_real_ip_from %s;' % n for n in sorted(nets, key=lambda n: (n.version, str(n)))]
+    lines.append('real_ip_header CF-Connecting-IP;')
+    return '\n'.join(lines) + '\n'
+
+
+def apply(content, target=TARGET, nginx='/usr/sbin/nginx', reload=True):
+    old = None
+    if os.path.exists(target):
+        with open(target) as handle:
+            old = handle.read()
+    if old == content:
+        return False
+    directory = os.path.dirname(target)
+    fd, temp = tempfile.mkstemp(prefix='.cf-', dir=directory)
+    with os.fdopen(fd, 'w') as handle:
+        handle.write(content)
+    os.chmod(temp, 0o644)
+    os.replace(temp, target)
+    if subprocess.run([nginx, '-t', '-q']).returncode != 0:
+        if old is None:
+            os.unlink(target)
+        else:
+            with open(target, 'w') as handle:
+                handle.write(old)
+        raise SystemExit('nginx -t rejected the Cloudflare list; previous file restored')
+    if reload:
+        subprocess.run(['systemctl', 'reload', 'nginx'], check=True)
+    return True
+
+
+def main(argv):
+    verb = argv[1] if len(argv) > 1 else 'update'
+    if verb == 'check':
+        print(open(TARGET).read() if os.path.exists(TARGET) else 'not installed')
+        return 0
+    if verb != 'update':
+        print(__doc__)
+        return 2
+    source = 'live'
+    try:
+        nets = fetch()
+        if not valid(nets):
+            raise ValueError('live list too short')
+    except Exception as exc:  # noqa: BLE001 - fall back to the bundled list
+        print('live list unavailable (%s); using bundled list' % exc, file=sys.stderr)
+        if os.path.exists(TARGET):
+            return 0  # keep the working file rather than downgrade it
+        with open(BUNDLED) as handle:
+            nets = parse(handle.read())
+        source = 'bundled'
+    changed = apply(render(nets))
+    print('cloudflare real-ip: %d ranges (%s), %s' % (len(nets), source,
+                                                   'applied' if changed else 'unchanged'))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv))

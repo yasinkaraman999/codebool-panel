@@ -1,0 +1,12 @@
+[Unit]
+Description=Deliver CloudPanel mail and enqueue alert notifications every 30 seconds
+
+[Timer]
+OnBootSec=45s
+OnUnitActiveSec=30s
+AccuracySec=2s
+Persistent=false
+Unit=cloudpanel-mailer.service
+
+[Install]
+WantedBy=timers.target

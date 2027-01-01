@@ -1,0 +1,10 @@
+[Unit]
+Description=Park PHP-FPM versions below 8.0 that no site uses
+After=local-fs.target
+
+[Service]
+Type=oneshot
+User=root
+ExecStart=/usr/local/sbin/cloudpanel-php-versions reconcile
+Nice=10
+TimeoutStartSec=300

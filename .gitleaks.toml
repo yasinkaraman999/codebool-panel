@@ -1,0 +1,15 @@
+[extend]
+useDefault = true
+
+# Fixtures and vendored trees may contain deliberate dummy credentials.
+# Everything else is scanned with the default gitleaks ruleset.
+[allowlist]
+description = "Vendored, fixture and example paths"
+paths = [
+  '''(^|/)\.venv/''',
+  '''(^|/)node_modules/''',
+  '''(^|/)fixtures/''',
+  '''(^|/)tests/fixtures/''',
+  '''(^|/)docs/validation/''',
+  '''(^|/)examples/''',
+]

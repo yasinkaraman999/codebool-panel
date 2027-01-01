@@ -1,0 +1,11 @@
+[Unit]
+Description=Match always-running site jobs to the panel
+
+[Timer]
+# Workers are not enabled units: this starts them after a reboot.
+OnBootSec=40s
+OnUnitActiveSec=2min
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target

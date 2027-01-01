@@ -1,0 +1,7 @@
+[Unit]
+Description=Reconcile CloudPanel per-site PHP units
+After=network.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/cloudpanel-php-hardening reconcile

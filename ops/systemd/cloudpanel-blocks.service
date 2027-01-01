@@ -1,0 +1,8 @@
+[Unit]
+Description=Load blocked addresses into the firewall (docs/firewall.md)
+After=postgresql.service network.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/cloudpanel-firewall block-sync
+TimeoutStartSec=120

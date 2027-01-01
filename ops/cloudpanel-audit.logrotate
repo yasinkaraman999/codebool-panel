@@ -1,0 +1,14 @@
+# Audit trail of backup restores, written by the control API (user controlapi). The API
+# opens the file with O_APPEND and one short line per event, so copytruncate
+# keeps the descriptor valid and no signal/restart is needed.
+/var/log/cloudpanel-audit/backup-restore.jsonl {
+    weekly
+    rotate 12
+    size 20M
+    missingok
+    notifempty
+    compress
+    delaycompress
+    copytruncate
+    create 0640 controlapi controlapi
+}

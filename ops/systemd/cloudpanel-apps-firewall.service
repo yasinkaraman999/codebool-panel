@@ -1,0 +1,14 @@
+[Unit]
+Description=Network rules of subscription Docker applications (nft katman_apps)
+DefaultDependencies=no
+After=local-fs.target
+Before=docker.service network-pre.target
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/cloudpanel-apps firewall
+
+[Install]
+WantedBy=multi-user.target

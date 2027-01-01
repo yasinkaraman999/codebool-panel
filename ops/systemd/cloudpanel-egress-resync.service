@@ -1,0 +1,9 @@
+[Unit]
+Description=Re-apply the per-site-user egress policy
+After=cloudpanel-egress.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/cloudpanel-egress sync
+StandardInput=null
+TimeoutStartSec=60

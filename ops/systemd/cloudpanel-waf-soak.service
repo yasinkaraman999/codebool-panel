@@ -1,0 +1,22 @@
+[Unit]
+Description=CloudPanel WAF soak audit-log scan
+Documentation=file:/usr/local/sbin/cloudpanel-waf-soak
+After=nginx.service
+ConditionPathExists=/var/log/nginx/modsec-audit.log
+
+[Service]
+Type=oneshot
+User=root
+ExecStart=/usr/local/sbin/cloudpanel-waf-soak scan --quiet
+StateDirectory=cloudpanel-waf-soak
+StateDirectoryMode=0700
+Nice=10
+IOSchedulingClass=idle
+MemoryMax=96M
+TasksMax=8
+TimeoutStartSec=180
+UMask=0027
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/lib/cloudpanel-waf-soak

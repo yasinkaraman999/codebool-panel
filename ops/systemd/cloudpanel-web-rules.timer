@@ -1,0 +1,13 @@
+[Unit]
+Description=Re-apply per-domain web rules every 10 minutes
+
+[Timer]
+OnBootSec=3min
+# A clock time, not "so long after the last run": that lost its next run when
+# systemd reloaded during a deploy, and the job silently stopped.
+OnCalendar=*:0/10
+RandomizedDelaySec=30
+Persistent=true
+
+[Install]
+WantedBy=timers.target

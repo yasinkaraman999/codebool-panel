@@ -1,0 +1,13 @@
+[Unit]
+Description=Measure what fills the disk every two hours
+
+[Timer]
+OnBootSec=10min
+# A clock time, not "so long after the last run": that lost its next run when
+# systemd reloaded during a deploy, and the job silently stopped.
+OnCalendar=0/2:10
+RandomizedDelaySec=5min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

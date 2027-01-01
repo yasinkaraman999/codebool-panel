@@ -1,0 +1,27 @@
+#!/usr/bin/python3
+"""Launcher for the metrics exporter.
+
+The exporter is imported, not executed as `__main__`. On CPython 3.12 a
+long stdlib script run directly keeps roughly 4 MiB more resident than the
+same file imported; importing keeps the process under the 25 MiB target while
+the code and behaviour are identical. Readability of ops/cloudpanel-metrics.py
+is preserved for review, tests and `--once` runs.
+"""
+import importlib.util
+import os
+import sys
+
+MODULE = os.getenv('METRICS_MODULE', '/usr/local/sbin/cloudpanel-metrics.py')
+
+
+def load():
+    spec = importlib.util.spec_from_file_location('cloudpanel_metrics', MODULE)
+    if spec is None or spec.loader is None:
+        raise SystemExit('metrics module not found: ' + MODULE)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+if __name__ == '__main__':
+    sys.exit(load().main(sys.argv[1:]))

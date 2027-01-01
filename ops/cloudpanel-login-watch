@@ -1,0 +1,100 @@
+#!/usr/bin/env python3
+"""Copy SSH logins of the server from the journal into ``auth_events``.
+
+Runs every minute as root. The panel's notifications (e-mail, Telegram) and its
+audit page read them from there. Only lines written by the operators' sshd
+itself are taken (unit ssh.service, uid 0), so nothing a site logs can pose as
+one; SFTP customers (port 2222) have their own unit and are not included. The
+same account, address and key count once an hour: deploys log in many times.
+"""
+from __future__ import annotations
+
+import ipaddress
+import json
+import os
+import pwd
+import re
+import subprocess
+import sys
+
+CURSOR = '/var/lib/katman-login-watch/cursor'
+ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C.UTF-8'}
+LINE_RE = re.compile(r'\AAccepted ([a-z-]{3,40})(?:/[a-z-]+)? for ([A-Za-z0-9._-]{1,64}) from (\S{2,60}) port \d+ ssh2'
+                     r'(?:: (\S{2,40}) (SHA256:[A-Za-z0-9+/=]{20,60}))?')
+INSERT = """
+INSERT INTO auth_events(username,type,ip,ua,meta,created_at)
+SELECT :'name','ssh_login',:'ip',NULL,:'meta'::jsonb,to_timestamp(:'at'::double precision)
+ WHERE NOT EXISTS (SELECT 1 FROM auth_events WHERE type='ssh_login' AND username=:'name' AND ip=:'ip'
+   AND meta->>'key' IS NOT DISTINCT FROM :'meta'::jsonb->>'key'
+   AND created_at > to_timestamp(:'at'::double precision) - interval '1 hour');
+"""
+
+
+def parse(entry):
+    """One journal entry -> login, or None."""
+    message = entry.get('MESSAGE')
+    found = LINE_RE.match(message) if isinstance(message, str) else None
+    if not found:
+        return None
+    try:
+        ip = str(ipaddress.ip_address(found[3].split('%')[0]))
+        at = int(entry['__REALTIME_TIMESTAMP']) / 1e6
+    except (ValueError, KeyError):
+        return None
+    return {'name': found[2].lower(), 'ip': ip, 'at': at, 'method': found[1], 'key': found[5]}
+
+
+def key_name(user, fingerprint):
+    """The comment of the key that was used: tells which computer it was."""
+    if not fingerprint:
+        return None
+    try:
+        path = os.path.join(pwd.getpwnam(user).pw_dir, '.ssh', 'authorized_keys')
+        out = subprocess.run(['/usr/bin/ssh-keygen', '-lf', path], capture_output=True, timeout=10, env=ENV, check=False)
+    except (KeyError, OSError, subprocess.SubprocessError):
+        return None
+    for line in out.stdout.decode('utf-8', 'replace').splitlines():
+        parts = line.split()
+        if len(parts) > 3 and parts[1] == fingerprint:
+            return re.sub(r'[^\w@. :+-]', '', ' '.join(parts[2:-1]))[:80] or None
+    return None
+
+
+def main():
+    if os.geteuid() != 0:
+        print('must run as root', file=sys.stderr)
+        return 1
+    command = ['/usr/bin/journalctl', '_SYSTEMD_UNIT=ssh.service', '_UID=0', '-o', 'json', '--no-pager']
+    try:
+        with open(CURSOR) as handle:
+            command.append('--after-cursor=' + handle.read().strip())
+    except OSError:
+        command.append('--since=-2min')
+    out = subprocess.run(command, capture_output=True, timeout=50, env=ENV, check=True)
+    count, cursor = 0, None
+    for raw in out.stdout.splitlines():
+        try:
+            entry = json.loads(raw)
+        except ValueError:
+            continue
+        cursor = entry.get('__CURSOR') or cursor
+        login = parse(entry)
+        if not login:
+            continue
+        meta = {'method': login['method'], 'key': login['key'], 'key_name': key_name(login['name'], login['key'])}
+        subprocess.run(['/usr/sbin/runuser', '-u', 'postgres', '--', '/usr/bin/psql', '-X', '-q', '-v', 'ON_ERROR_STOP=1',
+                        '-v', 'name=' + login['name'], '-v', 'ip=' + login['ip'], '-v', 'at=%.6f' % login['at'],
+                        '-v', 'meta=' + json.dumps(meta), '-d', 'cloudpanel_control'],
+                       input=INSERT.encode(), timeout=20, env=ENV, check=True, cwd='/')
+        count += 1
+    if cursor:                                              # only after every login is stored
+        with open(CURSOR + '.new', 'w') as handle:
+            handle.write(cursor)
+        os.replace(CURSOR + '.new', CURSOR)
+    if count:
+        print('ssh logins: %d' % count)
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

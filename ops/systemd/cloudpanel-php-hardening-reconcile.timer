@@ -1,0 +1,10 @@
+[Unit]
+Description=Remove CloudPanel PHP units whose site no longer exists
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=60s
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target

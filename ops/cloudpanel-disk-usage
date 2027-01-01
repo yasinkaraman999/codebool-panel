@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""Measure what fills the disk (docs/disk-usage.md). Read only.
+
+Walks the root file system once, like `du -x`, and leaves the sizes of folders
+and big files for the panel in STATE. The panel never walks the disk itself and
+gets names and sizes only, never file contents.
+
+Usage: cloudpanel-disk-usage        (run by cloudpanel-disk-usage.timer)
+"""
+from __future__ import annotations
+
+import fcntl
+import grp
+import heapq
+import json
+import os
+import re
+import stat
+import sys
+import time
+
+STATE = '/var/lib/cloudpanel-disk/usage.json'
+LOCK = '/run/lock/cloudpanel-disk-usage.lock'
+GROUP = 'controlapi'
+MIN_DIR = 1 << 20           # smaller folders are only counted in their parent
+MIN_FILE = 10 << 20
+TOP_FILES = 40
+MAX_DEPTH = 120             # a deeper tree is somebody's trick, not a project
+MAX_NODES = 60000
+# Children of these are kept at any size: the panel maps them to their owner.
+KEEP = re.compile(r'\A(/|/home|/home/mysql|/opt|/opt/cloudpanel-sites|/opt/cloudpanel-releases|/var|/var/lib|/var/vmail'
+                  r'|/var/lib/katman-apps|/var/lib/katman-apps/[0-9a-f-]{36})\Z')
+
+
+def printable(name):
+    """File names are bytes: anything that is not text must not break the JSON."""
+    return name.encode('utf-8', 'surrogateescape').decode('utf-8', 'replace')
+
+
+def mounts(device, path='/proc/self/mountinfo'):
+    """Folders of this same disk mounted a second time: counted once, at home.
+
+    A folder mounted onto itself is at home: systemd's ProtectSystem does that
+    to /home and /root, and leaving those out would hide gigabytes."""
+    def plain(text):
+        return re.sub(r'\\([0-7]{3})', lambda m: chr(int(m.group(1), 8)), text)
+    found = set()
+    try:
+        with open(path) as handle:
+            for line in handle:
+                fields = line.split()
+                if len(fields) > 4 and fields[2] == device and fields[3] != fields[4]:
+                    found.add(plain(fields[4]))
+    except OSError:
+        pass
+    return found
+
+
+class Walk:
+    def __init__(self, root='/', skip=()):
+        self.root, self.skip = root, set(skip)
+        self.linked, self.top, self.nodes, self.unread = set(), [], 0, 0
+
+    def folder(self, fd, path, depth):
+        """(bytes, files, kept children) of one open folder."""
+        total, files, kept, here = 0, 0, [], []
+        keep = bool(KEEP.match(path))
+        try:
+            with os.scandir(fd) as entries:
+                for entry in entries:
+                    try:
+                        info = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if info.st_dev != self.device:
+                        continue
+                    if stat.S_ISDIR(info.st_mode):
+                        here.append((entry.name, info.st_blocks * 512))
+                        continue
+                    if info.st_nlink > 1:
+                        if info.st_ino in self.linked:
+                            continue
+                        self.linked.add(info.st_ino)
+                    size = info.st_blocks * 512
+                    total += size
+                    files += 1
+                    if size >= MIN_FILE:
+                        name = printable(entry.name)
+                        kept.append([name, size, 1, 0, []])
+                        item = (size, path.rstrip('/') + '/' + name)
+                        (heapq.heappush if len(self.top) < TOP_FILES else heapq.heappushpop)(self.top, item)
+        except OSError:
+            self.unread += 1
+        for raw, own in here:
+            child = path.rstrip('/') + '/' + raw
+            size, count, inside = own, 0, []
+            if child in self.skip:
+                continue
+            if depth >= MAX_DEPTH:
+                self.unread += 1
+            else:
+                try:
+                    # Opened from its parent and never through a link: a site
+                    # renaming folders meanwhile cannot lead us elsewhere.
+                    sub = os.open(raw, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+                except OSError:
+                    self.unread += 1
+                else:
+                    try:
+                        if os.fstat(sub).st_dev == self.device:
+                            more, count, inside = self.folder(sub, child, depth + 1)
+                            size += more
+                    finally:
+                        os.close(sub)
+            total += size
+            files += count
+            if (keep or size >= MIN_DIR) and self.nodes < MAX_NODES:
+                self.nodes += 1
+                kept.append([printable(raw), size, count, 1, inside])
+        kept.sort(key=lambda node: -node[1])
+        return total, files, kept
+
+    def run(self):
+        fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            info = os.fstat(fd)
+            self.device = info.st_dev
+            total, files, kept = self.folder(fd, self.root, 0)
+        finally:
+            os.close(fd)
+        return ['/', total + info.st_blocks * 512, files, 1, kept]
+
+
+def report(root='/'):
+    started = time.time()
+    info = os.stat(root)
+    walk = Walk(root, mounts('%d:%d' % (os.major(info.st_dev), os.minor(info.st_dev))))
+    tree = walk.run()
+    disk = os.statvfs(root)
+    return {'measured_at': int(time.time()), 'seconds': round(time.time() - started, 1),
+            'disk': {'total': disk.f_blocks * disk.f_frsize, 'free': disk.f_bavail * disk.f_frsize,
+                     'used': (disk.f_blocks - disk.f_bfree) * disk.f_frsize},
+            'unread': walk.unread, 'tree': tree,
+            'files': [[path, size] for size, path in sorted(walk.top, reverse=True)]}
+
+
+def save(data, path=STATE):
+    folder = os.path.dirname(path)
+    os.makedirs(folder, mode=0o755, exist_ok=True)
+    temp = path + '.new'
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o640)
+    with os.fdopen(fd, 'w') as handle:
+        try:
+            os.fchown(fd, -1, grp.getgrnam(GROUP).gr_gid)
+        except (KeyError, PermissionError):
+            pass
+        os.fchmod(fd, 0o640)
+        json.dump(data, handle, separators=(',', ':'))
+    os.replace(temp, path)
+
+
+def main():
+    if len(sys.argv) > 1:
+        print(__doc__, file=sys.stderr)
+        return 2
+    lock = os.open(LOCK, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print('already measuring')
+        return 0
+    # One open folder per level; the default limit is lower than the depth limit needs.
+    sys.setrecursionlimit(MAX_DEPTH * 4 + 1000)
+    data = report()
+    save(data)
+    print('%d folders kept, %.1f s, %d unread' % (len(data['tree'][4]), data['seconds'], data['unread']))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

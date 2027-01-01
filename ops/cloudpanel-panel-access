@@ -1,0 +1,17 @@
+#!/bin/bash
+# Panel address rule from the command line, for whoever locked themselves out.
+#
+#   sudo cloudpanel-panel-access status
+#   sudo cloudpanel-panel-access off
+set -euo pipefail
+[[ $(id -u) == 0 ]] || { echo 'Run as root: sudo cloudpanel-panel-access status|off' >&2; exit 1; }
+run_psql() { runuser -u postgres -- psql -X --no-psqlrc -v ON_ERROR_STOP=1 -qAt -d cloudpanel_control "$@"; }
+case "${1:-}" in
+  status)
+    run_psql -c "SELECT 'scope: ' || scope FROM panel_access; SELECT item->>'address' || '  ' || (item->>'note') FROM panel_access, jsonb_array_elements(addresses) item" ;;
+  off)
+    run_psql -c "UPDATE panel_access SET scope='off',updated_at=now();
+      INSERT INTO auth_events(username,type,ip,ua,meta) VALUES('root','panel_access_changed','local','cloudpanel-panel-access','{\"scope\":\"off\"}')"
+    echo 'Panel artık her adresten açılıyor; adres listesi duruyor.' ;;
+  *) echo 'Usage: cloudpanel-panel-access status|off' >&2; exit 2 ;;
+esac
