@@ -382,6 +382,11 @@ install_flow() {
   configure_firewall
   newaliases 2>/dev/null || true
   apply_initial_config
+  # Its timer is enabled by the deploy and may have fired between the helper and
+  # its database access; run it now that both are there.
+  if [[ -f /etc/systemd/system/cloudpanel-mail-names.service ]]; then
+    systemctl start cloudpanel-mail-names.service || true
+  fi
   say "  starting stack (desired=true)"
   printf '%s' '{"service":"stack","desired":true}' \
     | /usr/local/sbin/cloudpanel-mail-helper service-state

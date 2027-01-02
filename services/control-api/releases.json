@@ -1,5 +1,19 @@
 [
   {
+    "version": "1.0.1",
+    "date": "2027-01-02",
+    "title": "Sıfırdan kurulum düzeltmeleri",
+    "improved": [
+      "Kurulum, cevap vermeyen indirme sunucusunda durmak yerine yeniden dener",
+      "Kurulum belgesinde alan adı olmadan panele giriş anlatılıyor"
+    ],
+    "fixed": [
+      "CloudPanel yarım kaldığında kurulum bunu \"zaten kurulu\" sayıyordu",
+      "Pille çalışan bilgisayardaki sanal makinede güvenlik güncellemesi adımı kurulumu durduruyordu",
+      "İlk kurulumda e-posta adları servisi başarısız görünebiliyordu"
+    ]
+  },
+  {
     "version": "1.0.0",
     "date": "2027-01-02",
     "title": "İlk numaralı sürüm",

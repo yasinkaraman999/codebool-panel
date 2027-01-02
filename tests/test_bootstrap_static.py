@@ -132,3 +132,35 @@ def test_smoke_test_exists_and_cleans_up():
     prompts = [line for line in smoke.split('def second_step(self)', 1)[1].split('def login', 1)[0].splitlines()
                if 'print(' in line]
     assert len(prompts) == 2 and not any(re.search(r'\b(code|token)\b', line) for line in prompts)
+
+
+def test_installer_retries_downloads_and_stops_after_a_failed_one(tmp_path):
+    """A MariaDB mirror that did not answer left CloudPanel without a database (2027-01-02)."""
+    shim = INSTALL.read_text().split("<<'APT'\n", 1)[1].split('\nAPT\n', 1)[0]
+    real, log = tmp_path / 'real', tmp_path / 'log'
+    real.write_text('#!/bin/bash\necho "$*" >> %s\n[[ $* != *broken* ]] || exit 100\n'
+                    '[[ $* != *slow* || $(grep -c slow %s) -ge 3 ]]\n' % (log, log))
+    (tmp_path / 'bin').mkdir()
+    apt = tmp_path / 'bin' / 'apt'
+    apt.write_text(shim.replace('/usr/bin/apt', str(real)).replace('sleep 5', ':') + '\n')
+    real.chmod(0o755)
+    apt.chmod(0o755)
+
+    def run(*args):
+        return subprocess.run([str(apt), *args], capture_output=True).returncode
+    assert run('-y', 'install', 'slow') == 0 and log.read_text().count('slow') == 3
+    assert run('-y', 'install', 'broken') == 1 and log.read_text().count('broken') == 5
+    assert run('install', '-y', 'cloudpanel') == 1 and 'cloudpanel' not in log.read_text()
+    assert run('clean') == 0
+
+
+def test_installer_refuses_a_half_installed_cloudpanel():
+    text = INSTALL.read_text()
+    assert text.index('CloudPanel adımında yarım kalmış') < text.index("step 'Sistem güncellemesi'")
+
+
+def test_install_survives_battery_and_an_early_mail_timer():
+    ops = SCRIPT.parent
+    assert 'Unattended-Upgrade::OnlyOnACPower "false";' in (ops / 'install-host-hardening.sh').read_text()
+    flow = (ops / 'mail-server' / 'install.sh').read_text().split('install_flow() {', 1)[1]
+    assert flow.index('apply_initial_config') < flow.index('systemctl start cloudpanel-mail-names.service')

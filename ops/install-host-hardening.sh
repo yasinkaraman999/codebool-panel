@@ -74,6 +74,8 @@ Unattended-Upgrade::Package-Blacklist {
 	"cloudpanel";
 };
 Unattended-Upgrade::Automatic-Reboot "false";
+// A VM passes its host's battery through; security updates must run regardless.
+Unattended-Upgrade::OnlyOnACPower "false";
 Unattended-Upgrade::Remove-Unused-Dependencies "false";
 EOF
   systemctl enable --now unattended-upgrades >/dev/null

@@ -27,8 +27,15 @@ cd /root/cloudpanel-src
 sudo PANEL_DOMAIN=panel.alanadin.com bash ops/install-server.sh
 ```
 
-Giriş bilgileri sunucuda `/root/katman-giris-bilgileri.txt` dosyasına yazılır. Alan adı verilmezse panel
-yalnız sunucunun içinden (`127.0.0.1:18080`) açılır.
+Giriş bilgileri sunucuda `/root/katman-giris-bilgileri.txt` dosyasına yazılır. Kurulum 10-20 dakika
+sürer. Alan adı verilmezse panel internete açılmaz; kendi bilgisayarından SSH tüneliyle girilir:
+
+```bash
+ssh -L 18880:127.0.0.1:18080 root@SUNUCU_IP
+```
+
+Bu pencere açıkken tarayıcıda `http://127.0.0.1:18880/` adresini aç. Kurulum CloudPanel adımında yarım kalırsa
+sunucuyu temiz Ubuntu ile yeniden kurup baştan çalıştır.
 
 ## Belgeler
 

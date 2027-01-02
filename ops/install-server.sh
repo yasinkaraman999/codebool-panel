@@ -42,21 +42,47 @@ step 'Ön kontrol'
 echo "$PRETTY_NAME $(uname -m), $(nproc) CPU, $(free -m | awk '/Mem:/{print $2}') MB RAM"
 echo "panel: ${PANEL_DOMAIN:-yok (tünel)}   dns: ${DNS_NS1:+$DNS_NS1/$DNS_NS2}${DNS_NS1:-yerel 127.0.0.1:1053}"
 
+clp_state() { dpkg-query -W -f='${db:Status-Status}' cloudpanel 2>/dev/null || echo none; }
+
+# Its package script does not work a second time (it leaves the database half set up
+# and still reports success), so a half-installed CloudPanel is not repaired here.
+case $(clp_state) in installed|none|not-installed) ;; *)
+  echo 'Önceki kurulum CloudPanel adımında yarım kalmış. Sunucuyu temiz Ubuntu 24.04 ile yeniden kurup betiği baştan çalıştırın.' >&2; exit 1 ;;
+esac
+
 step 'Sistem güncellemesi'
 apt-get update -q
 apt-get -y -q -o Dpkg::Options::=--force-confold full-upgrade
 apt-get -y -q install curl sqlite3 tmux >/dev/null
 
 step 'CloudPanel CE'
-if command -v clpctl >/dev/null; then
-  echo "CloudPanel zaten kurulu: $(clpctl --version 2>/dev/null | head -1 | cut -c1-40)"
-else
+if [[ $(clp_state) == none || $(clp_state) == not-installed ]]; then
   work=$(mktemp -d)
   curl -fsS "$CLP_INSTALLER_URL" -o "$work/install.sh"
   echo "$CLP_INSTALLER_SHA256  $work/install.sh" | sha256sum -c -
-  (cd "$work" && DB_ENGINE=$CLP_DB_ENGINE bash install.sh)
+  # The installer ignores a failed download (a slow MariaDB mirror is enough) and
+  # goes on without a database server. This "apt" comes first in its PATH: every
+  # update/install is tried again, and nothing is installed after one that never worked.
+  mkdir "$work/bin"
+  cat > "$work/bin/apt" <<'APT'
+#!/bin/bash
+failed=$(dirname "$0")/failed
+case " $* " in *' install '*|*' update '*) tries=5 ;; *) exec /usr/bin/apt "$@" ;; esac
+[[ ! -e $failed ]] || { echo "apt atlandı, önceki adım başarısız: $*" >&2; exit 1; }
+for ((i = 1; i <= tries; i++)); do
+  /usr/bin/apt "$@" && exit 0
+  echo "apt $* başarısız (deneme $i/$tries)" >&2
+  sleep 5
+done
+touch "$failed"
+exit 1
+APT
+  chmod 755 "$work/bin/apt"
+  (cd "$work" && PATH=$work/bin:$PATH DB_ENGINE=$CLP_DB_ENGINE bash install.sh) || true
   rm -rf "$work"
 fi
+[[ $(clp_state) == installed ]] || { echo 'CloudPanel kurulamadı; nedeni yukarıda. Sunucuyu temiz Ubuntu 24.04 ile yeniden kurup betiği baştan çalıştırın.' >&2; exit 1; }
+echo "CloudPanel kurulu: $(dpkg-query -W -f='${Version}' cloudpanel)"
 
 step 'CloudPanel yöneticisi'
 users=$(sqlite3 "$CLP_DB" 'SELECT count(*) FROM user' 2>/dev/null || echo 0)
